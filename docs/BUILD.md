@@ -60,7 +60,7 @@ Sizes are rough guides for splitting work, not deadlines.
 - Plugin registry: manifests loaded at start-up, on/off per company stored in the database, capability list feeds the permission grid.
 - Brand kit loader: `brand/<kit>/` builds the daisyUI theme and label dictionary; `backbone brand check` validates contrast (WCAG AA) and label lengths.
 - i18n: label dictionary with en-GB complete; locale, timezone, currency and week start from company settings.
-- GDPR basics: per-person data export (JSON + CSV zip), anonymise on erasure, consent records, retention setting per data type.
+- GDPR basics: per-person data export (JSON + CSV zip), anonymise on erasure, consent records, retention setting per data type. Company-level Article 30 processing register is seeded at install, versioned, reviewable and exportable as CSV.
 - First-run setup creates the owner. No default passwords anywhere.
 
 **Done when**: a test signs in, a person without a capability gets 403 from both the screen and the action, every action writes exactly one audit entry, switching a plugin off removes its routes and menu, and an export zip for a person contains all their rows.
