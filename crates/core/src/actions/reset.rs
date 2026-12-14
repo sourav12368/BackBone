@@ -343,11 +343,7 @@ impl Action for CleanupOne {
     type Input = Uuid;
     type Output = ();
 
-    async fn authorize(
-        access: &Access,
-        id: &Uuid,
-        tx: &mut Tx<'_>,
-    ) -> Result<Scope, ActionError> {
+    async fn authorize(access: &Access, id: &Uuid, tx: &mut Tx<'_>) -> Result<Scope, ActionError> {
         if access.actor != SYSTEM {
             return Err(ActionError::Denied);
         }
