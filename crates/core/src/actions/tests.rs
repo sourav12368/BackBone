@@ -140,7 +140,7 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
             .iter()
             .map(|row| row.status.as_str())
             .collect::<Vec<_>>(),
-        [
+        vec![
             "requested",
             "delivery_claimed",
             "delivered",
@@ -151,6 +151,8 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         ]
     );
     let exported = serde_json::to_string(&data).unwrap();
+    let digest_a = "ab".repeat(32);
+    let digest_b = "cd".repeat(32);
     for secret in [
         "NEVER_EXPORT_PASSWORD_HASH",
         "not-for-export",
@@ -165,8 +167,8 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         "RESET_CIPHERTEXT_SENTINEL",
         "RESET_CODE_SENTINEL",
         "RESET_LEASE_SENTINEL",
-        &"ab".repeat(32),
-        &"cd".repeat(32),
+        digest_a.as_str(),
+        digest_b.as_str(),
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     ] {
         assert!(!exported.contains(secret), "export leaked {secret}");
