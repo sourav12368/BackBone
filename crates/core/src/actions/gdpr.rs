@@ -1,0 +1,289 @@
+use super::*;
+use serde::Serialize;
+use sqlx::FromRow;
+
+#[derive(Serialize)]
+pub struct PersonExport {
+    pub exported_at: String,
+    pub person: Person,
+    pub company: Company,
+    pub credential: Option<CredentialMetadata>,
+    pub authenticator: Option<AuthenticatorMetadata>,
+    pub roles: Vec<RoleMembership>,
+    pub teams: Vec<TeamMembership>,
+    pub groups: Vec<GroupMembership>,
+    pub permissions: Vec<Permission>,
+    pub sessions: Vec<SessionMetadata>,
+    pub events: Vec<EventMetadata>,
+    pub activity: Vec<ActivityMetadata>,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub status: String,
+    pub locale: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct Company {
+    pub id: String,
+    pub name: String,
+    pub country: String,
+    pub locale: String,
+    pub timezone: String,
+    pub currency: String,
+    pub week_start: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct CredentialMetadata {
+    pub created_at: String,
+    pub password_updated_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct AuthenticatorMetadata {
+    pub enrolled_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct RoleMembership {
+    pub role_id: String,
+    pub role_name: String,
+    pub superadmin: String,
+    pub joined_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct TeamMembership {
+    pub team_id: String,
+    pub team_name: String,
+    pub relationship: String,
+    pub archived: String,
+    pub joined_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct GroupMembership {
+    pub group_id: String,
+    pub group_name: String,
+    pub joined_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct Permission {
+    pub source_kind: String,
+    pub source_name: String,
+    pub capability: String,
+    pub scope: String,
+    pub granted_at: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct SessionMetadata {
+    pub created_at: String,
+    pub expires_at: String,
+    pub active: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct EventMetadata {
+    pub id: String,
+    pub kind: String,
+    pub occurred_at: String,
+    pub processed_at: Option<String>,
+    pub attempts: String,
+    pub relationship: String,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct ActivityMetadata {
+    pub id: String,
+    pub action: String,
+    pub actor_kind: String,
+    pub occurred_at: String,
+    pub relationship: String,
+}
+
+struct ExportInput;
+impl Validate for ExportInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
+struct Export;
+impl Action for Export {
+    const NAME: &'static str = "core.person_export";
+    const CAPABILITY: &'static str = "self";
+    const CHANGES_ACCESS: bool = false;
+    type Input = ExportInput;
+    type Output = PersonExport;
+
+    async fn authorize(
+        access: &Access,
+        _: &ExportInput,
+        _: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        if access.scope != Scope::Own {
+            return Err(ActionError::Denied);
+        }
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        access: &Access,
+        _: ExportInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(PersonExport, Vec<Event>), ActionError> {
+        let id = access.actor;
+        let person = sqlx::query_as::<_, Person>(
+            "SELECT id::text AS id,name,email,status,locale,
+                    created_at::text AS created_at,updated_at::text AS updated_at
+             FROM person WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        let company = sqlx::query_as::<_, Company>(
+            "SELECT c.id::text AS id,c.name,c.country::text AS country,c.locale,
+                    c.timezone,c.currency::text AS currency,c.week_start::text AS week_start
+             FROM company c JOIN person p ON p.company_id=c.id WHERE p.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        let credential = sqlx::query_as::<_, CredentialMetadata>(
+            "SELECT created_at::text AS created_at,updated_at::text AS password_updated_at
+             FROM credential WHERE person_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let authenticator = sqlx::query_as::<_, AuthenticatorMetadata>(
+            "SELECT created_at::text AS enrolled_at,updated_at::text AS updated_at
+             FROM totp WHERE person_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let roles = sqlx::query_as::<_, RoleMembership>(
+            "SELECT r.id::text AS role_id,r.name AS role_name,r.superadmin::text AS superadmin,
+                    pr.created_at::text AS joined_at
+             FROM person_role pr JOIN role r ON r.id=pr.role_id
+             WHERE pr.person_id=$1 ORDER BY r.name",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let teams = sqlx::query_as::<_, TeamMembership>(
+            "SELECT t.id::text AS team_id,t.name AS team_name,
+                    CASE WHEN t.manager_id=$1 THEN 'manager' ELSE 'member' END AS relationship,
+                    t.archived::text AS archived,
+                    COALESCE(tm.created_at,t.created_at)::text AS joined_at
+             FROM team t LEFT JOIN team_member tm
+                ON tm.team_id=t.id AND tm.person_id=$1
+             WHERE t.manager_id=$1 OR tm.person_id=$1
+             ORDER BY t.name",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let groups = sqlx::query_as::<_, GroupMembership>(
+            "SELECT g.id::text AS group_id,g.name AS group_name,
+                    gm.created_at::text AS joined_at
+             FROM group_member gm JOIN \"group\" g ON g.id=gm.group_id
+             WHERE gm.person_id=$1 ORDER BY g.name",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let permissions = sqlx::query_as::<_, Permission>(
+            "SELECT source_kind,source_name,capability,scope,granted_at FROM (
+                SELECT 'role'::text AS source_kind,r.name AS source_name,
+                       rg.capability,rg.scope,rg.created_at::text AS granted_at
+                FROM person_role pr JOIN role r ON r.id=pr.role_id
+                JOIN role_grant rg ON rg.role_id=r.id WHERE pr.person_id=$1
+                UNION ALL
+                SELECT 'role_denial'::text,r.name,rd.capability,'off'::text,rd.created_at::text
+                FROM person_role pr JOIN role r ON r.id=pr.role_id
+                JOIN role_deny rd ON rd.role_id=r.id WHERE pr.person_id=$1
+                UNION ALL
+                SELECT 'group'::text,g.name,gg.capability,gg.scope,gg.created_at::text
+                FROM group_member gm JOIN \"group\" g ON g.id=gm.group_id
+                JOIN group_grant gg ON gg.group_id=g.id WHERE gm.person_id=$1
+                UNION ALL
+                SELECT 'person'::text,''::text,pg.capability,pg.scope,pg.created_at::text
+                FROM person_grant pg WHERE pg.person_id=$1
+             ) grants ORDER BY source_kind,source_name,capability",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let sessions = sqlx::query_as::<_, SessionMetadata>(
+            "SELECT created_at::text AS created_at,expires_at::text AS expires_at,
+                    (expires_at>clock_timestamp())::text AS active
+             FROM session WHERE person_id=$1 ORDER BY created_at",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let events = sqlx::query_as::<_, EventMetadata>(
+            "SELECT id::text AS id,kind,created_at::text AS occurred_at,
+                    processed_at::text AS processed_at,attempts::text AS attempts,
+                    CASE WHEN subject=$1 AND created_by=$1 THEN 'created_and_about_person'
+                         WHEN subject=$1 THEN 'about_person'
+                         ELSE 'created_by_person' END AS relationship
+             FROM event WHERE subject=$1 OR created_by=$1 ORDER BY created_at",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let activity = sqlx::query_as::<_, ActivityMetadata>(
+            "SELECT id::text AS id,action,actor_kind,at::text AS occurred_at,
+                    CASE WHEN actor=$1 AND subject=$1 AND created_by=$1 THEN 'created_performed_and_about_person'
+                         WHEN actor=$1 AND subject=$1 THEN 'performed_and_about_person'
+                         WHEN subject=$1 THEN 'about_person'
+                         WHEN actor=$1 THEN 'performed_by_person'
+                         ELSE 'created_by_person' END AS relationship
+             FROM audit_entry
+             WHERE actor=$1 OR subject=$1 OR created_by=$1
+             ORDER BY at",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let exported_at: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
+            .fetch_one(&mut **tx)
+            .await?;
+
+        Ok((
+            PersonExport {
+                exported_at,
+                person,
+                company,
+                credential,
+                authenticator,
+                roles,
+                teams,
+                groups,
+                permissions,
+                sessions,
+                events,
+                activity,
+            },
+            Vec::new(),
+        ))
+    }
+}
+
+pub async fn export(ctx: &Ctx<'_>) -> Result<PersonExport, ActionError> {
+    run::<Export>(ctx, ExportInput).await
+}
