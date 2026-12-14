@@ -648,6 +648,25 @@ async fn download_export(
                     .collect(),
             ),
         ),
+        (
+            "consents.csv",
+            csv_file(
+                &["id", "purpose", "source", "given_at", "withdrawn_at", "anonymized_at"],
+                data.consents
+                    .iter()
+                    .map(|row| {
+                        vec![
+                            row.id.clone(),
+                            row.purpose.clone(),
+                            row.source.clone(),
+                            row.given_at.clone(),
+                            row.withdrawn_at.clone().unwrap_or_default(),
+                            row.anonymized_at.clone().unwrap_or_default(),
+                        ]
+                    })
+                    .collect(),
+            ),
+        ),
     ];
     let archive = zip_store(files)?;
     let headers = [
