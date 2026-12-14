@@ -71,6 +71,7 @@ struct Record;
 impl Action for Record {
     const NAME: &'static str = "core.consent_record";
     const CAPABILITY: &'static str = "self";
+    const AUTHORITY: AuthorityKind = AuthorityKind::SelfSession;
     const CHANGES_ACCESS: bool = false;
     type Input = ConsentInput;
     type Output = ();
@@ -121,6 +122,7 @@ struct Withdraw;
 impl Action for Withdraw {
     const NAME: &'static str = "core.consent_withdraw";
     const CAPABILITY: &'static str = "self";
+    const AUTHORITY: AuthorityKind = AuthorityKind::SelfSession;
     const CHANGES_ACCESS: bool = false;
     type Input = WithdrawInput;
     type Output = ();

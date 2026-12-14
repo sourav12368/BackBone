@@ -16,6 +16,8 @@ pub struct PersonExport {
     pub events: Vec<EventMetadata>,
     pub activity: Vec<ActivityMetadata>,
     pub consents: Vec<Consent>,
+    pub password_resets: Vec<PasswordResetMetadata>,
+    pub password_reset_history: Vec<PasswordResetStatus>,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -98,7 +100,6 @@ pub struct EventMetadata {
     pub kind: String,
     pub occurred_at: String,
     pub processed_at: Option<String>,
-    pub attempts: String,
     pub relationship: String,
 }
 
@@ -121,6 +122,24 @@ pub struct Consent {
     pub anonymized_at: Option<String>,
 }
 
+/// Safe lifecycle metadata for the caller's current reset request.
+/// Cryptographic material, leases and worker scheduling state are deliberately absent.
+#[derive(Debug, Serialize, FromRow)]
+pub struct PasswordResetMetadata {
+    pub requested_at: String,
+    pub updated_at: String,
+    pub expires_at: String,
+    pub request_status: String,
+    pub delivery_status: String,
+}
+
+/// Allowlisted reset lifecycle events for the caller only; event payloads are never read.
+#[derive(Debug, Serialize, FromRow)]
+pub struct PasswordResetStatus {
+    pub occurred_at: String,
+    pub status: String,
+}
+
 #[derive(serde::Deserialize)]
 struct ExportInput;
 impl Validate for ExportInput {
@@ -133,6 +152,7 @@ struct Export;
 impl Action for Export {
     const NAME: &'static str = "core.person_export";
     const CAPABILITY: &'static str = "self";
+    const AUTHORITY: AuthorityKind = AuthorityKind::SelfSession;
     const CHANGES_ACCESS: bool = false;
     type Input = ExportInput;
     type Output = PersonExport;
@@ -248,7 +268,7 @@ impl Action for Export {
         .await?;
         let events = sqlx::query_as::<_, EventMetadata>(
             "SELECT id::text AS id,kind,created_at::text AS occurred_at,
-                    processed_at::text AS processed_at,attempts::text AS attempts,
+                    processed_at::text AS processed_at,
                     CASE WHEN subject=$1 AND created_by=$1 THEN 'created_and_about_person'
                          WHEN subject=$1 THEN 'about_person'
                          ELSE 'created_by_person' END AS relationship
@@ -280,6 +300,57 @@ impl Action for Export {
         .bind(id)
         .fetch_all(&mut **tx)
         .await?;
+        // Only safe timestamps and derived statuses are selected. In particular, do not
+        // project code_digest, outbox_enc, lease, attempts or next_attempt into the export.
+        let password_resets = sqlx::query_as::<_, PasswordResetMetadata>(
+            "SELECT r.created_at::text AS requested_at,
+                    r.updated_at::text AS updated_at,
+                    r.expires_at::text AS expires_at,
+                    CASE WHEN r.expires_at <= clock_timestamp() THEN 'expired'
+                         ELSE 'active' END AS request_status,
+                    CASE
+                        WHEN r.outbox_enc IS NOT NULL THEN 'pending'
+                        WHEN EXISTS (
+                            SELECT 1 FROM event e
+                            WHERE e.subject=r.person_id AND e.kind='reset.delivered'
+                              AND e.created_at >= r.created_at
+                        ) THEN 'delivered'
+                        WHEN EXISTS (
+                            SELECT 1 FROM event e
+                            WHERE e.subject=r.person_id AND e.kind='reset.failed'
+                              AND e.created_at >= r.created_at
+                        ) THEN 'failed'
+                        ELSE 'unknown'
+                    END AS delivery_status
+             FROM password_reset r
+             WHERE r.person_id=$1
+             ORDER BY r.created_at",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let password_reset_history = sqlx::query_as::<_, PasswordResetStatus>(
+            "SELECT e.created_at::text AS occurred_at,
+                    CASE e.kind
+                        WHEN 'password.requested' THEN 'requested'
+                        WHEN 'reset.claimed' THEN 'delivery_claimed'
+                        WHEN 'reset.delivered' THEN 'delivered'
+                        WHEN 'reset.failed' THEN 'delivery_failed'
+                        WHEN 'reset.expired' THEN 'expired'
+                        WHEN 'reset.cleaned' THEN 'cleaned'
+                        WHEN 'password.changed' THEN 'password_changed'
+                    END AS status
+             FROM event e
+             WHERE e.subject=$1
+               AND e.kind IN (
+                   'password.requested','reset.claimed','reset.delivered',
+                   'reset.failed','reset.expired','reset.cleaned','password.changed'
+               )
+             ORDER BY e.created_at,e.id",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
         let exported_at: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
             .fetch_one(&mut **tx)
             .await?;
@@ -299,6 +370,8 @@ impl Action for Export {
                 events,
                 activity,
                 consents,
+                password_resets,
+                password_reset_history,
             },
             Vec::new(),
         ))

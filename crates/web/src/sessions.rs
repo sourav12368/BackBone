@@ -338,26 +338,56 @@ mod tests {
 }
 
 fn csv_row(fields: &[String]) -> String {
-    let mut row = fields
-        .iter()
-        .map(|field| format!("\"{}\"", field.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(",");
-    row.push_str("\r\n");
-    row
+    backbone_core::csv::row(fields)
 }
 
 fn csv_file(headers: &[&str], rows: Vec<Vec<String>>) -> Vec<u8> {
-    let mut output = csv_row(
-        &headers
-            .iter()
-            .map(|value| (*value).to_owned())
-            .collect::<Vec<_>>(),
-    );
+    let mut output = backbone_core::csv::row(headers);
     for row in rows {
         output.push_str(&csv_row(&row));
     }
     output.into_bytes()
+}
+
+fn password_reset_csv_files(
+    resets: &[actions::gdpr::PasswordResetMetadata],
+    history: &[actions::gdpr::PasswordResetStatus],
+) -> Vec<(&'static str, Vec<u8>)> {
+    let reset_rows = resets
+        .iter()
+        .map(|row| {
+            vec![
+                row.requested_at.clone(),
+                row.updated_at.clone(),
+                row.expires_at.clone(),
+                row.request_status.clone(),
+                row.delivery_status.clone(),
+            ]
+        })
+        .collect();
+    let history_rows = history
+        .iter()
+        .map(|row| vec![row.occurred_at.clone(), row.status.clone()])
+        .collect();
+    vec![
+        (
+            "password_resets.csv",
+            csv_file(
+                &[
+                    "requested_at",
+                    "updated_at",
+                    "expires_at",
+                    "request_status",
+                    "delivery_status",
+                ],
+                reset_rows,
+            ),
+        ),
+        (
+            "password_reset_history.csv",
+            csv_file(&["occurred_at", "status"], history_rows),
+        ),
+    ]
 }
 
 fn push_u16(output: &mut Vec<u8>, value: u16) {
@@ -492,7 +522,7 @@ async fn download_export(
         .iter()
         .map(|row| vec![row.enrolled_at.clone(), row.updated_at.clone()])
         .collect();
-    let files = vec![
+    let mut files = vec![
         ("personal-data.json", json),
         (
             "person.csv",
@@ -648,14 +678,7 @@ async fn download_export(
         (
             "events.csv",
             csv_file(
-                &[
-                    "id",
-                    "kind",
-                    "occurred_at",
-                    "processed_at",
-                    "attempts",
-                    "relationship",
-                ],
+                &["id", "kind", "occurred_at", "processed_at", "relationship"],
                 data.events
                     .iter()
                     .map(|row| {
@@ -664,7 +687,6 @@ async fn download_export(
                             row.kind.clone(),
                             row.occurred_at.clone(),
                             row.processed_at.clone().unwrap_or_default(),
-                            row.attempts.clone(),
                             row.relationship.clone(),
                         ]
                     })
@@ -715,6 +737,10 @@ async fn download_export(
             ),
         ),
     ];
+    files.extend(password_reset_csv_files(
+        &data.password_resets,
+        &data.password_reset_history,
+    ));
     let archive = zip_store(files)?;
     let headers = [
         (
@@ -744,6 +770,138 @@ mod export_tests {
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
             "\"name\"\r\n\"A, \"\"B\"\"\"\r\n"
+        );
+    }
+
+    #[test]
+    fn reset_metadata_is_serialized_to_json_without_internal_fields() {
+        let data = actions::gdpr::PersonExport {
+            exported_at: "2026-12-14T12:00:00Z".to_owned(),
+            person: actions::gdpr::Person {
+                id: "person-1".to_owned(),
+                name: "Fixture".to_owned(),
+                email: "person@example.invalid".to_owned(),
+                status: "active".to_owned(),
+                locale: None,
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            },
+            company: actions::gdpr::Company {
+                id: "company-1".to_owned(),
+                name: "Fixture".to_owned(),
+                country: "GB".to_owned(),
+                locale: "en-GB".to_owned(),
+                timezone: "UTC".to_owned(),
+                currency: "GBP".to_owned(),
+                week_start: "1".to_owned(),
+            },
+            credential: None,
+            authenticator: None,
+            roles: vec![],
+            teams: vec![],
+            groups: vec![],
+            permissions: vec![],
+            sessions: vec![],
+            events: vec![],
+            activity: vec![],
+            consents: vec![],
+            password_resets: vec![actions::gdpr::PasswordResetMetadata {
+                requested_at: "2026-12-14T12:00:00Z".to_owned(),
+                updated_at: "2026-12-14T12:01:00Z".to_owned(),
+                expires_at: "2026-12-14T12:15:00Z".to_owned(),
+                request_status: "active".to_owned(),
+                delivery_status: "delivered".to_owned(),
+            }],
+            password_reset_history: vec![actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:01:00Z".to_owned(),
+                status: "delivered".to_owned(),
+            }],
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        for field in [
+            "password_resets",
+            "password_reset_history",
+            "requested_at",
+            "expires_at",
+            "delivery_status",
+            "delivered",
+        ] {
+            assert!(json.contains(field), "JSON is missing {field}");
+        }
+        for secret in [
+            "code_digest",
+            "outbox_enc",
+            "lease",
+            "attempts",
+            "next_attempt",
+            "ciphertext",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "JSON contains internal field {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_csv_files_are_added_to_zip_without_internal_reset_material() {
+        let resets = vec![actions::gdpr::PasswordResetMetadata {
+            requested_at: "2026-12-14T12:00:00Z".to_owned(),
+            updated_at: "2026-12-14T12:01:00Z".to_owned(),
+            expires_at: "2026-12-14T12:15:00Z".to_owned(),
+            request_status: "active".to_owned(),
+            delivery_status: "delivered".to_owned(),
+        }];
+        let history = vec![
+            actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:00:00Z".to_owned(),
+                status: "requested".to_owned(),
+            },
+            actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:01:00Z".to_owned(),
+                status: "delivered".to_owned(),
+            },
+        ];
+        let archive = zip_store(password_reset_csv_files(&resets, &history)).unwrap();
+        let contains = |value: &str| {
+            archive
+                .windows(value.len())
+                .any(|window| window == value.as_bytes())
+        };
+        for value in [
+            "password_resets.csv",
+            "password_reset_history.csv",
+            "\"requested_at\",\"updated_at\",\"expires_at\",\"request_status\",\"delivery_status\"",
+            "\"occurred_at\",\"status\"",
+            "delivery_status",
+            "delivered",
+        ] {
+            assert!(contains(value), "ZIP is missing {value}");
+        }
+        for secret in [
+            "RESET_CODE_SENTINEL",
+            "RESET_DIGEST_SENTINEL",
+            "RESET_LEASE_SENTINEL",
+            "RESET_CIPHERTEXT_SENTINEL",
+            "code_digest",
+            "outbox_enc",
+            "lease",
+            "attempts",
+            "next_attempt",
+        ] {
+            assert!(!contains(secret), "ZIP contains internal value {secret}");
+        }
+    }
+
+    #[test]
+    fn csv_cells_cannot_start_a_formula() {
+        let bytes = csv_file(
+            &["name"],
+            vec![vec!["=HYPERLINK(\"http://example.invalid\")".to_owned()]],
+        );
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "\"name\"\r\n\"'=HYPERLINK(\"\"http://example.invalid\"\")\"\r\n"
         );
     }
 }
