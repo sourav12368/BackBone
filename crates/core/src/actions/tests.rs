@@ -452,6 +452,122 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn retention_rules_save_update_list_and_audit(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.settings','all'
+         FROM role WHERE name='Manager'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    retention::save(
+        &ctx,
+        retention::RetentionInput {
+            data_type: "sessions".to_owned(),
+            retention_days: 90,
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+    let initial = retention::list(&ctx).await.unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].data_type, "sessions");
+    assert_eq!(initial[0].retention_days, 90);
+    assert!(initial[0].enabled);
+
+    retention::save(
+        &ctx,
+        retention::RetentionInput {
+            data_type: "sessions".to_owned(),
+            retention_days: 30,
+            enabled: false,
+        },
+    )
+    .await
+    .unwrap();
+    let updated = retention::list(&ctx).await.unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].retention_days, 30);
+    assert!(!updated[0].enabled);
+
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='retention.changed'),
+                (SELECT count(*) FROM audit_entry WHERE action='core.retention_save')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (2, 2));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn retention_rules_reject_invalid_values_and_require_all_scope(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    assert!(matches!(
+        retention::list(&ctx).await,
+        Err(ActionError::Denied)
+    ));
+    assert_eq!(
+        retention::save(
+            &ctx,
+            retention::RetentionInput {
+                data_type: "sessions".to_owned(),
+                retention_days: 30,
+                enabled: true,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.settings','all'
+         FROM role WHERE name='Manager'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retention::save(
+            &ctx,
+            retention::RetentionInput {
+                data_type: "Session Data".to_owned(),
+                retention_days: 30,
+                enabled: true,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        retention::save(
+            &ctx,
+            retention::RetentionInput {
+                data_type: "sessions".to_owned(),
+                retention_days: 0,
+                enabled: true,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let (rules, events, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM retention_rule),
+                (SELECT count(*) FROM event WHERE kind='retention.changed'),
+                (SELECT count(*) FROM audit_entry WHERE action='core.retention_save')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((rules, events, audits), (0, 0, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn personal_data_export_requires_a_live_session(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let invalid = Ctx {
