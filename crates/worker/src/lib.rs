@@ -57,6 +57,14 @@ pub fn start(pool: PgPool) -> io::Result<()> {
     let from = std::env::var("SMTP_FROM").unwrap_or_default();
     if host.is_empty() && from.is_empty() {
         eprintln!("mail.disabled");
+        tokio::spawn(async move {
+            loop {
+                if reset::cleanup(&pool).await.is_err() {
+                    eprintln!("mail.cleanup_failed");
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
         return Ok(());
     }
     if host.is_empty()
