@@ -501,7 +501,11 @@ async fn retention_rules_save_update_list_and_audit(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((events, audits), (2, 2));
+    let revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_activity_revision")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((events, audits, revisions), (2, 2, 2));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -713,6 +717,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     let visible = processing::list(&ctx).await.unwrap();
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].data_type, "staff_records");
+    assert!(processing::history(&ctx, "other_company").await.unwrap().is_empty());
 
     let (events, audits): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM event WHERE kind='processing.activity_changed'),
@@ -936,15 +941,49 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
         .await,
         Err(ActionError::Invalid)
     );
-    let (activities, events, audits): (i64, i64, i64) = sqlx::query_as(
+    assert_eq!(
+        processing::save(
+            &ctx,
+            processing::ProcessingActivityInput {
+                data_type: "staff_records".to_owned(),
+                name: "Staff records".to_owned(),
+                purpose: "Manage employment records".to_owned(),
+                lawful_basis: "contract".to_owned(),
+                data_subject_categories: vec!["employees".to_owned()],
+                personal_data_categories: vec!["health information".to_owned()],
+                recipient_categories: vec!["authorised staff".to_owned()],
+                transfer_details: None,
+                transfer_safeguards: None,
+                retention_data_type: None,
+                retention_criteria: "As required by law".to_owned(),
+                security_measures: "Restricted access".to_owned(),
+                enabled: true,
+                controller_name: "Test Company".to_owned(),
+                controller_contact: "owner@example.invalid".to_owned(),
+                privacy_contact: "privacy@example.invalid".to_owned(),
+                processing_role: "controller".to_owned(),
+                subprocessor_categories: vec![],
+                special_category_data: true,
+                special_category_condition: None,
+                consent_purpose: None,
+                legitimate_interest_reference: None,
+                review_interval_days: 90,
+                mark_reviewed: false,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let (activities, events, audits, revisions): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM processing_activity),
                 (SELECT count(*) FROM event WHERE kind='processing.activity_changed'),
-                (SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_save')",
+                (SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_save'),
+                (SELECT count(*) FROM processing_activity_revision)",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((activities, events, audits), (0, 0, 0));
+    assert_eq!((activities, events, audits, revisions), (0, 0, 0, 0));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
