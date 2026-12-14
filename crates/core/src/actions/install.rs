@@ -246,7 +246,9 @@ async fn seed_processing_register(
                 "limited action metadata",
             ],
             recipient_categories: &["authorised company administrators", "hosting provider"],
-            subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
+            subprocessor_categories: &[
+                "cloud hosting provider (identify legal entity and location)",
+            ],
             retention_criteria: "Set a documented security and legal retention period. Audit is append-only and is not deleted by retention jobs.",
             security_measures: "Append-only audit records, least-privilege database grants and redaction of secrets and personal-data snapshots.",
         },
