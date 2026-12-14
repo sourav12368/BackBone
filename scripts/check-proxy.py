@@ -2,6 +2,7 @@
 import http.client
 import os
 import pathlib
+import socket
 import ssl
 import subprocess
 import sys
@@ -56,11 +57,20 @@ with tempfile.TemporaryDirectory() as directory, HTTPServer(("127.0.0.1", 0), Up
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         root = pathlib.Path(directory, "caddy/pki/authorities/local/root.crt")
-        for _ in range(100):
-            if root.is_file() or proxy.poll() is not None:
-                break
-            time.sleep(0.1)
-        context = ssl.create_default_context(cafile=str(root))
+        # The CA file appears before Caddy has issued and loaded the leaf.
+        # Wait for a verified handshake without spending an application attempt.
+        for _ in range(150):
+            if proxy.poll() is not None:
+                raise RuntimeError("Proxy exited before TLS was ready")
+            try:
+                context = ssl.create_default_context(cafile=str(root))
+                with socket.create_connection(("127.0.0.1", 18443), timeout=2) as raw:
+                    with context.wrap_socket(raw, server_hostname="localhost"):
+                        break
+            except (FileNotFoundError, ConnectionRefusedError, ssl.SSLError):
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("Proxy did not serve a trusted localhost certificate")
         plain = http.client.HTTPConnection("localhost", 18080, timeout=3)
         plain.request("GET", "/healthz")
         redirect = plain.getresponse()
