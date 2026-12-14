@@ -634,14 +634,13 @@ async fn download_export(
         (
             "activity.csv",
             csv_file(
-                &["id", "action", "actor_kind", "occurred_at", "relationship"],
+                &["id", "action", "occurred_at", "relationship"],
                 data.activity
                     .iter()
                     .map(|row| {
                         vec![
                             row.id.clone(),
                             row.action.clone(),
-                            row.actor_kind.clone(),
                             row.occurred_at.clone(),
                             row.relationship.clone(),
                         ]
