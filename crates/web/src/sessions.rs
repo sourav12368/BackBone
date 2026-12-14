@@ -668,3 +668,18 @@ async fn download_export(
     ];
     Ok((headers, archive).into_response())
 }
+
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn csv_fields_escape_quotes_and_commas() {
+        let bytes = csv_file(&["name"], vec![vec!["A, \"B\"".to_owned()]]);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "\"name\"\r\n\"A, \"\"B\"\"\"\r\n"
+        );
+    }
+}
