@@ -260,3 +260,51 @@ async fn sign_in_never_adopts_a_cookie_the_client_supplied(pool: PgPool) {
     let (status, _) = send(&app, get("/api/plugins", Some(&issued))).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_reset_request_looks_the_same_for_known_and_unknown_addresses(pool: PgPool) {
+    let app = app(&pool);
+    testing::install_owner(&pool, KEY).await;
+    let known = "email=owner%40example.invalid";
+    let unknown = "email=nobody%40example.invalid";
+    let (a, a_headers) = send(&app, post("/password-reset", None, vec![ORIGIN], known)).await;
+    let (b, b_headers) = send(&app, post("/password-reset", None, vec![ORIGIN], unknown)).await;
+    assert_eq!(a, b);
+    assert_eq!(
+        a_headers.get(header::LOCATION),
+        b_headers.get(header::LOCATION)
+    );
+    assert_eq!(
+        a_headers.get(header::CONTENT_TYPE),
+        b_headers.get(header::CONTENT_TYPE)
+    );
+    // Only the known address left a record; the unknown one left nothing behind.
+    let (requests, events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM password_reset),
+                (SELECT count(*) FROM event WHERE kind='password.requested')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((requests, events), (1, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn reset_requests_are_throttled_per_address_without_changing_the_response(pool: PgPool) {
+    let app = app(&pool);
+    testing::install_owner(&pool, KEY).await;
+    let body = "email=owner%40example.invalid";
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let (status, headers) = send(&app, post("/password-reset", None, vec![ORIGIN], body)).await;
+        seen.push((status, headers.get(header::LOCATION).cloned()));
+    }
+    assert!(seen.windows(2).all(|pair| pair[0] == pair[1]), "{seen:?}");
+    // Eight per minute per address are honoured; the rest are dropped silently.
+    let issued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='password.requested'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(issued, 8);
+}
