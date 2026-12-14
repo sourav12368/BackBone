@@ -327,7 +327,14 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     assert!(anonymized_at.is_some());
 
     let (sessions, credentials, totp, resets, roles, teams, groups, grants): (
-        i64, i64, i64, i64, i64, i64, i64, i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
     ) = sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM session WHERE person_id=$1),
@@ -344,7 +351,16 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(
-        (sessions, credentials, totp, resets, roles, teams, groups, grants),
+        (
+            sessions,
+            credentials,
+            totp,
+            resets,
+            roles,
+            teams,
+            groups,
+            grants
+        ),
         (0, 0, 0, 0, 0, 0, 0, 0)
     );
 
@@ -376,16 +392,18 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!((event_creator, event_subject), (reset::SYSTEM, reset::SYSTEM));
+    assert_eq!(
+        (event_creator, event_subject),
+        (reset::SYSTEM, reset::SYSTEM)
+    );
     assert_eq!(payload, "{}");
     assert!(error.is_none());
 
-    let preserved_actor: Uuid = sqlx::query_scalar(
-        "SELECT actor FROM audit_entry WHERE action='core.test'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let preserved_actor: Uuid =
+        sqlx::query_scalar("SELECT actor FROM audit_entry WHERE action='core.test'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(preserved_actor, TARGET);
     let (audit_count, erased_events): (i64, i64) = sqlx::query_as(
         "SELECT
@@ -425,12 +443,11 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
     .await
     .unwrap();
     assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
-    let audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_entry WHERE action='core.person_erase'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(audits, 0);
 }
 
