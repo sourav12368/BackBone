@@ -408,6 +408,7 @@ async fn seed_processing_register(
                         'retention_data_type',pa.retention_data_type,
                         'retention_criteria',pa.retention_criteria,
                         'security_measures',pa.security_measures,
+                        'enabled',pa.enabled,
                         'controller_name',pa.controller_name,
                         'controller_contact',pa.controller_contact,
                         'privacy_contact',pa.privacy_contact,
