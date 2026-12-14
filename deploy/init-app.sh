@@ -40,6 +40,18 @@ GRANT DELETE ON credential, totp, person_role, team_member, group_member, person
 GRANT SELECT (id, data_type, retention_days, enabled, updated_at) ON retention_rule TO app;
 GRANT INSERT ON retention_rule TO app;
 GRANT UPDATE (retention_days, enabled, updated_at) ON retention_rule TO app;
+GRANT SELECT (
+    id, company_id, data_type, name, purpose, lawful_basis,
+    data_subject_categories, personal_data_categories, recipient_categories,
+    transfer_details, transfer_safeguards, retention_data_type, retention_criteria,
+    security_measures, enabled, updated_at
+) ON processing_activity TO app;
+GRANT INSERT ON processing_activity TO app;
+GRANT UPDATE (
+    name, purpose, lawful_basis, data_subject_categories, personal_data_categories,
+    recipient_categories, transfer_details, transfer_safeguards, retention_data_type,
+    retention_criteria, security_measures, enabled, updated_at
+) ON processing_activity TO app;
 GRANT INSERT ON event, audit_entry TO app;
 SQL
 )
