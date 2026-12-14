@@ -150,7 +150,7 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
             "password_changed",
         ]
     );
-    let exported = serde_json::to_string(&data).unwrap();
+    let exported = format!("{data:?}");
     let digest_a = "ab".repeat(32);
     let digest_b = "cd".repeat(32);
     for secret in [
