@@ -34,11 +34,6 @@ SET legitimate_interest_reference = 'Needs review: document the legitimate-inter
 WHERE lawful_basis = 'legitimate_interests'
   AND legitimate_interest_reference IS NULL;
 
-UPDATE processing_activity
-SET consent_purpose = 'needs_review'
-WHERE lawful_basis = 'consent'
-  AND consent_purpose IS NULL;
-
 ALTER TABLE processing_activity
     ADD CONSTRAINT processing_activity_name_valid
         CHECK (btrim(name) <> '' AND char_length(btrim(name)) <= 120),
@@ -72,37 +67,7 @@ ALTER TABLE processing_activity
     ADD CONSTRAINT processing_activity_consent_purpose_valid
         CHECK (
             (lawful_basis = 'consent' AND consent_purpose IS NOT NULL
-                AND consent_purpose ~ '^[a-z][a-z0-9_]{0,63}
-            OR
-            (lawful_basis <> 'consent' AND consent_purpose IS NULL)
-        ),
-    ADD CONSTRAINT processing_activity_legitimate_interest_valid
-        CHECK (
-            (lawful_basis = 'legitimate_interests' AND legitimate_interest_reference IS NOT NULL
-                AND btrim(legitimate_interest_reference) <> ''
-                AND char_length(btrim(legitimate_interest_reference)) <= 500)
-            OR
-            (lawful_basis <> 'legitimate_interests' AND legitimate_interest_reference IS NULL)
-        );
-
-CREATE TABLE processing_activity_revision (
-    id uuid PRIMARY KEY,
-    activity_id uuid NOT NULL REFERENCES processing_activity,
-    revision_no integer NOT NULL CHECK (revision_no > 0),
-    created_at timestamptz NOT NULL DEFAULT now(),
-    created_by uuid NOT NULL REFERENCES person,
-    snapshot jsonb NOT NULL CHECK (jsonb_typeof(snapshot) = 'object'),
-    UNIQUE (activity_id, revision_no)
-);
-
-CREATE INDEX processing_activity_revision_history
-    ON processing_activity_revision (activity_id, revision_no DESC);
-
-COMMENT ON COLUMN retention_rule.data_type IS
-    'Globally unique for the current single-company-per-Backbone-install model; revisit for multi-company hosting.';
-COMMENT ON TABLE processing_activity_revision IS
-    'Append-only snapshots of company-level processing register changes; app role has no UPDATE or DELETE grant.';
-)
+                AND consent_purpose ~ '^[a-z][a-z0-9_]{0,63}$')
             OR
             (lawful_basis <> 'consent' AND consent_purpose IS NULL)
         ),
