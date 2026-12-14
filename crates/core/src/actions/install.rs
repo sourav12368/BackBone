@@ -778,4 +778,172 @@ mod tests {
         .unwrap();
         assert_eq!(counts, (0, 0));
     }
+    /// Wait out the end of a 30 second step so a code stays valid for the whole test.
+    async fn settle_step() {
+        while SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            % 30
+            > 24
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn owner_with_pending_reset(
+        pool: &PgPool,
+    ) -> (TOTP, Zeroizing<String>, [u8; 32], &'static str) {
+        use crate::actions::reset;
+        let (actor, mut input, _, secret) = prepared();
+        input.step = 0;
+        dispatch::<Install>(pool, Authority::Install(actor), input)
+            .await
+            .unwrap();
+        let key = [23; 32];
+        let email = "owner@example.invalid";
+        reset::request(pool, &key, email).await.unwrap();
+        let delivery = reset::claim(pool, &key).await.unwrap().unwrap();
+        let code = delivery.code.clone();
+        reset::finish(pool, delivery, true).await.unwrap();
+        let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, secret.to_vec()).unwrap();
+        (totp, code, key, email)
+    }
+
+    fn current(totp: &TOTP) -> Zeroizing<String> {
+        Zeroizing::new(totp.generate_current().unwrap())
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn reset_refuses_bad_requests_without_changing_anything(pool: PgPool) {
+        use crate::actions::reset;
+        settle_step().await;
+        let (totp, code, key, email) = owner_with_pending_reset(&pool).await;
+        let new_password = || Zeroizing::new(Uuid::now_v7().to_string());
+        let state = || async {
+            sqlx::query_as::<_, (String, i64, i64, i64)>(
+                "SELECT (SELECT password_hash FROM credential),
+                        (SELECT last_totp_step FROM totp),
+                        (SELECT count(*) FROM password_reset),
+                        (SELECT count(*) FROM event WHERE kind='password.changed')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let before = state().await;
+        let good_totp = current(&totp);
+        let wrong_totp = Zeroizing::new(
+            if good_totp.as_str() == "000000" {
+                "000001"
+            } else {
+                "000000"
+            }
+            .to_owned(),
+        );
+        let wrong_code = Zeroizing::new("00".repeat(16));
+
+        // Wrong code, wrong authenticator code, another account and a malformed code.
+        assert!(
+            reset::complete(
+                &pool,
+                &key,
+                email,
+                wrong_code,
+                good_totp.clone(),
+                new_password()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            reset::complete(&pool, &key, email, code.clone(), wrong_totp, new_password())
+                .await
+                .is_err()
+        );
+        assert!(
+            reset::complete(
+                &pool,
+                &key,
+                "someone-else@example.invalid",
+                code.clone(),
+                good_totp.clone(),
+                new_password()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            reset::complete(
+                &pool,
+                &key,
+                email,
+                Zeroizing::new("not-hex".to_owned()),
+                good_totp.clone(),
+                new_password()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(state().await, before, "a refused attempt changed state");
+
+        // An expired request is refused even with every other part right.
+        sqlx::query("UPDATE password_reset SET expires_at=clock_timestamp()-interval '1 minute'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            reset::complete(&pool, &key, email, code.clone(), good_totp, new_password())
+                .await
+                .is_err()
+        );
+        assert_eq!(state().await, before, "an expired request changed state");
+
+        // The failures did not burn the request: a live one still works.
+        sqlx::query("UPDATE password_reset SET expires_at=clock_timestamp()+interval '10 minutes'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        reset::complete(&pool, &key, email, code, current(&totp), new_password())
+            .await
+            .unwrap();
+        let after = state().await;
+        assert_ne!(after.0, before.0);
+        assert_eq!((after.2, after.3), (0, 1));
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn concurrent_redemption_of_one_code_succeeds_once(pool: PgPool) {
+        use crate::actions::reset;
+        settle_step().await;
+        let (totp, code, key, email) = owner_with_pending_reset(&pool).await;
+        let totp_code = current(&totp);
+        let attempt = |password: &str| {
+            reset::complete(
+                &pool,
+                &key,
+                email,
+                code.clone(),
+                totp_code.clone(),
+                Zeroizing::new(password.to_owned()),
+            )
+        };
+        let (a, b) = tokio::join!(
+            attempt("first-password-at-least-15"),
+            attempt("second-password-at-least-15")
+        );
+        assert_eq!(
+            [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+            1,
+            "exactly one redemption may win: {a:?} {b:?}"
+        );
+        let (changed, requests): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM event WHERE kind='password.changed'),
+                    (SELECT count(*) FROM password_reset)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((changed, requests), (1, 0));
+    }
 }
