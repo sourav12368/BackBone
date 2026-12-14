@@ -1,8 +1,18 @@
+use backbone_core::db;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    let url = std::env::var("DATABASE_URL").map_err(|_| std::io::Error::other("db.config"))?;
+    let pool = db::connect(&url)
+        .await
+        .map_err(|_| std::io::Error::other("db.connect"))?;
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("migrate")) {
+        return db::migrate(&pool)
+            .await
+            .map_err(|_| std::io::Error::other("db.migrate"));
+    }
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, backbone_web::router()).await
+    axum::serve(listener, backbone_web::router(pool)).await
 }

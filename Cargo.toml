@@ -8,6 +8,11 @@ publish = false
 
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 tower = { version = "0.5", features = ["util"] }
 backbone-web = { path = "crates/web" }
+backbone-core = { path = "crates/core" }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }

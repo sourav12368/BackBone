@@ -6,7 +6,8 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+backbone-core.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 tower.workspace = true

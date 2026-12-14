@@ -11,14 +11,37 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-  app:
+  migrate:
+    image: backbone-local:dev
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     depends_on:
       db:
         condition: service_healthy
+    command: ["migrate"]
     environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db/postgres
+  grants:
+    image: postgres:17-bookworm
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ./init-app.sh:/init-app.sh:ro
+    command: ["bash", "/init-app.sh"]
+    environment:
+      PGHOST: db
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Generate the app database password}
+  app:
+    image: backbone-local:dev
+    pull_policy: never
+    depends_on:
+      grants:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://app:${APP_DB_PASSWORD}@db/postgres
       LISTEN_ADDR: 0.0.0.0:8080
     ports:
       - "127.0.0.1:8080:8080"

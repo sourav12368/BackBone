@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE person SET status = 'inactive', updated_at = now() WHERE id = $1 AND status <> 'inactive'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f6bd4d0e2baa6bda6f0909c37e9caa826d858fa2eb270db4f96ef13c32988929"
+}
