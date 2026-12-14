@@ -137,6 +137,215 @@ impl Validate for Input {
     }
 }
 
+struct DefaultProcessingActivity {
+    data_type: &'static str,
+    name: &'static str,
+    purpose: &'static str,
+    lawful_basis: &'static str,
+    legitimate_interest_reference: Option<&'static str>,
+    data_subject_categories: &'static [&'static str],
+    personal_data_categories: &'static [&'static str],
+    recipient_categories: &'static [&'static str],
+    subprocessor_categories: &'static [&'static str],
+    retention_criteria: &'static str,
+    security_measures: &'static str,
+}
+
+async fn seed_processing_register(
+    tx: &mut Tx<'_>,
+    actor: Uuid,
+    company: Uuid,
+    company_name: &str,
+    owner_email: &str,
+) -> Result<(), ActionError> {
+    // Disabled 100-year placeholders make the register's retention links explicit
+    // without choosing or enforcing a legal retention period for the customer.
+    let seeds = [
+        DefaultProcessingActivity {
+            data_type: "staff_accounts",
+            name: "Staff accounts and authentication",
+            purpose: "Create and administer staff accounts and authenticate authorised users.",
+            lawful_basis: "legitimate_interests",
+            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: secure account administration and access control."),
+            data_subject_categories: &["employees", "administrators"],
+            personal_data_categories: &["name", "work email", "role assignments", "password hashes", "authenticator seed"],
+            recipient_categories: &["authorised company administrators", "hosting provider"],
+            subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
+            retention_criteria: "Retain while the account is active; review deactivation and any post-employment period. The linked placeholder rule is disabled and must be configured.",
+            security_measures: "Argon2id password hashing, encrypted TOTP seeds, secure session cookies, role-based access and append-only audit.",
+        },
+        DefaultProcessingActivity {
+            data_type: "sessions",
+            name: "Authenticated sessions",
+            purpose: "Maintain authenticated sessions and protect access to the company workspace.",
+            lawful_basis: "legitimate_interests",
+            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: maintain secure authenticated access."),
+            data_subject_categories: &["employees", "administrators"],
+            personal_data_categories: &["session token hashes", "session creation and expiry timestamps"],
+            recipient_categories: &["authorised security administrators", "hosting provider"],
+            subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
+            retention_criteria: "Sessions expire at their recorded expiry time; review the cleanup period. The linked placeholder rule is disabled and no scheduled deletion is active.",
+            security_measures: "Opaque token hashes, secure HTTP-only cookies, expiry checks and restricted database access.",
+        },
+        DefaultProcessingActivity {
+            data_type: "password_reset_codes",
+            name: "Password reset requests",
+            purpose: "Issue and validate one-time password reset requests for account recovery.",
+            lawful_basis: "legitimate_interests",
+            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: secure account recovery and prevention of account compromise."),
+            data_subject_categories: &["employees", "administrators"],
+            personal_data_categories: &["work email", "one-time reset code hashes", "request and expiry timestamps"],
+            recipient_categories: &["account holder", "authorised administrators", "email delivery provider when configured"],
+            subprocessor_categories: &["email delivery provider when configured", "cloud hosting provider"],
+            retention_criteria: "Reset material is short-lived and should be purged after expiry; review cleanup behaviour. The linked placeholder rule is disabled.",
+            security_measures: "Hashed one-time codes, expiry checks, rate limits and no plaintext reset-code storage.",
+        },
+        DefaultProcessingActivity {
+            data_type: "audit_log",
+            name: "Security and accountability audit log",
+            purpose: "Record administrative and security-relevant actions for accountability and incident investigation.",
+            lawful_basis: "legitimate_interests",
+            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: security monitoring, accountability and investigation."),
+            data_subject_categories: &["employees", "administrators", "customers", "leads"],
+            personal_data_categories: &["actor identifiers", "action names", "timestamps", "limited action metadata"],
+            recipient_categories: &["authorised company administrators", "hosting provider"],
+            subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
+            retention_criteria: "Set a documented security and legal retention period. Audit is append-only and is not deleted by retention jobs.",
+            security_measures: "Append-only audit records, least-privilege database grants and redaction of secrets and personal-data snapshots.",
+        },
+        DefaultProcessingActivity {
+            data_type: "personal_data_exports",
+            name: "Personal data access exports",
+            purpose: "Compile a person's personal data for a verified access request.",
+            lawful_basis: "legal_obligation",
+            legitimate_interest_reference: None,
+            data_subject_categories: &["employees", "customers", "leads"],
+            personal_data_categories: &["personal data already held by the enabled Backbone features"],
+            recipient_categories: &["verified data subject", "authorised privacy contact"],
+            subprocessor_categories: &[],
+            retention_criteria: "Export archives are generated in memory and are not retained by the application; document any separate request evidence retention.",
+            security_measures: "Permission-checked export, no-store response headers and exclusion of credentials, token hashes and raw audit snapshots.",
+        },
+        DefaultProcessingActivity {
+            data_type: "consent_records",
+            name: "Consent records and withdrawals",
+            purpose: "Record purpose-specific consent and withdrawals and demonstrate the person's choice.",
+            lawful_basis: "legal_obligation",
+            legitimate_interest_reference: None,
+            data_subject_categories: &["employees", "customers", "leads"],
+            personal_data_categories: &["consent purpose", "consent source", "given and withdrawn timestamps"],
+            recipient_categories: &["authorised privacy contact", "authorised company administrators"],
+            subprocessor_categories: &[],
+            retention_criteria: "Retain evidence for the approved accountability period; apply the documented erasure and anonymisation process where appropriate.",
+            security_measures: "Purpose and source validation, timestamped withdrawal, unique active consent per person and purpose, and restricted access.",
+        },
+        DefaultProcessingActivity {
+            data_type: "erasure_records",
+            name: "Personal data erasure requests",
+            purpose: "Respond to erasure requests by anonymising personal records and revoking access where applicable.",
+            lawful_basis: "legal_obligation",
+            legitimate_interest_reference: None,
+            data_subject_categories: &["employees", "customers", "leads"],
+            personal_data_categories: &["requesting person's identifier", "erasure action metadata", "completion timestamp"],
+            recipient_categories: &["authorised privacy contact", "authorised company administrators"],
+            subprocessor_categories: &[],
+            retention_criteria: "Retain only the minimum evidence needed to demonstrate completion; the linked placeholder rule is disabled.",
+            security_measures: "Permission-checked erasure, removal of credentials and memberships, anonymisation and append-only audit references.",
+        },
+        DefaultProcessingActivity {
+            data_type: "processing_register",
+            name: "Record of processing activities",
+            purpose: "Maintain the company's Article 30 record of processing activities and review its accuracy.",
+            lawful_basis: "legal_obligation",
+            legitimate_interest_reference: None,
+            data_subject_categories: &["employees", "administrators"],
+            personal_data_categories: &["privacy contact details", "administrator identifiers in revision history"],
+            recipient_categories: &["authorised company administrators", "supervisory authority on request"],
+            subprocessor_categories: &[],
+            retention_criteria: "Keep current and historical register revisions for the documented accountability period.",
+            security_measures: "All-scope administrative access, append-only revision snapshots, audit events and CSV export.",
+        },
+    ];
+
+    for seed in seeds {
+        sqlx::query(
+            "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
+             VALUES ($1,$2,$3,36500,false)
+             ON CONFLICT (data_type) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(actor)
+        .bind(seed.data_type)
+        .execute(&mut **tx)
+        .await?;
+
+        let activity_id = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO processing_activity (
+                id,created_by,company_id,data_type,name,purpose,lawful_basis,
+                data_subject_categories,personal_data_categories,recipient_categories,
+                retention_data_type,retention_criteria,security_measures,enabled,
+                controller_name,controller_contact,privacy_contact,processing_role,
+                subprocessor_categories,special_category_data,legitimate_interest_reference,
+                next_review_at
+             ) VALUES (
+                $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$4,$11,$12,true,
+                $13,$14,$14,'controller',$15,false,$16,CURRENT_DATE + 90
+             )
+             RETURNING id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(actor)
+        .bind(company)
+        .bind(seed.data_type)
+        .bind(seed.name)
+        .bind(seed.purpose)
+        .bind(seed.lawful_basis)
+        .bind(seed.data_subject_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
+        .bind(seed.personal_data_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
+        .bind(seed.recipient_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
+        .bind(seed.retention_criteria)
+        .bind(seed.security_measures)
+        .bind(company_name)
+        .bind(owner_email)
+        .bind(seed.subprocessor_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
+        .bind(seed.legitimate_interest_reference)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO processing_activity_revision
+                (id,activity_id,revision_no,created_by,snapshot)
+             SELECT $1,pa.id,1,$2,
+                    jsonb_build_object(
+                        'data_type',pa.data_type,'name',pa.name,'purpose',pa.purpose,
+                        'lawful_basis',pa.lawful_basis,
+                        'data_subject_categories',pa.data_subject_categories,
+                        'personal_data_categories',pa.personal_data_categories,
+                        'recipient_categories',pa.recipient_categories,
+                        'retention_data_type',pa.retention_data_type,
+                        'retention_criteria',pa.retention_criteria,
+                        'security_measures',pa.security_measures,
+                        'controller_name',pa.controller_name,
+                        'controller_contact',pa.controller_contact,
+                        'privacy_contact',pa.privacy_contact,
+                        'processing_role',pa.processing_role,
+                        'subprocessor_categories',pa.subprocessor_categories,
+                        'special_category_data',pa.special_category_data,
+                        'legitimate_interest_reference',pa.legitimate_interest_reference,
+                        'next_review_at',pa.next_review_at
+                    )
+             FROM processing_activity pa
+             WHERE pa.id=$3",
+        )
+        .bind(Uuid::now_v7())
+        .bind(actor)
+        .bind(activity_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 struct Install;
 
 impl Action for Install {
@@ -185,6 +394,7 @@ impl Action for Install {
         )
         .execute(&mut **tx)
         .await?;
+        seed_processing_register(tx, actor, company, &p.company, &p.email).await?;
         sqlx::query!(
             "INSERT INTO credential (id,created_by,person_id,password_hash) VALUES ($1,$2,$2,$3)",
             Uuid::now_v7(),
