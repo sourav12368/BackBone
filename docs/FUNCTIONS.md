@@ -22,6 +22,8 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
 | `core.person_erase` | `admin.people` (All) | Anonymises another non-owner, removes credentials/access, redacts events and detaches consent while preserving append-only audit references | `person.erased` |
+| `core.retention_save` | `admin.settings` (All) | Creates or updates one retention period per data type | `retention.changed` |
+| `core.retention_list` | `admin.settings` (All) | Lists configured retention periods | read only |
 | `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
