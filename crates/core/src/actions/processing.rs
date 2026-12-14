@@ -521,9 +521,17 @@ fn csv_for(activities: Vec<ProcessingActivity>) -> String {
     output
 }
 
-struct ExportInput;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportInput {
+    row_count: i32,
+}
+
 impl Validate for ExportInput {
     fn validate(&self) -> Result<(), ActionError> {
+        if self.row_count < 0 {
+            return Err(ActionError::Invalid);
+        }
         Ok(())
     }
 }
@@ -534,7 +542,7 @@ impl Action for Export {
     const CAPABILITY: &'static str = "admin.settings";
     const CHANGES_ACCESS: bool = false;
     type Input = ExportInput;
-    type Output = String;
+    type Output = ();
 
     async fn authorize(
         access: &Access,
@@ -548,36 +556,17 @@ impl Action for Export {
     }
 
     async fn execute(
-        access: &Access,
+        _: &Access,
         _: ExportInput,
-        tx: &mut Tx<'_>,
-    ) -> Result<(String, Vec<Event>), ActionError> {
-        let company_id = sqlx::query_scalar::<_, Uuid>(
-            "SELECT company_id FROM person WHERE id=$1 AND status='active'",
-        )
-        .bind(access.actor)
-        .fetch_one(&mut **tx)
-        .await?;
-        let activities = sqlx::query_as::<_, ProcessingActivity>(
-            "SELECT id::text AS id,data_type,name,purpose,lawful_basis,
-                    data_subject_categories,personal_data_categories,recipient_categories,
-                    transfer_details,transfer_safeguards,retention_data_type,retention_criteria,
-                    security_measures,enabled,controller_name,controller_contact,privacy_contact,
-                    processing_role,subprocessor_categories,special_category_data,
-                    special_category_condition,consent_purpose,legitimate_interest_reference,
-                    reviewed_at::text AS reviewed_at,next_review_at::text AS next_review_at,
-                    updated_at::text AS updated_at
-             FROM processing_activity
-             WHERE company_id=$1
-             ORDER BY data_type",
-        )
-        .bind(company_id)
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok((csv_for(activities), Vec::new()))
+        _: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        Ok(((), Vec::new()))
     }
 }
 
 pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
-    run::<Export>(ctx, ExportInput).await
+    let activities = list(ctx).await?;
+    let row_count = i32::try_from(activities.len()).map_err(|_| ActionError::Invalid)?;
+    run::<Export>(ctx, ExportInput { row_count }).await?;
+    Ok(csv_for(activities))
 }
