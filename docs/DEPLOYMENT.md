@@ -37,3 +37,44 @@ Nightly encrypted database and file backups copied off the server; 30 daily and 
 ## Monitoring
 
 Health endpoint, uptime alerts, disk and backup alerts, error tracking with personal data scrubbed, per-client version dashboard for the Backbone team.
+
+### Install the probes
+
+Run `deploy/monitor.py` once per minute on the VPS and separately on an
+independent approved EU host. Use the following root-only 0600 file at
+`/etc/install/monitor.json` on each. Set `external` to true on the independent
+host. Create `/var/lib/install` privately on the external host. The local
+probe needs Docker inspection rights. Keep its code and config root-owned.
+
+```json
+{"origin":"https://work.example.org","external":false}
+```
+
+Install this line in a root-owned cron file on each host.
+
+```cron
+* * * * * root /usr/bin/flock -n /run/lock/install-monitor /usr/bin/python3 /opt/install/deploy/monitor.py 2>&1 | /usr/bin/logger -t install-monitor
+```
+
+No telemetry is sent by default. After contractual approval, add a
+`receiver` property with a distinct private HTTPS webhook per probe. Do
+not put it in command arguments. Require the receiver to authenticate
+the sender, return 2xx, suppress request logs and page on missing
+heartbeats after three minutes. Send a page for each `alert` transition
+and clear it on `recovered`. The `failed` list repeats current problems.
+Delivery failure leaves state unacknowledged for retry. Route local
+delivery and configuration errors via a second approved channel.
+The local status file `/var/lib/install/monitor.json` records the running
+image ID for version inventory. Keep that mapping inside each install.
+
+| Signal | Operator response |
+| --- | --- |
+| Liveness, service or readiness | Compare both probes. Check TLS, active container and database separately. Halt rollout on a regression. |
+| Disk below 15% free | Expand storage. Preserve backups and audit history. |
+| Backup or drill | Investigate missing, failed, malformed or overdue results. Check repository access and repeat the recovery runbook. Limits are 24 hours and seven days from job start. |
+| Heartbeat, delivery, configuration or state | Check host reachability, cron, file permissions, receiver availability and the last acknowledgement. Confirm a recovery event. |
+
+Run the isolated HTTPS workflow before rollout. On staging, stop the
+service and then the probe separately. Confirm a real operator receives
+each alert and recovery. Record only event type and time. Never forward
+raw proxy, application or database logs.
