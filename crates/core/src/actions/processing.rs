@@ -150,7 +150,7 @@ impl Validate for ProcessingActivityInput {
                 self.processing_role.as_str(),
                 "controller" | "processor" | "joint_controller"
             )
-            || !valid_text(&self.controller_name, 160)
+            || !valid_text(&self.controller_name, 254)
             || !valid_text(&self.controller_contact, 254)
             || !valid_text(&self.privacy_contact, 254)
             || self
