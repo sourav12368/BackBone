@@ -375,6 +375,8 @@ impl Action for Install {
         let company = Uuid::now_v7();
         let role = Uuid::now_v7();
         let p = input.profile;
+        let company_name = p.company.clone();
+        let owner_email = p.email.clone();
         sqlx::query!(
             "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
             VALUES ($1,$2,$3,'Europe/London','GBP',1,'GB')",
@@ -394,7 +396,7 @@ impl Action for Install {
         )
         .execute(&mut **tx)
         .await?;
-        seed_processing_register(tx, actor, company, &p.company, &p.email).await?;
+        seed_processing_register(tx, actor, company, &company_name, &owner_email).await?;
         sqlx::query!(
             "INSERT INTO credential (id,created_by,person_id,password_hash) VALUES ($1,$2,$2,$3)",
             Uuid::now_v7(),
@@ -508,6 +510,15 @@ mod tests {
             (SELECT count(*) FROM event WHERE kind='company.installed' AND payload='{}')")
             .bind(actor).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, (1, 1, 1));
+        let seeded: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM processing_activity),
+                    (SELECT count(*) FROM processing_activity_revision),
+                    (SELECT count(*) FROM retention_rule WHERE enabled=false)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(seeded, (8, 8, 8));
     }
 
     #[sqlx::test(migrations = "../../migrations/core")]
