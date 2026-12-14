@@ -1,0 +1,250 @@
+use super::*;
+use axum::{body::Body, http::Request};
+use backbone_core::{
+    actions::settings::{self, Regional},
+    brand::Kit,
+};
+use leptos::prelude::*;
+
+fn html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"))
+}
+
+pub(super) fn redirect_if_html(
+    headers: &HeaderMap,
+    mut response: Response,
+    path: &'static str,
+) -> Response {
+    if html(headers) {
+        *response.status_mut() = StatusCode::SEE_OTHER;
+        response
+            .headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static(path));
+    }
+    response
+}
+
+#[derive(Clone)]
+enum Page {
+    Login(Option<&'static str>),
+    Region(Regional, bool),
+    Error(&'static str),
+}
+
+fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
+    let t = |key: &str| kit.text(key).unwrap_or_default();
+    let title = match page {
+        Page::Login(_) => t("sign-in"),
+        Page::Region(..) => t("regional"),
+        Page::Error(_) => t("unavailable"),
+    };
+    let signed_in = !matches!(page, Page::Login(_));
+    let brand = kit.name.clone();
+    let content=match page {
+        Page::Login(error)=>view!{
+            <p class="text-base-content/80">{t("sign-in-info")}</p>
+            {error.map(|key|view!{<p role="alert" class="alert alert-error">{t(key)}</p>})}
+            <form action="/sign-in" method="post" class="grid gap-5">
+                <label class="grid gap-2 text-sm font-semibold">{t("email")}
+                    <input class="input w-full" name="email" type="email" autocomplete="username" maxlength="254" required/>
+                </label>
+                <label class="grid gap-2 text-sm font-semibold">{t("password")}
+                    <input class="input w-full" name="password" type="password" autocomplete="current-password" required/>
+                </label>
+                <label class="grid gap-2 text-sm font-semibold">{t("authenticator-code")}
+                    <input class="input w-full tracking-widest" name="code" inputmode="numeric" autocomplete="one-time-code" minlength="6" maxlength="6" pattern="[0-9]{6}" required/>
+                    <span class="font-normal text-base-content/80">{t("code-hint")}</span>
+                </label>
+                <button class="btn btn-primary w-full" type="submit">{t("sign-in")}</button>
+            </form>
+        }.into_any(),
+        Page::Region(current,saved)=>{
+            let zones=settings::ZONES.iter().map(|&zone|view!{
+                <option value=zone selected={zone==current.timezone}>{zone.replace('_'," ")}</option>
+            }).collect_view();
+            let days=(1..=7).map(|day|view!{
+                <option value=day.to_string() selected={day==current.week_start}>{t(&format!("day-{day}"))}</option>
+            }).collect_view();
+            view!{
+                <p class="text-base-content/80">{t("regional-info")}</p>
+                {saved.then(||view!{<p role="status" class="alert alert-success">{t("saved")}</p>})}
+                <form action="/settings/region" method="post" class="grid gap-5">
+                    <label class="grid gap-2 text-sm font-semibold">{t("language")}
+                        <select name="locale" class="select w-full"><option value="en-GB">{t("english-gb")}</option></select>
+                    </label>
+                    <label class="grid gap-2 text-sm font-semibold">{t("time-zone")}
+                        <select name="timezone" class="select w-full">{zones}</select>
+                    </label>
+                    <label class="grid gap-2 text-sm font-semibold">{t("currency")}
+                        <select name="currency" class="select w-full">
+                            <option value="GBP" selected={current.currency=="GBP"}>{t("gbp")}</option>
+                            <option value="EUR" selected={current.currency=="EUR"}>{t("eur")}</option>
+                        </select>
+                    </label>
+                    <label class="grid gap-2 text-sm font-semibold">{t("week-start")}
+                        <select name="week_start" class="select w-full">{days}</select>
+                    </label>
+                    <button class="btn btn-primary w-full" type="submit">{t("save")}</button>
+                </form>
+            }.into_any()
+        },
+        Page::Error(key)=>view!{
+            <p role="alert">{t(key)}</p>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
+        }.into_any()
+    };
+    view! {
+        <!DOCTYPE html>
+        <html lang="en-GB">
+            <head>
+                <meta charset="utf-8"/>
+                <meta name="viewport" content="width=device-width,initial-scale=1"/>
+                <title>{title.clone()}" · "{brand.clone()}</title>
+                <link rel="stylesheet" href="/assets/app.css"/>
+                <link rel="stylesheet" href="/assets/theme.css"/>
+            </head>
+            <body class="min-h-screen bg-base-200 text-base-content">
+                <main class="min-h-screen grid place-items-center p-4 sm:p-8">
+                    <div class="card w-full max-w-4xl overflow-hidden shadow-xl bg-base-100 md:grid md:grid-cols-5">
+                        <div class="relative flex flex-col justify-between gap-6 bg-neutral text-neutral-content p-6 md:p-10 md:col-span-2">
+                            <div class="flex items-center justify-between gap-4">
+                                {if kit.logo.is_some(){
+                                    view!{<img class="max-h-12 max-w-full" src="/assets/logo.png" alt=brand/>}.into_any()
+                                }else{
+                                    view!{<span class="text-xl font-bold tracking-tight wrap-anywhere">{brand}</span>}.into_any()
+                                }}
+                                {signed_in.then(||view!{<form method="post" action="/sign-out"><button class="btn btn-ghost btn-sm" type="submit">{t("sign-out")}</button></form>})}
+                            </div>
+                            <svg aria-hidden="true" viewBox="0 0 240 230" class="hidden md:block w-full" fill="none" stroke="currentColor" stroke-width="1.4">
+                                {(0..13).map(|n|view!{
+                                    <rect x="56" y="30" width="128" height="170" rx="32" transform=format!("rotate({} 120 115)",n*7) opacity=format!("{}",0.25+n as f32*0.055)/>
+                                }).collect_view()}
+                            </svg>
+                            <span class="hidden md:block text-sm">{t("vendor-credit")}</span>
+                        </div>
+                        <section class="card-body gap-6 p-6 sm:p-10 md:col-span-3">
+                            <h1 class="text-3xl font-semibold tracking-tight">{title}</h1>
+                            {content}
+                        </section>
+                    </div>
+                </main>
+            </body>
+        </html>
+    }
+}
+
+async fn render_document(kit: Arc<Kit>, page: Page) -> Response {
+    // Direct handlers bypass the executor setup in Leptos route registration.
+    let _ = any_spawner::Executor::init_tokio();
+    leptos_axum::render_app_async(move || document(&kit, page.clone()))(Request::new(Body::empty()))
+        .await
+}
+
+async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
+    let mut response = render_document(auth.kit.clone(), page).await;
+    *response.status_mut() = status;
+    let h = response.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
+    response
+}
+
+pub(super) async fn login(State(auth): State<Arc<Auth>>) -> Response {
+    render(auth, Page::Login(None), StatusCode::OK).await
+}
+
+pub(super) async fn authenticate(
+    state: State<Arc<Auth>>,
+    peer: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    form: Result<Form<Credentials>, FormRejection>,
+) -> Response {
+    match sign_in(state.clone(), peer, headers.clone(), form).await {
+        Ok(response) => redirect_if_html(&headers, response, "/settings/region"),
+        Err(status) if html(&headers) => {
+            let key = if status == StatusCode::TOO_MANY_REQUESTS {
+                "sign-in-limited"
+            } else {
+                "sign-in-failed"
+            };
+            render(state.0, Page::Login(Some(key)), status).await
+        }
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn settings_response(
+    auth: Arc<Auth>,
+    headers: HeaderMap,
+    change: Option<Regional>,
+) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    let saved = change.is_some();
+    let result = async {
+        if let Some(input) = change {
+            actions::run::<settings::Save>(&ctx, input).await?;
+        }
+        settings::read(&ctx).await
+    }
+    .await;
+    match result {
+        Ok(data) => render(auth, Page::Region(data, saved), StatusCode::OK).await,
+        Err(error) => {
+            let status = plugin_failure(error);
+            let key = match status {
+                StatusCode::FORBIDDEN => "access-denied",
+                StatusCode::BAD_REQUEST => "settings-invalid",
+                _ => "settings-retry",
+            };
+            render(auth, Page::Error(key), status).await
+        }
+    }
+}
+
+pub(super) async fn region(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    settings_response(auth, headers, None).await
+}
+
+pub(super) async fn save(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<Regional>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let Ok(Form(input)) = form else {
+        return render(
+            auth,
+            Page::Error("settings-invalid"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    settings_response(auth, headers, Some(input)).await
+}
+#[cfg(test)]
+#[tokio::test]
+async fn login_document_renders() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
+    let response = render_document(Arc::new(kit), Page::Login(None)).await;
+    let body = axum::body::to_bytes(response.into_body(), 100000)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("/sign-in"));
+}

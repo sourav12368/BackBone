@@ -26,5 +26,6 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0018](0018-scope-precedence.md) | Resolve role, group and personal grants | Proposed |
 | [0019](0019-plugin-state.md) | Enforce live plugin switches | Proposed |
 | [0020](0020-runtime-brand-kit.md) | Validate brand kits at startup | Proposed |
+| [0021](0021-regional-settings.md) | Keep regional preferences on the company | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.

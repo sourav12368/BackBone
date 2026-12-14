@@ -9,6 +9,7 @@ import pty
 import re
 import secrets
 import select
+import subprocess
 import time
 from urllib.parse import urlencode
 
@@ -116,6 +117,10 @@ def read_plugins(path, status):
     conn.close()
     if response.status != status:
         raise RuntimeError(f"{path} expected {status}, got {response.status}")
+    if path == "/settings/region":
+        if b"access" not in payload or b'name="currency"' in payload:
+            raise RuntimeError("Expected a refusal without a settings form")
+        return None
     return json.loads(payload) if payload else None
 
 
@@ -130,6 +135,30 @@ post("/api/plugins", 204, "plugin=leads&enabled=false", cookie)
 read_plugins("/api/plugins/leads", 404)
 if read_plugins("/api/plugins", 200) != ["my_work"]:
     raise RuntimeError("Disabled plugin still visible")
+
+def fixture_sql(statement):
+    result = subprocess.run(
+        ["docker", "compose", "exec", "-T", "db", "psql", "-U", "postgres",
+         "-XAt", "-v", "ON_ERROR_STOP=1"],
+        input=statement, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+subprocess.run(["node", "scripts/check-screens.cjs"], input=cookie, text=True, check=True)
+regional = "locale=en-GB&timezone=UTC&currency=GBP&week_start=1"
+post("/settings/region", 403, regional, cookie, origin="https://other.invalid")
+snapshot = """SELECT timezone,currency,week_start,
+    (SELECT count(*) FROM event WHERE kind='settings.changed'),
+    (SELECT count(*) FROM audit_entry WHERE action='core.regional_save') FROM company;"""
+if fixture_sql(snapshot) != "Europe/Paris|EUR|7|1|1":
+    raise RuntimeError("Unexpected settings, event or audit count")
+
+# Withdraw privileges on the disposable fixture while its session remains active.
+fixture_sql("UPDATE role SET superadmin=false WHERE superadmin;")
+read_plugins("/settings/region", 403)
+post("/settings/region", 403, regional, cookie)
+if fixture_sql(snapshot) != "Europe/Paris|EUR|7|1|1":
+    raise RuntimeError("Refused settings request wrote data")
 
 post("/sign-out", 403, cookie=cookie, origin=None)
 if "Max-Age=0" not in post("/sign-out", 204, cookie=cookie):

@@ -321,3 +321,61 @@ async fn owner_switches_are_atomic_and_keep_plugin_state(pool: PgPool) {
     assert_eq!(id, restored);
     assert_eq!(counts(&pool).await, (2, 3, 4, 4));
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn regional_settings_require_full_access_and_audit_once(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let input = settings::Regional {
+        locale: "en-GB".into(),
+        timezone: "Europe/Paris".into(),
+        currency: "EUR".into(),
+        week_start: 7,
+    };
+    assert_eq!(settings::read(&ctx).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<settings::Save>(&ctx, input.clone()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+        SELECT gen_random_uuid(),created_by,id,'admin.settings','own' FROM role",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(settings::read(&ctx).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<settings::Save>(&ctx, input.clone()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::raw_sql("UPDATE role_grant SET scope='all'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let initial = settings::read(&ctx).await.unwrap();
+    assert_eq!(initial.currency, "GBP");
+    let mut invalid = input.clone();
+    invalid.timezone = "invalid".into();
+    assert_eq!(
+        run::<settings::Save>(&ctx, invalid).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(settings::read(&ctx).await.unwrap(), initial);
+    assert_eq!(counts(&pool).await, (2, 3, 0, 0));
+    run::<settings::Save>(&ctx, input.clone()).await.unwrap();
+    assert_eq!(settings::read(&ctx).await.unwrap(), input);
+    assert_eq!(counts(&pool).await, (2, 3, 1, 1));
+    for zone in settings::ZONES {
+        sqlx::query("UPDATE company SET timezone=$1")
+            .bind(zone)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert!(
+        sqlx::raw_sql("UPDATE company SET currency='XXX'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}

@@ -63,3 +63,11 @@
 **Gemini** Share a runtime loader. Check controls as well as text, preserve Fluent variables and inspect image dimensions before decoding. Remove metadata, disallow remote assets and escape displayed text.
 
 **Decision** Adopt [0020](../decisions/0020-runtime-brand-kit.md). Limit voice overrides to static label keys.
+
+## Q9 - 2026-12-14 - M1
+
+**Question** Where should regional preferences live and which permissions should protect the screen and action?
+
+**Gemini** Use company columns, require admin.settings with All on both paths and lock the company on writes. Validate in the database and application. Keep formatting reads separate, check Origin and verify a refusal writes nothing. Freeze currency changes once ledger data exists.
+
+**Decision** Follow [0021](../decisions/0021-regional-settings.md). Avoid sensitive data in events. Revisit the currency guard before adding financial records.
