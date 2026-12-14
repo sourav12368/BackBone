@@ -113,6 +113,11 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
         )
         .route("/gdpr/export", get(download_export))
         .route(
+            "/gdpr/consent",
+            get(screens::consent).post(screens::give_consent),
+        )
+        .route("/gdpr/consent/withdraw", post(screens::withdraw_consent))
+        .route(
             "/gdpr/processing-register.csv",
             get(download_processing_register),
         )

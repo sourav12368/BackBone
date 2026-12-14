@@ -27,6 +27,10 @@ pub enum ActionError {
     PluginDisabled,
     #[error("action.dependencies")]
     Dependencies(Vec<String>),
+    #[error("action.not_found")]
+    NotFound,
+    #[error("action.conflict")]
+    Conflict,
     #[error("action.storage")]
     Storage,
 }
@@ -205,6 +209,19 @@ pub async fn authorize_read(
     access(plugin, capability, ctx, tx).await
 }
 
+/// Resolve the caller from a live session, for reads limited to their own records.
+pub(crate) async fn self_actor(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id
+         WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
+         FOR SHARE OF s",
+    )
+    .bind(&ctx.session_hash[..])
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::Denied)
+}
+
 pub async fn run<A: Action>(ctx: &Ctx<'_>, input: A::Input) -> Result<A::Output, ActionError>
 where
     A::Input: DeserializeOwned,
@@ -240,21 +257,10 @@ async fn dispatch<A: Action>(
             actor,
             scope: Scope::Own,
         },
-        (Authority::Session(ctx), AuthorityKind::SelfSession) => {
-            let actor = sqlx::query_scalar::<_, Uuid>(
-                "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id
-                 WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
-                 FOR SHARE OF s",
-            )
-            .bind(&ctx.session_hash[..])
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(ActionError::Denied)?;
-            Access {
-                actor,
-                scope: Scope::Own,
-            }
-        }
+        (Authority::Session(ctx), AuthorityKind::SelfSession) => Access {
+            actor: self_actor(ctx, &mut tx).await?,
+            scope: Scope::Own,
+        },
         (Authority::Session(ctx), AuthorityKind::Session) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
             access(plugin, A::CAPABILITY, ctx, &mut tx).await?

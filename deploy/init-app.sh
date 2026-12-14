@@ -28,7 +28,7 @@ GRANT SELECT (role_id, capability, created_at) ON role_deny TO app;
 GRANT SELECT (group_id, capability, scope, created_at) ON group_grant TO app;
 GRANT SELECT (person_id, capability, scope, created_at) ON person_grant TO app;
 
-GRANT SELECT (id, person_id, purpose, source, given_at, withdrawn_at, anonymized_at) ON consent TO app;
+GRANT SELECT (id, person_id, purpose, source, notice_version, given_at, withdrawn_at, anonymized_at) ON consent TO app;
 GRANT INSERT ON consent TO app;
 GRANT UPDATE (withdrawn_at, updated_at) ON consent TO app;
 
