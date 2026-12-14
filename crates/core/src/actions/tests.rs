@@ -70,14 +70,16 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
                 '00000000-0000-0000-0000-000000000001',decode(repeat('01',40),'hex'),0);
         INSERT INTO password_reset
-            (id,created_by,person_id,code_digest,expires_at,outbox_enc,attempts,lease)
+            (id,created_at,updated_at,created_by,person_id,code_digest,expires_at,outbox_enc,attempts,lease)
         VALUES
-            (gen_random_uuid(),'00000000-0000-7000-8000-000000000001',
+            (gen_random_uuid(),now()+interval '10 seconds',now()+interval '10 seconds',
+             '00000000-0000-7000-8000-000000000001',
              '00000000-0000-0000-0000-000000000001',decode(repeat('ab',32),'hex'),
-             now()+interval '1 hour',NULL,1,NULL),
+             now()+interval '1 hour',convert_to('OWN_RESET_CIPHERTEXT_SENTINEL','UTF8'),2,
+             'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
             (gen_random_uuid(),'00000000-0000-7000-8000-000000000001',
              '00000000-0000-0000-0000-000000000002',decode(repeat('cd',32),'hex'),
-             now()+interval '1 hour',convert_to('RESET_CIPHERTEXT_SENTINEL','UTF8'),3,
+             now()+interval '1 hour',convert_to('OTHER_PERSON_RESET_CIPHERTEXT_SENTINEL','UTF8'),3,
              'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
         INSERT INTO event (id,created_at,created_by,kind,subject,payload)
         VALUES
@@ -133,7 +135,10 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
     assert_eq!(data.activity.len(), 2);
     assert_eq!(data.password_resets.len(), 1);
     assert_eq!(data.password_resets[0].request_status, "active");
-    assert_eq!(data.password_resets[0].delivery_status, "delivered");
+    assert_eq!(data.password_resets[0].delivery_status, "pending");
+    assert!(!data.password_resets[0].requested_at.is_empty());
+    assert!(!data.password_resets[0].updated_at.is_empty());
+    assert!(!data.password_resets[0].expires_at.is_empty());
     assert_eq!(data.password_reset_history.len(), 7);
     assert_eq!(
         data.password_reset_history
@@ -164,12 +169,15 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         "lease",
         "attempts",
         "next_attempt",
+        "OWN_RESET_CIPHERTEXT_SENTINEL",
+        "OTHER_PERSON_RESET_CIPHERTEXT_SENTINEL",
         "RESET_CIPHERTEXT_SENTINEL",
         "RESET_CODE_SENTINEL",
         "RESET_LEASE_SENTINEL",
         digest_a.as_str(),
         digest_b.as_str(),
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
     ] {
         assert!(!exported.contains(secret), "export leaked {secret}");
     }
