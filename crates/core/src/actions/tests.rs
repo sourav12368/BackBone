@@ -625,10 +625,19 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].data_type, "staff_records");
     assert_eq!(initial[0].name, "Staff records");
-    assert_eq!(initial[0].purpose, "Manage employment and payroll administration");
-    assert_eq!(initial[0].data_subject_categories, vec!["employees".to_owned()]);
+    assert_eq!(
+        initial[0].purpose,
+        "Manage employment and payroll administration"
+    );
+    assert_eq!(
+        initial[0].data_subject_categories,
+        vec!["employees".to_owned()]
+    );
     assert_eq!(initial[0].lawful_basis, "contract");
-    assert_eq!(initial[0].retention_data_type.as_deref(), Some("staff_records"));
+    assert_eq!(
+        initial[0].retention_data_type.as_deref(),
+        Some("staff_records")
+    );
     let original_id = initial[0].id.clone();
 
     processing::save(
@@ -724,7 +733,12 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     let visible = processing::list(&ctx).await.unwrap();
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].data_type, "staff_records");
-    assert!(processing::history(&ctx, "other_company").await.unwrap().is_empty());
+    assert!(
+        processing::history(&ctx, "other_company")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let (events, audits): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM event WHERE kind='processing.activity_changed'),
@@ -1025,8 +1039,11 @@ async fn processing_activity_consent_basis_and_special_category_are_linked(pool:
             transfer_details: None,
             transfer_safeguards: None,
             retention_data_type: None,
-            retention_criteria: "Retain while consent remains active and for the documented evidence period".to_owned(),
-            security_measures: "Purpose-specific consent, withdrawal and restricted access".to_owned(),
+            retention_criteria:
+                "Retain while consent remains active and for the documented evidence period"
+                    .to_owned(),
+            security_measures: "Purpose-specific consent, withdrawal and restricted access"
+                .to_owned(),
             enabled: true,
             controller_name: "Test Company".to_owned(),
             controller_contact: "owner@example.invalid".to_owned(),
@@ -1034,7 +1051,9 @@ async fn processing_activity_consent_basis_and_special_category_are_linked(pool:
             processing_role: "controller".to_owned(),
             subprocessor_categories: vec![],
             special_category_data: true,
-            special_category_condition: Some("Article 9 condition documented by the controller".to_owned()),
+            special_category_condition: Some(
+                "Article 9 condition documented by the controller".to_owned(),
+            ),
             consent_purpose: Some("marketing".to_owned()),
             legitimate_interest_reference: None,
             review_interval_days: 90,
