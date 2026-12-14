@@ -30,6 +30,7 @@
 
 - India's DPDP Act applies to staff and lead data; GDPR for clients abroad.
 - Consent recorded for leads and WhatsApp opt-in, with source and time.
+- Personal-data exports are generated in memory, audited and returned with no-store headers. They omit password hashes, authenticator seeds, session token hashes, reset-code material, event payloads and raw audit snapshots.
 - Telemetry from client installs only as disclosed in the client contract; usage counts, never personal data.
 
 ## Audit process

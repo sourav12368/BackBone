@@ -3,6 +3,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 mod deactivate;
+pub mod gdpr;
 pub mod install;
 pub mod plugins;
 pub mod reset;
@@ -222,6 +223,21 @@ async fn dispatch<A: Action>(
             actor,
             scope: Scope::Own,
         },
+        Authority::Session(ctx) if A::NAME == "core.person_export" => {
+            let actor = sqlx::query_scalar::<_, Uuid>(
+                "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id
+                 WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
+                 FOR SHARE OF s",
+            )
+            .bind(&ctx.session_hash[..])
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ActionError::Denied)?;
+            Access {
+                actor,
+                scope: Scope::Own,
+            }
+        }
         Authority::Session(ctx) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
             access(plugin, A::CAPABILITY, ctx, &mut tx).await?
