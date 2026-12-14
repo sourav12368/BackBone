@@ -145,7 +145,6 @@ mod tests {
         );
     }
 
-
     #[sqlx::test(migrations = "../../migrations/core")]
     async fn worker_delivery_uses_stub_and_records_success_failure_and_retry(pool: PgPool) {
         const PERSON: &str = "00000000-0000-0000-0000-000000000001";
