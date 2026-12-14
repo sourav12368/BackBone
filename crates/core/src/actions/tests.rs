@@ -677,6 +677,13 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     assert!(revisions[0].snapshot.contains("Staff and payroll records"));
     let csv = processing::export_csv(&ctx).await.unwrap();
     assert!(csv.contains("\"Staff and payroll records\""));
+    let exports: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_export'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(exports, 1);
     let creator: Uuid = sqlx::query_scalar(
         "SELECT created_by FROM processing_activity WHERE data_type='staff_records'",
     )
