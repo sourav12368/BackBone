@@ -343,7 +343,10 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((sessions, credentials, totp, resets, roles, teams, groups, grants), (0,0,0,0,0,0,0,0));
+    assert_eq!(
+        (sessions, credentials, totp, resets, roles, teams, groups, grants),
+        (0, 0, 0, 0, 0, 0, 0, 0)
+    );
 
     let manager: Option<Uuid> =
         sqlx::query_scalar("SELECT manager_id FROM team WHERE name='Target team'")
