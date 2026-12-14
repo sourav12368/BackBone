@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO role (id,created_by,name,superadmin) VALUES ($1,$2,'SuperAdmin',true)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9a9c556b8ef732133c78711a87a11a2e96476c32ec2263697f3d0fc0cd44873b"
+}

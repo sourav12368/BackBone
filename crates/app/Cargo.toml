@@ -9,3 +9,4 @@ axum.workspace = true
 backbone-web.workspace = true
 tokio.workspace = true
 backbone-core.workspace = true
+backbone-cli.workspace = true

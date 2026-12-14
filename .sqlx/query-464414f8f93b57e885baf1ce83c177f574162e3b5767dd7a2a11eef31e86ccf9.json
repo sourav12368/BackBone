@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO credential (id,created_by,person_id,password_hash) VALUES ($1,$2,$2,$3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "464414f8f93b57e885baf1ce83c177f574162e3b5767dd7a2a11eef31e86ccf9"
+}

@@ -1,0 +1,13 @@
+install-company = Company name
+install-name = Owner’s name
+install-email = Owner’s email address
+install-password = Choose a password with 15 to 256 characters
+install-confirm = Enter the password again
+install-seed = Add this key to your authenticator as a time-based account with six digits and a 30-second interval.
+install-code = Enter the current six-digit code
+install-invalid = Check the names, email, passwords and authenticator code, then try again.
+install-denied = Setup is unavailable. Use a private interactive terminal and check whether an owner already exists.
+install-key = Set FIELD_KEY to a secret key of 32 random bytes encoded as 64 hexadecimal characters.
+install-storage = Setup could not finish. Check the database connection, permissions and migrations.
+install-success = The owner account is ready. Wait for the next authenticator code before signing in.
+install-terminal = The terminal could not read or display the setup details. Try again in a private terminal.

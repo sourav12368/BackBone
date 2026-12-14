@@ -12,6 +12,12 @@ async fn main() -> std::io::Result<()> {
             .await
             .map_err(|_| std::io::Error::other("db.migrate"));
     }
+    if let Some(command) = std::env::args_os().nth(1) {
+        if command == "install" {
+            return backbone_cli::install(&pool).await;
+        }
+        return Err(std::io::Error::other("cli.unknown"));
+    }
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(addr).await?;
     axum::serve(listener, backbone_web::router(pool)).await

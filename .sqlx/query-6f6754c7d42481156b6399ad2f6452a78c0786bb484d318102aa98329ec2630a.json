@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)\n            VALUES ($1,$2,$3,'Europe/London','GBP',1,'GB')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6f6754c7d42481156b6399ad2f6452a78c0786bb484d318102aa98329ec2630a"
+}

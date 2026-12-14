@@ -8,6 +8,7 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
+| `core.install` | Private install terminal, empty company table | Creates the first owner with Argon2id and verified TOTP in one transaction | `company.installed` |
 | `core.sign_in` | public | Password check, TOTP if required, new session | `session.started` |
 | `core.sign_out` | self | Ends session | `session.ended` |
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
