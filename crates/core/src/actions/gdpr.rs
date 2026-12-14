@@ -1,8 +1,7 @@
 use super::*;
-use serde::Serialize;
 use sqlx::FromRow;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct PersonExport {
     pub exported_at: String,
     pub person: Person,
@@ -18,7 +17,7 @@ pub struct PersonExport {
     pub activity: Vec<ActivityMetadata>,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct Person {
     pub id: String,
     pub name: String,
