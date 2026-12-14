@@ -3,6 +3,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 mod deactivate;
+pub mod gdpr;
 pub mod install;
 pub mod plugins;
 pub mod reset;
