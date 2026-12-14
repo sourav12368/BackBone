@@ -116,7 +116,7 @@ def get_export(status):
     conn.request("GET", "/gdpr/export", headers={"Cookie": cookie})
     response = conn.getresponse()
     payload = response.read()
-    headers = dict(response.getheaders())
+    headers = {key.lower(): value for key, value in response.getheaders()}
     conn.close()
     if response.status != status:
         raise RuntimeError(f"/gdpr/export expected {status}, got {response.status}")
@@ -124,9 +124,9 @@ def get_export(status):
 
 
 export_headers, export_archive = get_export(200)
-if export_headers.get("Content-Type") != "application/zip" or \
-        "no-store" not in export_headers.get("Cache-Control", "") or \
-        "attachment;" not in export_headers.get("Content-Disposition", ""):
+if export_headers.get("content-type") != "application/zip" or \
+        "no-store" not in export_headers.get("cache-control", "") or \
+        "attachment;" not in export_headers.get("content-disposition", ""):
     raise RuntimeError("Personal data export headers are unsafe")
 with zipfile.ZipFile(io.BytesIO(export_archive)) as archive:
     if archive.testzip() is not None:
