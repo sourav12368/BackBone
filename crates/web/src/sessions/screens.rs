@@ -169,6 +169,16 @@ async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
     response
 }
 
+/// Plain-worded page for a download that was refused for rate or size.
+pub(super) async fn export_refused(auth: Arc<Auth>, status: StatusCode) -> Response {
+    let key = if status == StatusCode::TOO_MANY_REQUESTS {
+        "export-limited"
+    } else {
+        "export-too-large"
+    };
+    render(auth, Page::Error(key), status).await
+}
+
 pub(super) async fn login(State(auth): State<Arc<Auth>>) -> Response {
     render(auth, Page::Login(None), StatusCode::OK).await
 }

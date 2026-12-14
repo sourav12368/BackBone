@@ -34,6 +34,7 @@ struct Auth {
     limit: Mutex<Attempts>,
     requests: Mutex<Attempts>,
     confirmations: Mutex<Attempts>,
+    exports: Mutex<Attempts>,
 }
 
 struct Attempts {
@@ -127,6 +128,7 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
             limit: limit(),
             requests: limit(),
             confirmations: limit(),
+            exports: limit(),
         })))
 }
 
@@ -429,18 +431,51 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
     Ok(output)
 }
 
+/// Allow a download only if this session and this address are not asking too
+/// often. The session hash stands in for the account in the shared window.
+fn export_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), StatusCode> {
+    if auth
+        .exports
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &hex::encode(hash))
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
 async fn download_processing_register(
     State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let hash = session_hash(&headers)?;
+) -> Response {
+    let hash = match session_hash(&headers) {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = export_allowed(&auth, peer, &hash) {
+        return screens::export_refused(auth, status).await;
+    }
+    match register_csv(&auth, &hash).await {
+        Ok(response) => response,
+        Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
+        }
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn register_csv(auth: &Auth, hash: &[u8; 32]) -> Result<Response, StatusCode> {
     let csv = processing::export_csv(&Ctx {
         pool: &auth.pool,
-        session_hash: &hash,
+        session_hash: hash,
     })
     .await
     .map_err(|error| match error {
         ActionError::Denied => StatusCode::FORBIDDEN,
+        ActionError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::Invalid => StatusCode::BAD_REQUEST,
         _ => StatusCode::FORBIDDEN,
@@ -462,20 +497,44 @@ async fn download_processing_register(
 
 async fn download_export(
     State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let hash = session_hash(&headers)?;
+) -> Response {
+    let hash = match session_hash(&headers) {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = export_allowed(&auth, peer, &hash) {
+        return screens::export_refused(auth, status).await;
+    }
     let data = actions::gdpr::export(&Ctx {
         pool: &auth.pool,
         session_hash: &hash,
     })
-    .await
-    .map_err(|error| match error {
-        ActionError::Denied => StatusCode::UNAUTHORIZED,
-        ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::FORBIDDEN,
-    })?;
-    Ok(export_response(export_archive(&data)?))
+    .await;
+    export_result(auth, data, StatusCode::UNAUTHORIZED).await
+}
+
+/// Turn an export result into the archive, or into a status the caller can act on.
+async fn export_result(
+    auth: Arc<Auth>,
+    data: Result<actions::gdpr::PersonExport, ActionError>,
+    denied: StatusCode,
+) -> Response {
+    match data {
+        Ok(data) => match export_archive(&data) {
+            Ok(archive) => export_response(archive),
+            Err(status) => status.into_response(),
+        },
+        Err(ActionError::TooLarge) => {
+            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
+        }
+        Err(ActionError::Denied) => denied.into_response(),
+        Err(ActionError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(ActionError::Invalid) => StatusCode::BAD_REQUEST.into_response(),
+        Err(ActionError::Storage) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::FORBIDDEN.into_response(),
+    }
 }
 
 /// The JSON and CSV archive both exports share, so they cannot drift.
@@ -744,11 +803,20 @@ fn export_response(archive: Vec<u8>) -> Response {
 /// An administrator exports a person who cannot sign in themselves.
 async fn download_export_admin(
     State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Response, StatusCode> {
-    let hash = session_hash(&headers)?;
-    let target = id.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+) -> Response {
+    let hash = match session_hash(&headers) {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    let Ok(target) = id.parse() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Err(status) = export_allowed(&auth, peer, &hash) {
+        return screens::export_refused(auth, status).await;
+    }
     let data = actions::gdpr::export_admin(
         &Ctx {
             pool: &auth.pool,
@@ -756,20 +824,31 @@ async fn download_export_admin(
         },
         target,
     )
-    .await
-    .map_err(|error| match error {
-        ActionError::Denied => StatusCode::FORBIDDEN,
-        ActionError::NotFound => StatusCode::NOT_FOUND,
-        ActionError::Invalid => StatusCode::BAD_REQUEST,
-        ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::FORBIDDEN,
-    })?;
-    Ok(export_response(export_archive(&data)?))
+    .await;
+    export_result(auth, data, StatusCode::FORBIDDEN).await
 }
 
 #[cfg(test)]
 mod export_tests {
     use super::*;
+
+    #[test]
+    fn exports_are_throttled_per_session_and_a_second_session_is_unaffected() {
+        let mut attempts = Attempts {
+            key: [3; 32],
+            window: VecDeque::new(),
+        };
+        let now = Instant::now();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let first = hex::encode([1u8; 32]);
+        let second = hex::encode([2u8; 32]);
+        for _ in 0..8 {
+            assert!(attempts.allow(now, ip, &first));
+        }
+        assert!(!attempts.allow(now, ip, &first), "ninth in a minute");
+        assert!(attempts.allow(now, ip, &second), "another session");
+        assert!(attempts.allow(now + Duration::from_secs(60), ip, &first));
+    }
 
     #[test]
     fn csv_fields_escape_quotes_and_commas() {

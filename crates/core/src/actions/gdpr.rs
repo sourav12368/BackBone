@@ -158,6 +158,20 @@ impl Action for Export {
 
 /// Export one person of the caller's company. Shared by the self and admin
 /// exports so the two can never drift; the caller decides who may run it.
+/// The most rows one section of a personal-data export may hold. A larger result
+/// is refused, never silently cut: a partial export would look complete.
+pub const EXPORT_ROW_CAP: usize = 10_000;
+
+/// One more than the cap, so an over-size section is noticed without reading it all.
+const FETCH_LIMIT: i64 = EXPORT_ROW_CAP as i64 + 1;
+
+fn capped<T>(rows: Vec<T>) -> Result<Vec<T>, ActionError> {
+    if rows.len() > EXPORT_ROW_CAP {
+        return Err(ActionError::TooLarge);
+    }
+    Ok(rows)
+}
+
 async fn build(actor: Uuid, id: Uuid, tx: &mut Tx<'_>) -> Result<PersonExport, ActionError> {
     let company_id = sqlx::query_scalar::<_, Uuid>("SELECT company_id FROM person WHERE id=$1")
         .bind(actor)
@@ -200,11 +214,14 @@ async fn build(actor: Uuid, id: Uuid, tx: &mut Tx<'_>) -> Result<PersonExport, A
         "SELECT r.id::text AS role_id,r.name AS role_name,r.superadmin::text AS superadmin,
                 pr.created_at::text AS joined_at
          FROM person_role pr JOIN role r ON r.id=pr.role_id
-         WHERE pr.person_id=$1 ORDER BY r.name",
+         WHERE pr.person_id=$1 ORDER BY r.name
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let roles = capped(roles)?;
     let teams = sqlx::query_as::<_, TeamMembership>(
         "SELECT t.id::text AS team_id,t.name AS team_name,
                 CASE WHEN t.manager_id=$1 THEN 'manager' ELSE 'member' END AS relationship,
@@ -213,20 +230,26 @@ async fn build(actor: Uuid, id: Uuid, tx: &mut Tx<'_>) -> Result<PersonExport, A
          FROM team t LEFT JOIN team_member tm
             ON tm.team_id=t.id AND tm.person_id=$1
          WHERE t.manager_id=$1 OR tm.person_id=$1
-         ORDER BY t.name",
+         ORDER BY t.name
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let teams = capped(teams)?;
     let groups = sqlx::query_as::<_, GroupMembership>(
         "SELECT g.id::text AS group_id,g.name AS group_name,
                 gm.created_at::text AS joined_at
          FROM group_member gm JOIN \"group\" g ON g.id=gm.group_id
-         WHERE gm.person_id=$1 ORDER BY g.name",
+         WHERE gm.person_id=$1 ORDER BY g.name
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let groups = capped(groups)?;
     let permissions = sqlx::query_as::<_, Permission>(
         "SELECT source_kind,source_name,capability,scope,granted_at FROM (
             SELECT 'role'::text AS source_kind,r.name AS source_name,
@@ -244,30 +267,39 @@ async fn build(actor: Uuid, id: Uuid, tx: &mut Tx<'_>) -> Result<PersonExport, A
             UNION ALL
             SELECT 'person'::text,''::text,pg.capability,pg.scope,pg.created_at::text
             FROM person_grant pg WHERE pg.person_id=$1
-         ) grants ORDER BY source_kind,source_name,capability",
+         ) grants ORDER BY source_kind,source_name,capability
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let permissions = capped(permissions)?;
     let sessions = sqlx::query_as::<_, SessionMetadata>(
         "SELECT created_at::text AS created_at,expires_at::text AS expires_at,
                 (expires_at>clock_timestamp())::text AS active
-         FROM session WHERE person_id=$1 ORDER BY created_at",
+         FROM session WHERE person_id=$1 ORDER BY created_at
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let sessions = capped(sessions)?;
     let events = sqlx::query_as::<_, EventMetadata>(
         "SELECT id::text AS id,kind,created_at::text AS occurred_at,
                 processed_at::text AS processed_at,attempts::text AS attempts,
                 CASE WHEN subject=$1 AND created_by=$1 THEN 'created_and_about_person'
                      WHEN subject=$1 THEN 'about_person'
                      ELSE 'created_by_person' END AS relationship
-         FROM event WHERE subject=$1 OR created_by=$1 ORDER BY created_at",
+         FROM event WHERE subject=$1 OR created_by=$1 ORDER BY created_at
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let events = capped(events)?;
     let activity = sqlx::query_as::<_, ActivityMetadata>(
         "SELECT id::text AS id,action,at::text AS occurred_at,
                 CASE WHEN actor=$1 AND subject=$1 AND created_by=$1 THEN 'created_performed_and_about_person'
@@ -277,19 +309,25 @@ async fn build(actor: Uuid, id: Uuid, tx: &mut Tx<'_>) -> Result<PersonExport, A
                      ELSE 'created_by_person' END AS relationship
          FROM audit_entry
          WHERE actor=$1 OR subject=$1 OR created_by=$1
-         ORDER BY at",
+         ORDER BY at
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let activity = capped(activity)?;
     let consents = sqlx::query_as::<_, Consent>(
         "SELECT id::text AS id,purpose,source,given_at::text AS given_at,
                 withdrawn_at::text AS withdrawn_at,anonymized_at::text AS anonymized_at
-         FROM consent WHERE person_id=$1 ORDER BY given_at",
+         FROM consent WHERE person_id=$1 ORDER BY given_at
+         LIMIT $2",
     )
     .bind(id)
+    .bind(FETCH_LIMIT)
     .fetch_all(&mut **tx)
     .await?;
+    let consents = capped(consents)?;
     let exported_at: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
         .fetch_one(&mut **tx)
         .await?;

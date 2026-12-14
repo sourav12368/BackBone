@@ -412,9 +412,11 @@ pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<ProcessingActivity>, ActionError>
                 updated_at::text AS updated_at
          FROM processing_activity
          WHERE company_id=$1
-         ORDER BY data_type",
+         ORDER BY data_type
+         LIMIT $2",
     )
     .bind(company_id)
+    .bind(REGISTER_ROW_CAP as i64 + 1)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -564,8 +566,15 @@ impl Action for Export {
     }
 }
 
+/// The most activities one register export may hold; a larger register is
+/// refused rather than cut, so the file never looks complete when it is not.
+pub const REGISTER_ROW_CAP: usize = 5_000;
+
 pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
     let activities = list(ctx).await?;
+    if activities.len() > REGISTER_ROW_CAP {
+        return Err(ActionError::TooLarge);
+    }
     let row_count = i32::try_from(activities.len()).map_err(|_| ActionError::Invalid)?;
     run::<Export>(ctx, ExportInput { row_count }).await?;
     Ok(csv_for(activities))
