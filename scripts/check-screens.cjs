@@ -14,8 +14,13 @@ async function check() {
     const page = await context.newPage();
     for (const route of ['/sign-in', '/settings/region']) {
       if (route.includes('settings')) {
-        await context.addCookies([{ name: '__Host-session', value: token, url: origin + '/',
-          secure: true, httpOnly: true, sameSite: 'Strict' }]);
+        // Let Chrome apply the host-only cookie as an HTTP response on localhost.
+        await page.route(origin + '/test-session', route => route.fulfill({
+          status: 200, contentType: 'text/html', body: '<!doctype html>',
+          headers: {'Set-Cookie': '__Host-session=' + token + '; Path=/; Secure; HttpOnly; SameSite=Strict'}
+        }), {times: 1});
+        await page.goto(origin + '/test-session');
+        assert((await context.cookies(origin)).some(cookie => cookie.name === '__Host-session'));
       }
       const response = await page.goto(origin + route);
       assert.equal(response.status(), 200);
