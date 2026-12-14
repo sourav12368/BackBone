@@ -102,6 +102,7 @@ async fn legally_retained(tx: &mut Tx<'_>) -> Result<Option<String>, ActionError
 impl Action for Erase {
     const NAME: &'static str = "core.person_erase";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = true;
     type Input = EraseInput;
     type Output = ();
@@ -269,6 +270,7 @@ impl Action for SetHold {
     const CAPABILITY: &'static str = "admin.people";
     // A hold decides whether an erasure may run, so it serialises with it.
     const CHANGES_ACCESS: bool = true;
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     type Input = HoldInput;
     type Output = ();
 

@@ -31,7 +31,7 @@ GRANT SELECT (role_id, capability, created_at) ON role_deny TO app;
 GRANT SELECT (group_id, capability, scope, created_at) ON group_grant TO app;
 GRANT SELECT (person_id, capability, scope, created_at) ON person_grant TO app;
 
-GRANT SELECT (id, person_id, purpose, source, given_at, withdrawn_at, anonymized_at) ON consent TO app;
+GRANT SELECT (id, person_id, purpose, source, notice_version, given_at, withdrawn_at, anonymized_at) ON consent TO app;
 GRANT INSERT ON consent TO app;
 GRANT UPDATE (withdrawn_at, updated_at) ON consent TO app;
 
@@ -61,8 +61,12 @@ GRANT UPDATE (
     reviewed_at, next_review_at, updated_at
 ) ON processing_activity TO app;
 GRANT SELECT, INSERT ON processing_activity_revision TO app;
-GRANT INSERT ON audit_entry TO app;
 GRANT INSERT (id, created_by, kind, subject) ON event TO app;
+-- Audit rows carry references only. The app role can insert the reference
+-- columns and nothing else: `before` and `after` stay out of reach, and rows
+-- cannot be changed or removed. See decision 0027.
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON audit_entry FROM app;
+GRANT INSERT (id, created_by, actor_kind, actor, action, subject) ON audit_entry TO app;
 
 -- Hold and erasure records are append-only: insert and read, never rewrite.
 GRANT SELECT, INSERT ON person_hold TO app;

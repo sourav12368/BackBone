@@ -87,6 +87,7 @@ struct SignIn;
 impl Action for SignIn {
     const NAME: &'static str = "core.sign_in";
     const CAPABILITY: &'static str = "public";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Credentials;
     const CHANGES_ACCESS: bool = false;
     type Input = Proof;
     type Output = ();
@@ -153,6 +154,7 @@ struct SignOut;
 impl Action for SignOut {
     const NAME: &'static str = "core.sign_out";
     const CAPABILITY: &'static str = "self";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Revoke;
     const CHANGES_ACCESS: bool = false;
     type Input = Revoke;
     type Output = ();

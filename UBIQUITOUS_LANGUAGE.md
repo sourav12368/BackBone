@@ -44,7 +44,11 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Source` | Source | Where a lead came from: Meta form, website, CSV, manual |
 | `Radar` | Radar | The list of leads and work going cold or overdue |
 | `OptIn` | WhatsApp consent | Recorded permission to send a person WhatsApp messages |
-| `Consent` | Consent | Recorded permission for a named purpose, with its source and given/withdrawn times; separate from role access |
+| `Consent` | Consent | Recorded permission from a staff member for a named purpose, with the notice version shown, the server-recorded capture method and given/withdrawn times; separate from role access and never used for marketing |
+| `MarketingPermission` | Marketing permission | Per-channel permission for a lead, customer or WhatsApp contact to receive marketing, with its basis and notice version |
+| `MarketingSuppression` | Do not contact | Permanent per-company, per-channel record that an address or number must not be marketed to |
+| `SoleTrader` | Sole trader | One person trading under a name; treated as an individual for marketing |
+| `NoticeVersion` | Notice version | The published version of the privacy notice a person was shown, such as `2026-01-v1`; `unrecorded` marks a record created before it was captured |
 | `ProcessingActivity` | Processing activity | A company-level record of a purpose, lawful basis, data categories, recipients, transfers, retention criteria and safeguards |
 | `ProcessingActivityRevision` | Processing activity revision | An append-only snapshot of a processing activity after a save |
 
