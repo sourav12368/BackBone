@@ -651,7 +651,14 @@ async fn download_export(
         (
             "consents.csv",
             csv_file(
-                &["id", "purpose", "source", "given_at", "withdrawn_at", "anonymized_at"],
+                &[
+                    "id",
+                    "purpose",
+                    "source",
+                    "given_at",
+                    "withdrawn_at",
+                    "anonymized_at",
+                ],
                 data.consents
                     .iter()
                     .map(|row| {
