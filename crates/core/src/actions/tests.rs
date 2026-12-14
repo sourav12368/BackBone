@@ -147,9 +147,9 @@ async fn reset_cleanup_removes_expired_and_inactive_but_preserves_active_queue(p
         .unwrap();
 
     for (person_id, interval, payload) in [
-        (ACTOR, "1 hour", vec![0xA1; 64]),
-        (TARGET, "1 hour", vec![0xB2; 64]),
-        (third, "-1 minute", vec![0xC3; 64]),
+        (ACTOR, "1 hour", vec![0xA1_u8; 64]),
+        (TARGET, "1 hour", vec![0xB2_u8; 64]),
+        (third, "-1 minute", vec![0xC3_u8; 64]),
     ] {
         sqlx::query(
             "INSERT INTO password_reset
