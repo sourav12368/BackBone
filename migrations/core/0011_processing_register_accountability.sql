@@ -55,6 +55,14 @@ ALTER TABLE processing_activity
             AND processing_text_array_valid(recipient_categories, 1, 20, 120)
             AND processing_text_array_valid(subprocessor_categories, 0, 20, 120)
         ),
+    ADD CONSTRAINT processing_activity_transfer_valid
+        CHECK (
+            (transfer_details IS NULL AND transfer_safeguards IS NULL)
+            OR
+            (transfer_details IS NOT NULL AND transfer_safeguards IS NOT NULL
+                AND btrim(transfer_details) <> '' AND char_length(btrim(transfer_details)) <= 1000
+                AND btrim(transfer_safeguards) <> '' AND char_length(btrim(transfer_safeguards)) <= 1000)
+        ),
     ADD CONSTRAINT processing_activity_controller_valid
         CHECK (
             btrim(controller_name) <> '' AND char_length(btrim(controller_name)) <= 254
