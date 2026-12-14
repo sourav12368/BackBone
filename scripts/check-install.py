@@ -135,7 +135,7 @@ with zipfile.ZipFile(io.BytesIO(export_archive)) as archive:
     expected = {
         "personal-data.json", "person.csv", "company.csv", "credentials.csv",
         "authenticator.csv", "roles.csv", "teams.csv", "groups.csv",
-        "permissions.csv", "sessions.csv", "events.csv", "activity.csv",
+        "permissions.csv", "sessions.csv", "events.csv", "activity.csv", "consents.csv",
     }
     if set(archive.namelist()) != expected:
         raise RuntimeError("Personal data export is missing a collection")
