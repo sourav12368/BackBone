@@ -842,7 +842,10 @@ mod export_tests {
             "next_attempt",
             "ciphertext",
         ] {
-            assert!(!json.contains(secret), "JSON contains internal field {secret}");
+            assert!(
+                !json.contains(secret),
+                "JSON contains internal field {secret}"
+            );
         }
     }
 
