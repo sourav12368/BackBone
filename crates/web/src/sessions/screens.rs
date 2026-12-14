@@ -136,11 +136,15 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
     }
 }
 
+async fn render_document(kit: Arc<Kit>, page: Page) -> Response {
+    // Direct handlers bypass the executor setup in Leptos route registration.
+    let _ = any_spawner::Executor::init_tokio();
+    leptos_axum::render_app_async(move || document(&kit, page.clone()))(Request::new(Body::empty()))
+        .await
+}
+
 async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
-    let mut response = leptos_axum::render_app_async(move || document(&auth.kit, page.clone()))(
-        Request::new(Body::empty()),
-    )
-    .await;
+    let mut response = render_document(auth.kit.clone(), page).await;
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -232,4 +236,15 @@ pub(super) async fn save(
         .await;
     };
     settings_response(auth, headers, Some(input)).await
+}
+#[cfg(test)]
+#[tokio::test]
+async fn login_document_renders() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
+    let response = render_document(Arc::new(kit), Page::Login(None)).await;
+    let body = axum::body::to_bytes(response.into_body(), 100000)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("/sign-in"));
 }

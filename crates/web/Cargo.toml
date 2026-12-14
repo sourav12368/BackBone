@@ -15,6 +15,7 @@ hmac.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
 leptos.workspace = true
+any_spawner.workspace = true
 leptos_axum.workspace = true
 
 [dev-dependencies]

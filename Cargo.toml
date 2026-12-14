@@ -33,4 +33,5 @@ semver = { version = "1", features = ["serde"] }
 png = "0.18"
 unicode-segmentation = "1"
 leptos = { version = "0.8", features = ["ssr"] }
+any_spawner = { version = "0.3", features = ["tokio"] }
 leptos_axum = "0.8"

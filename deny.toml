@@ -8,3 +8,10 @@ private = { ignore = true }
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+[[licenses.exceptions]]
+name = "base16"
+allow = ["CC0-1.0"]
+
+[[licenses.exceptions]]
+name = "xxhash-rust"
+allow = ["BSL-1.0"]

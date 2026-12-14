@@ -247,6 +247,7 @@ dependencies = [
 name = "backbone-web"
 version = "0.1.0"
 dependencies = [
+ "any_spawner",
  "axum",
  "backbone-core",
  "getrandom 0.4.4",
