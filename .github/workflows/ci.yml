@@ -79,5 +79,13 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/screen-tests" --ignore-scripts --no-audit --no-fund playwright-core@1.66.0 axe-core@4.14.1
           NODE_PATH="$RUNNER_TEMP/screen-tests/node_modules" python3 scripts/check-install.py
+      - name: Restore the enrolled install in an isolated PostgreSQL 17 cluster
+        run: |
+          docker build -t recovery-test - < deploy/recovery.Dockerfile
+          export PGPASSWORD=$(sed -n 's/^POSTGRES_PASSWORD=//p' .env)
+          docker run --rm --network "container:$(docker compose ps -q db)" \
+            -e PGHOST=127.0.0.1 -e PGUSER=postgres -e PGPASSWORD \
+            -v "$PWD/deploy:/ops/deploy:ro" -v "$PWD/scripts:/ops/scripts:ro" \
+            -v "$PWD/brand:/ops/brand:ro" recovery-test scripts/check-backup.sh
       - if: always()
         run: docker compose down

@@ -1,0 +1,36 @@
+name: Install twice
+on:
+  pull_request:
+    paths:
+      - 'deploy/install.sh'
+      - 'deploy/production.yml'
+      - 'deploy/start.sh'
+      - 'scripts/check-vps.sh'
+      - 'scripts/check-install.py'
+      - '.github/workflows/installer.yml'
+permissions:
+  contents: read
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Assemble reviewed deployment components from the independent PRs
+        run: |
+          for item in bd904b1abc493989aecad36bf8972b0e7edaebd0:{backup.sh,recovery.Dockerfile} \
+                      a8f16653161e9067ae0a66f11592c0b897d639e5:{Caddyfile,proxy.Dockerfile} \
+                      d35f267ba2cb3a32a3b71dcd7b44ffba652e7180:credentials.py; do
+            file=deploy/${item#*:}
+            if [ ! -f "$file" ]; then git show "${item%:*}:$file" > "$file"; fi
+          done
+          sudo apt-get update -qq
+          sudo apt-get install -y age cron
+          sudo systemctl start cron
+          docker pull postgres:17-bookworm
+          docker build -t install-recovery:local - < deploy/recovery.Dockerfile
+          docker build -t install-edge:local - < deploy/proxy.Dockerfile
+          docker build -t install-app:local -f deploy/Dockerfile .
+      - run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" scripts/check-vps.sh

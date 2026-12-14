@@ -2,6 +2,41 @@
 
 One private install per client: its own VPS (or VM), its own database, its own domain (for example `work.client.com`), its own brand kit.
 
+## TLS and trusted proxy runbook
+
+Use one direct Internet edge per EU VPS. No other load balancer, CDN or
+trusted forwarding range is configured. Build the non-root proxy with
+`docker build -t edge - < deploy/proxy.Dockerfile`. It pins Caddy and the
+Apache-2.0 rate-limit module. Run the isolated test in
+`.github/workflows/proxy.yml` before installing it.
+
+1. Confirm both DNS address families point only at this host. Restrict SSH
+   to operators with keys, enable security updates and allow inbound TCP
+   80 and 443. Do not publish the database, app or Caddy admin port. Use
+   a private app network shared only with the proxy. Disable any Docker
+   address translation that hides original client IPs or refuse rollout.
+2. Mount `deploy/Caddyfile` at `/etc/caddy/Caddyfile` read-only and persist
+   private volumes at `/data` and `/config`, writable by UID 65532. Set
+   `DOMAIN` to a validated DNS name and `UPSTREAM` to the private app
+   address (default `blue:8080`). Set the app's `PUBLIC_ORIGIN` to the
+   exact HTTPS origin without a trailing slash. Leave port overrides unset.
+3. Check `caddy validate --config /etc/caddy/Caddyfile` inside the proxy.
+   Caddy obtains and renews the certificate. Verify the HTTP redirect,
+   public certificate chain, HSTS, CSP, `/healthz` and `/readyz` from
+   outside. Monitor expiry and rehearse renewal against a staging CA.
+   On failure keep the app private and return to the last validated config.
+4. Use two external test addresses to repeat the container test. Prove the
+   upstream sees a single client address and unchanged Origin. Confirm
+   private ports are inaccessible and proxy failures leak no request data.
+
+Each peer gets 60 attempts per minute across authentication routes and a
+separate export budget. Restart clears these in-memory limits. Raw proxy
+logs are disabled. Use independent probes for failures. **Go-live remains
+blocked** until the app trusts the single forwarded address exclusively
+from this proxy. Today its own limits count the proxy socket for all users
+([decision 0017](decisions/0017-login-limits.md)). Verify both layers on
+sign-in, recovery and exports before approval.
+
 ## Environments
 
 | Environment | Purpose |
@@ -12,13 +47,55 @@ One private install per client: its own VPS (or VM), its own database, its own d
 
 ## Install
 
-`deploy/install.sh` (planned), idempotent, safe to re-run:
+Use a fresh Debian or Ubuntu EU host per client. Run only after the backup,
+proxy and credentials components in #89, #91 and #92 are present. Prove on
+staging before a pilot. Keep public traffic restricted until all gates pass.
 
-1. Checks Docker, ports, DNS; detects an existing reverse proxy and asks before changing anything.
-2. Generates all secrets; never ships a default password.
-3. Creates the database, runs migrations, creates the first owner from the answers given.
-4. Starts app, database and proxy; gets HTTPS certificates; runs a health check.
-5. Installs the nightly backup job and the weekly restore test.
+1. Require SSH keys, automatic security updates, encrypted disks, a host
+   firewall and provider rules exposing only restricted SSH and web ports
+   80 and 443. Install Docker Engine with Compose v2, Python 3, age, cron,
+   curl and iproute2. Check all DNS records and remove stale IPv6 entries.
+   An existing proxy requires operator intervention. The installer never
+   takes over occupied ports.
+2. Place the reviewed deploy directory at `/opt/install/deploy` under root
+   control. Build `install-edge:local` and `install-recovery:local` with
+   `docker build -t <tag> - < <Dockerfile>` using the proxy and recovery
+   Dockerfiles respectively. Preload the verified application digest.
+   Put the brand tree in `/var/lib/install/brand`, readable by UIDs 65532
+   and 999. Create `/etc/install` root-only, mode 0700.
+3. Put the verified public recipient in `/etc/install/recipient`, the
+   independently escrowed restic password in `/etc/install/repository`
+   and restricted SFTP credentials, config and pinned known_hosts under
+   `/etc/install/ssh` readable only by UID 999. Initialise the offsite
+   repository once. Use a root-owned 0600 shell file `/etc/install/site.conf`
+   with only these non-secret settings, replacing all examples.
+
+   ```sh
+   DOMAIN=work.example.org
+   SERVER_IP=192.0.2.1
+   BRAND_KIT=default
+   APP_IMAGE=registry.example.org/private/app@sha256:REPLACE
+   RESTIC_REPOSITORY=sftp:backup:/repo
+   ```
+
+4. Run `sudo /opt/install/deploy/install.sh` from a private terminal. Enrol
+   the first owner with their authenticator. Save the escrow and independent
+   manifest as described in the security guide. Confirm HTTPS and readiness,
+   then run the same command again. It checks the existing store, operator
+   settings and owner. Never run initial setup to replace a lost install.
+   Keep the host isolated on error. Repair the reported prerequisite and
+   retry with the original configuration. Use recovery after data loss.
+5. Run the script with `backup` then `drill`. Check exit status and
+   `/var/lib/install/{backup,drill}.json`. Cron repeats these nightly at
+   01:00 and Sundays at 05:00 host time. Verify alert delivery and repeat
+   a timed offsite restore. For credential rotation stop the stack, update
+   role passwords and refresh the private mount copies before recreating it.
+
+The installer workflow uses disposable containers on a clean Linux runner,
+including a real TOTP enrolment and a private test CA. It checks a port
+conflict, partially provisioned keys, two runs, owner count, database
+identity, schedule and private ports. Public issuance and offsite retrieval
+still require the staging host.
 
 ## Releases and rollback
 
@@ -33,6 +110,48 @@ One private install per client: its own VPS (or VM), its own database, its own d
 ## Backups
 
 Nightly encrypted database and file backups copied off the server; 30 daily and 12 monthly kept. A weekly automated restore into a scratch database reports pass or fail. Targets: lose at most 24 hours (minutes with WAL archiving), back within 2 hours.
+
+### Encrypted backup and recovery drill
+
+1. Use a dedicated non-root operator, PostgreSQL 17 tools and restic. Build
+   `docker build -t recovery - < deploy/recovery.Dockerfile` and mount
+   `deploy/` read-only at `/ops/deploy`. Use an encrypted scratch volume
+   at `/tmp` sized for the dump, files and restored database.
+2. Provision a separate EU SFTP repository per install. Pin the SSH host key,
+   restrict the SSH identity to this repository and protect older snapshots
+   with independent provider-side immutability. Set `RESTIC_REPOSITORY` to
+   `sftp:backup:/repo` and `RESTIC_PASSWORD_FILE` to an absolute, private
+   mount. Escrow the password separately. Run `restic init` once on an empty
+   repository. Never initialise a replacement after an access failure.
+3. Mount only the install's `brand/` and `files/` under `INSTALL_DATA`
+   (absolute path). Keep all keys outside both. Freeze file writes while
+   capturing the database and files. Set private `PGHOST`, `PGUSER` and
+   `PGPASSFILE` for a complete dump of the postgres database. Schedule
+   `deploy/backup.sh backup` nightly and before every update. Schedule
+   `deploy/backup.sh drill` weekly without source credentials. Set a two-hour
+   job timeout, alert on nonzero exit or missing completion and destroy
+   scratch storage even after an interrupted job.
+4. The drill verifies restored file bytes, snapshot age, a real database
+   restore, owner credentials, audit permissions and in-snapshot erasures.
+   It prints only stage, elapsed seconds and status. On failure preserve the
+   last good copy, check capacity and credentials, then repeat in isolation.
+   CI runs `scripts/check-backup.sh` against the disposable enrolled install,
+   including wrong-key and corruption tests. Time an offsite drill at client
+   scale before approving the recovery targets.
+
+For disaster recovery stop traffic and workers. On an isolated replacement,
+use `restic restore <approved-snapshot-id> --verify --target <empty-directory>`.
+Create the non-login app role in an empty cluster, restore `db.dump` with
+`pg_restore --single-transaction -d postgres`, reapply restricted grants and
+recover the original field key and files. Check owner access and revoke old
+sessions and reset requests through approved actions. Reconcile the full
+independent erasure ledger through the outage, replay erasures via actions
+and verify the results before traffic. **Keep offline** if history or replay
+is unavailable. The drill cannot discover later erasures from a snapshot.
+
+Do not enable pruning until the owner reconciles the retention above with
+the 35 days in [decision 0025](decisions/0025-erasure-safeguards.md).
+Record the chosen policy and verify expiry on staging before go-live.
 
 ## Monitoring
 

@@ -16,7 +16,7 @@ Claim delivery under a short lease with bounded retries. Clear ciphertext after 
 
 ## Consequences
 
-Unknown addresses receive the same public response without creating records. Audit readers must account for system actions. The worker alone receives SMTP configuration. A mail provider may see duplicate delivery after a crash, but each code works at most once.
+Unknown addresses receive the same public response without creating records. Audit readers must account for system actions. Only worker code reads `SMTP_RELAY` and `SMTP_FROM`. In M1, the web server and worker start in the same app process and share the app database role and `FIELD_KEY`; this is a code boundary, not OS-process, DB-role or key isolation. A separate worker process and key/credential provisioning are deferred. A mail provider may see duplicate delivery after a crash, but each code works at most once.
 
 ## Relay configuration
 

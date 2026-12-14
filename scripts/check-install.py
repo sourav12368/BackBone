@@ -12,6 +12,7 @@ import re
 import secrets
 import select
 import subprocess
+import sys
 import time
 import zipfile
 from urllib.parse import urlencode
@@ -19,8 +20,11 @@ from urllib.parse import urlencode
 if os.environ.get("GITHUB_ACTIONS") != "true":
     raise SystemExit("Requires the disposable CI database")
 
+vps = sys.argv[1:] == ["--vps"]
 pid, terminal = pty.fork()
 if pid == 0:
+    if vps:
+        os.execl("/opt/install/deploy/install.sh", "install.sh")
     os.execvp("docker", ["docker", "compose", "run", "--rm",
                          "migrate", "install"])
 
@@ -74,8 +78,12 @@ def code(step):
 step = int(time.time()) // 30
 answer(code(step))
 wait_for(b"owner account is ready")
+if vps:
+    wait_for(b"Install ready")
 if os.waitpid(pid, 0)[1] != 0:
     raise RuntimeError("Setup failed")
+if vps:
+    sys.exit(0)
 
 
 def post(path, expected, body="", cookie=None, origin="http://localhost:8080"):

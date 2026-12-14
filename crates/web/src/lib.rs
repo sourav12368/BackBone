@@ -1,4 +1,6 @@
 use axum::{Router, http::StatusCode, routing::get};
+#[cfg(test)]
+mod http_tests;
 mod sessions;
 use axum::{body::Bytes, http::header};
 use backbone_core::brand::Kit;
