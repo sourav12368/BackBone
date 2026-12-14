@@ -2267,3 +2267,146 @@ async fn register_export_over_the_cap_is_refused_not_cut(pool: PgPool) {
         Err(ActionError::TooLarge)
     ));
 }
+
+/// What the personal-data export does with a table that points at `person`.
+enum Disposition {
+    /// Carried by this top-level field of the export.
+    Exported(&'static str),
+    /// Deliberately left out, with the reason.
+    Excluded(&'static str),
+}
+
+/// Every table with a foreign key to `person`, and what the export does with it.
+///
+/// Adding such a table fails `export_ledger_covers_every_table_that_references_a_person`
+/// until it is listed here. That is the point: whoever adds the table must decide
+/// whether a person can ask for its rows. Exclusions need a real reason, and never
+/// "personal data we would rather not show".
+const EXPORT_LEDGER: &[(&str, Disposition)] = &[
+    ("audit_entry", Disposition::Exported("activity")),
+    ("consent", Disposition::Exported("consents")),
+    ("credential", Disposition::Exported("credential")),
+    ("group_grant", Disposition::Exported("permissions")),
+    ("group_member", Disposition::Exported("groups")),
+    ("person_grant", Disposition::Exported("permissions")),
+    ("person_role", Disposition::Exported("roles")),
+    ("role_deny", Disposition::Exported("permissions")),
+    ("session", Disposition::Exported("sessions")),
+    ("team", Disposition::Exported("teams")),
+    ("team_member", Disposition::Exported("teams")),
+    ("totp", Disposition::Exported("authenticator")),
+    (
+        "group",
+        Disposition::Excluded(
+            "company configuration; created_by is provenance, membership is exported as groups",
+        ),
+    ),
+    (
+        "password_reset",
+        Disposition::Excluded(
+            "reset code digest and encrypted outbox are security material; safe status metadata is exported once issue 42 lands",
+        ),
+    ),
+    (
+        "processing_activity",
+        Disposition::Excluded(
+            "company-level register; created_by is provenance, not a record about the person",
+        ),
+    ),
+    (
+        "processing_activity_revision",
+        Disposition::Excluded(
+            "company-level register history; created_by is provenance, not a record about the person",
+        ),
+    ),
+    (
+        "marketing_permission",
+        Disposition::Excluded(
+            "about a lead or customer contact, not a person row; created_by is provenance",
+        ),
+    ),
+    (
+        "marketing_suppression",
+        Disposition::Excluded(
+            "hash-only suppression list about contacts; created_by is provenance",
+        ),
+    ),
+    (
+        "person_erasure",
+        Disposition::Excluded(
+            "erasure decision log; the erased person no longer exists to ask, the actor column is provenance",
+        ),
+    ),
+    (
+        "person_erasure_notification",
+        Disposition::Excluded(
+            "processor notification queue for an erasure; created_by is provenance",
+        ),
+    ),
+    (
+        "person_hold",
+        Disposition::Excluded(
+            "legal hold decisions may be withheld while a claim is open; needs counsel sign-off before export",
+        ),
+    ),
+    (
+        "retention_rule_revision",
+        Disposition::Excluded("company configuration history; created_by is provenance"),
+    ),
+    (
+        "retention_rule",
+        Disposition::Excluded("company configuration; created_by is provenance"),
+    ),
+];
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn export_ledger_covers_every_table_that_references_a_person(pool: PgPool) {
+    let mut referencing: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT r.relname::text
+         FROM pg_constraint c
+         JOIN pg_class r ON r.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = r.relnamespace
+         WHERE c.contype = 'f' AND c.confrelid = 'person'::regclass AND n.nspname = 'public'
+         ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    referencing.sort();
+    let mut listed: Vec<String> = EXPORT_LEDGER
+        .iter()
+        .map(|(table, _)| (*table).to_owned())
+        .collect();
+    listed.sort();
+    let missing: Vec<_> = referencing.iter().filter(|t| !listed.contains(t)).collect();
+    let stale: Vec<_> = listed.iter().filter(|t| !referencing.contains(t)).collect();
+    assert!(
+        missing.is_empty(),
+        "tables reference person but the export ledger does not list them: {missing:?}. \
+         Export their rows or add an Excluded entry with a reason."
+    );
+    assert!(
+        stale.is_empty(),
+        "export ledger lists tables that no longer reference person: {stale:?}"
+    );
+    let mut sorted = listed.clone();
+    sorted.dedup();
+    assert_eq!(sorted.len(), listed.len(), "a table is listed twice");
+
+    // An Exported entry must name a field the real export carries.
+    let ctx = fixture(&pool).await;
+    let export = serde_json::to_value(gdpr::export(&ctx).await.unwrap()).unwrap();
+    let fields = export.as_object().unwrap();
+    for (table, disposition) in EXPORT_LEDGER {
+        match disposition {
+            Disposition::Exported(field) => assert!(
+                fields.contains_key(*field),
+                "{table} claims export field {field}, which the export does not have"
+            ),
+            Disposition::Excluded(reason) => assert!(
+                reason.split_whitespace().count() >= 5,
+                "{table} needs a real exclusion reason"
+            ),
+        }
+    }
+}
