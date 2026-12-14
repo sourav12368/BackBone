@@ -580,7 +580,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     .unwrap();
     sqlx::query(
         "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
-         VALUES (gen_random_uuid(),$1,'sessions',90,true)",
+         VALUES (gen_random_uuid(),$1,'staff_records',90,true)",
     )
     .bind(ACTOR)
     .execute(&pool)
@@ -589,10 +589,10 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
 
     let input = processing::ProcessingActivityInput {
         data_type: "staff_records".to_owned(),
-        name: "Staff records".to_owned(),
-        purpose: "Manage employment and payroll administration".to_owned(),
+        name: " Staff records ".to_owned(),
+        purpose: " Manage employment and payroll administration ".to_owned(),
         lawful_basis: "contract".to_owned(),
-        data_subject_categories: vec!["employees".to_owned()],
+        data_subject_categories: vec![" employees ".to_owned()],
         personal_data_categories: vec![
             "contact details".to_owned(),
             "employment details".to_owned(),
@@ -604,13 +604,24 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
         retention_criteria: "Retain for the configured employment-record period".to_owned(),
         security_measures: "Role-based access, encryption and audit logging".to_owned(),
         enabled: true,
+        controller_name: "Test Company".to_owned(),
+        controller_contact: "owner@example.invalid".to_owned(),
+        privacy_contact: "privacy@example.invalid".to_owned(),
+        processing_role: "controller".to_owned(),
+        subprocessor_categories: vec!["hosting provider".to_owned()],
+        special_category_data: false,
+        special_category_condition: None,
+        consent_purpose: None,
+        legitimate_interest_reference: None,
+        review_interval_days: 90,
+        mark_reviewed: true,
     };
     processing::save(&ctx, input).await.unwrap();
     let initial = processing::list(&ctx).await.unwrap();
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].data_type, "staff_records");
     assert_eq!(initial[0].lawful_basis, "contract");
-    assert_eq!(initial[0].retention_data_type.as_deref(), Some("sessions"));
+    assert_eq!(initial[0].retention_data_type.as_deref(), Some("staff_records"));
     let original_id = initial[0].id.clone();
 
     processing::save(
@@ -632,6 +643,17 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
             retention_criteria: "Retain for statutory employment-record periods".to_owned(),
             security_measures: "Role-based access, encryption and audit logging".to_owned(),
             enabled: true,
+            controller_name: "Test Company".to_owned(),
+            controller_contact: "owner@example.invalid".to_owned(),
+            privacy_contact: "privacy@example.invalid".to_owned(),
+            processing_role: "controller".to_owned(),
+            subprocessor_categories: vec!["hosting provider".to_owned()],
+            special_category_data: false,
+            special_category_condition: None,
+            consent_purpose: None,
+            legitimate_interest_reference: None,
+            review_interval_days: 90,
+            mark_reviewed: false,
         },
     )
     .await
@@ -641,6 +663,13 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     assert_eq!(updated[0].id, original_id);
     assert_eq!(updated[0].name, "Staff and payroll records");
     assert_eq!(updated[0].lawful_basis, "legal_obligation");
+    assert!(updated[0].reviewed_at.is_some());
+    assert_eq!(updated[0].controller_name, "Test Company");
+    let revisions = processing::history(&ctx, "staff_records").await.unwrap();
+    assert_eq!(revisions.len(), 2);
+    assert!(revisions[0].snapshot.contains("Staff and payroll records"));
+    let csv = processing::export_csv(&ctx).await.unwrap();
+    assert!(csv.contains("\\"Staff and payroll records\\""));
     let creator: Uuid = sqlx::query_scalar(
         "SELECT created_by FROM processing_activity WHERE data_type='staff_records'",
     )
@@ -709,6 +738,17 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
         retention_criteria: "As required by law".to_owned(),
         security_measures: "Restricted access".to_owned(),
         enabled: true,
+        controller_name: "Test Company".to_owned(),
+        controller_contact: "owner@example.invalid".to_owned(),
+        privacy_contact: "privacy@example.invalid".to_owned(),
+        processing_role: "controller".to_owned(),
+        subprocessor_categories: vec!["hosting provider".to_owned()],
+        special_category_data: false,
+        special_category_condition: None,
+        consent_purpose: None,
+        legitimate_interest_reference: None,
+        review_interval_days: 90,
+        mark_reviewed: false,
     };
     assert!(matches!(
         processing::list(&ctx).await,
@@ -744,6 +784,17 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
                 retention_criteria: "As required by law".to_owned(),
                 security_measures: "Restricted access".to_owned(),
                 enabled: true,
+                controller_name: "Test Company".to_owned(),
+                controller_contact: "owner@example.invalid".to_owned(),
+                privacy_contact: "privacy@example.invalid".to_owned(),
+                processing_role: "controller".to_owned(),
+                subprocessor_categories: vec!["hosting provider".to_owned()],
+                special_category_data: false,
+                special_category_condition: None,
+                consent_purpose: None,
+                legitimate_interest_reference: None,
+                review_interval_days: 90,
+                mark_reviewed: false,
             },
         )
         .await,
@@ -766,6 +817,17 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
                 retention_criteria: "As required by law".to_owned(),
                 security_measures: "Restricted access".to_owned(),
                 enabled: true,
+                controller_name: "Test Company".to_owned(),
+                controller_contact: "owner@example.invalid".to_owned(),
+                privacy_contact: "privacy@example.invalid".to_owned(),
+                processing_role: "controller".to_owned(),
+                subprocessor_categories: vec!["hosting provider".to_owned()],
+                special_category_data: false,
+                special_category_condition: None,
+                consent_purpose: None,
+                legitimate_interest_reference: None,
+                review_interval_days: 90,
+                mark_reviewed: false,
             },
         )
         .await,
