@@ -1,11 +1,12 @@
 use axum::{Router, http::StatusCode, routing::get};
+mod sessions;
 
 fn liveness() -> Router {
     Router::new().route("/healthz", get(async || StatusCode::OK))
 }
 
-pub fn router(pool: backbone_core::db::PgPool) -> Router {
-    liveness().route(
+pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
+    Ok(liveness().merge(sessions::routes(pool.clone())?).route(
         "/readyz",
         get(move || async move {
             match tokio::time::timeout(
@@ -18,7 +19,7 @@ pub fn router(pool: backbone_core::db::PgPool) -> Router {
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             }
         }),
-    )
+    ))
 }
 
 #[cfg(test)]

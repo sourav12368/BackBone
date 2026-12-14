@@ -21,5 +21,7 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0013](0013-health-probes.md) | Separate liveness and database readiness | Proposed |
 | [0014](0014-install-access.md) | Serialise access changes during actions | Proposed |
 | [0015](0015-owner-enrolment.md) | Verify the first owner's authenticator during setup | Proposed |
+| [0016](0016-session-locks.md) | Recheck credentials before starting a session | Proposed |
+| [0017](0017-login-limits.md) | Limit sign-in attempts in memory | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.

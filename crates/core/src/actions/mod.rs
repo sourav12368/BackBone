@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 mod deactivate;
 pub mod install;
+pub mod sessions;
 pub use deactivate::Deactivate;
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -108,7 +109,7 @@ async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, Act
         WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp() AND p.status = 'active'
           AND (r.superadmin OR g.scope IS NOT NULL)
         ORDER BY r.superadmin DESC, CASE g.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END
-        LIMIT 1"#,
+        LIMIT 1 FOR SHARE OF s"#,
         &ctx.session_hash[..],
         A::CAPABILITY
     )
@@ -137,6 +138,8 @@ where
 enum Authority<'a> {
     Session(&'a Ctx<'a>),
     Install(Uuid),
+    Credentials(Uuid),
+    Revoke(&'a [u8; 32]),
 }
 
 async fn dispatch<A: Action>(
@@ -153,7 +156,19 @@ async fn dispatch<A: Action>(
             actor,
             scope: Scope::All,
         },
-        Authority::Install(_) => return Err(ActionError::Denied),
+        Authority::Credentials(actor) if A::NAME == "core.sign_in" => Access {
+            actor,
+            scope: Scope::Own,
+        },
+        Authority::Revoke(hash) if A::NAME == "core.sign_out" => {
+            let actor = sqlx::query_scalar!("SELECT person_id FROM session WHERE token_hash=$1 AND expires_at > clock_timestamp() FOR UPDATE", &hash[..])
+                .fetch_optional(&mut *tx).await?.ok_or(ActionError::Denied)?;
+            Access {
+                actor,
+                scope: Scope::Own,
+            }
+        }
+        _ => return Err(ActionError::Denied),
     };
     actor.scope = A::authorize(&actor, &input, &mut tx).await?;
     let (output, events) = A::execute(&actor, input, &mut tx).await?;
