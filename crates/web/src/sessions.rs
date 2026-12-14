@@ -780,6 +780,73 @@ mod export_tests {
     }
 
     #[test]
+    fn reset_metadata_is_serialized_to_json_without_internal_fields() {
+        let data = actions::gdpr::PersonExport {
+            exported_at: "2026-12-14T12:00:00Z".to_owned(),
+            person: actions::gdpr::Person {
+                id: "person-1".to_owned(),
+                name: "Fixture".to_owned(),
+                email: "person@example.invalid".to_owned(),
+                status: "active".to_owned(),
+                locale: None,
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            },
+            company: actions::gdpr::Company {
+                id: "company-1".to_owned(),
+                name: "Fixture".to_owned(),
+                country: "GB".to_owned(),
+                locale: "en-GB".to_owned(),
+                timezone: "UTC".to_owned(),
+                currency: "GBP".to_owned(),
+                week_start: "1".to_owned(),
+            },
+            credential: None,
+            authenticator: None,
+            roles: vec![],
+            teams: vec![],
+            groups: vec![],
+            permissions: vec![],
+            sessions: vec![],
+            events: vec![],
+            activity: vec![],
+            consents: vec![],
+            password_resets: vec![actions::gdpr::PasswordResetMetadata {
+                requested_at: "2026-12-14T12:00:00Z".to_owned(),
+                updated_at: "2026-12-14T12:01:00Z".to_owned(),
+                expires_at: "2026-12-14T12:15:00Z".to_owned(),
+                request_status: "active".to_owned(),
+                delivery_status: "delivered".to_owned(),
+            }],
+            password_reset_history: vec![actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:01:00Z".to_owned(),
+                status: "delivered".to_owned(),
+            }],
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        for field in [
+            "password_resets",
+            "password_reset_history",
+            "requested_at",
+            "expires_at",
+            "delivery_status",
+            "delivered",
+        ] {
+            assert!(json.contains(field), "JSON is missing {field}");
+        }
+        for secret in [
+            "code_digest",
+            "outbox_enc",
+            "lease",
+            "attempts",
+            "next_attempt",
+            "ciphertext",
+        ] {
+            assert!(!json.contains(secret), "JSON contains internal field {secret}");
+        }
+    }
+
+    #[test]
     fn reset_csv_files_are_added_to_zip_without_internal_reset_material() {
         let resets = vec![actions::gdpr::PasswordResetMetadata {
             requested_at: "2026-12-14T12:00:00Z".to_owned(),
