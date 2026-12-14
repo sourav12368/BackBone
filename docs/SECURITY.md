@@ -22,6 +22,7 @@
 | One-time links | Approval links are single-use, short-lived, scoped to one decision, audited |
 | Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay; deletes only expired or inactive-person requests, one audited row at a time |
 | Logs | Structured, with secrets and personal data redacted |
+| Event history | Append-only for the app role: insert references only, no update, delete or truncate; payload columns are reserved and unused |
 | Dependencies | `cargo audit` and `cargo deny` in CI; license allowlist excludes AGPL/GPL/SSPL |
 | Server | SSH keys only, firewall (80, 443, SSH), automatic security updates, non-root containers |
 | Backups | Encrypted, offsite, restore-tested weekly |
@@ -32,7 +33,7 @@
 - Consent recorded for leads and WhatsApp opt-in, with source and time.
 - Consent purposes and sources are bounded machine-readable slugs; active consent is unique per person and purpose, and withdrawal is timestamped.
 - Personal-data exports are generated in memory, audited and returned with no-store headers. They omit password hashes, authenticator seeds, session token hashes, reset-code material, event payloads and raw audit snapshots.
-- Erasure replaces direct person identifiers with a non-identifying tombstone, removes authentication and membership data, clears event payloads, and detaches consent history. Immutable audit rows retain only opaque person UUID references for accountability; the action layer does not write raw before/after snapshots.
+- Erasure requires a second confirmation (the person's current email, compared and not stored) and a recorded reason. It replaces direct person identifiers with a non-identifying tombstone, removes authentication and membership data, and detaches consent history. A legal hold (`person_hold`, append-only) or an in-force retention rule marked as a legal obligation blocks erasure until an administrator resolves it; the reason is kept in `person_erasure`, not in the audit log. Article 19 notifications to registered subprocessors are recorded as pending rows, and backups are covered by the replay rule in decision 0025. Immutable audit rows retain only opaque person UUID references for accountability; the action layer does not write raw before/after snapshots.
 - Retention rules are declarative per data type. Saving a rule does not run deletion; scheduled enforcement is a separate milestone, and append-only audit is never deleted by retention jobs.
 - Retention rule changes require All-scope `admin.settings`; data-type slugs are validated and are never interpolated into SQL identifiers.
 - The processing register contains company-level categories and purposes plus controller/privacy contact details and administrator identifiers in revision history; it is not a store of individual subject records. Reads and writes are company-scoped and require All-scope `admin.settings`.

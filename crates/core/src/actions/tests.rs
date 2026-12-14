@@ -3,6 +3,14 @@ use super::*;
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
 
+fn erase_input(target: Uuid, confirm_email: &str, reason: &str) -> erase::EraseInput {
+    erase::EraseInput {
+        target,
+        confirm_email: confirm_email.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
 async fn fixture(pool: &PgPool) -> Ctx<'_> {
     sqlx::raw_sql(r#"
         INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
@@ -287,7 +295,16 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
                 clock_timestamp()+interval '10 minutes',decode(repeat('04',48),'hex'));
         INSERT INTO consent (id,created_by,person_id,purpose,source)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
-                '00000000-0000-0000-0000-000000000002','whatsapp_marketing','web_form');
+                '00000000-0000-0000-0000-000000000002','payroll_provider','web_form');
+        INSERT INTO processing_activity (
+            id,created_by,company_id,data_type,name,purpose,lawful_basis,
+            data_subject_categories,personal_data_categories,recipient_categories,
+            retention_criteria,security_measures,subprocessors)
+        SELECT gen_random_uuid(),created_by,id,'staff_records','Staff records',
+            'Manage payroll','contract',ARRAY['employees'],ARRAY['contact details'],
+            ARRAY['payroll provider'],'Six years','Encrypted at rest',
+            ARRAY['Payroll Bureau Ltd',' HMRC ']
+        FROM company;
         INSERT INTO event (id,created_by,kind,subject,payload,error)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','lead.created',
                 '00000000-0000-0000-0000-000000000002',
@@ -302,7 +319,12 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .await
     .unwrap();
 
-    erase::erase(&ctx, TARGET).await.unwrap();
+    erase::erase(
+        &ctx,
+        erase_input(TARGET, "2@example.invalid", "Employee left the company"),
+    )
+    .await
+    .unwrap();
     let (name, email, status, locale, created_by, anonymized_at): (
         String,
         String,
@@ -376,7 +398,7 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
         Option<String>,
     ) = sqlx::query_as(
         "SELECT person_id,withdrawn_at::text,anonymized_at::text
-         FROM consent WHERE purpose='whatsapp_marketing'",
+         FROM consent WHERE purpose='payroll_provider'",
     )
     .fetch_one(&pool)
     .await
@@ -385,6 +407,8 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     assert!(consent_withdrawn.is_some());
     assert!(consent_anonymized.is_some());
 
+    // Event history is never rewritten: the person stays an opaque UUID and the
+    // payload is untouched, because the app role cannot update event at all.
     let (event_creator, event_subject, payload, error): (Uuid, Uuid, String, Option<String>) =
         sqlx::query_as(
             "SELECT created_by,subject,payload::text,error FROM event WHERE kind='lead.created'",
@@ -392,12 +416,31 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        (event_creator, event_subject),
-        (reset::SYSTEM, reset::SYSTEM)
-    );
-    assert_eq!(payload, "{}");
-    assert!(error.is_none());
+    assert_eq!((event_creator, event_subject), (TARGET, TARGET));
+    assert!(payload.contains("target@example.invalid"));
+    assert_eq!(error.as_deref(), Some("target@example.invalid"));
+
+    let (erasure_reason, erasure_actor): (String, Uuid) =
+        sqlx::query_as("SELECT reason,actor FROM person_erasure WHERE person_id=$1")
+            .bind(TARGET)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(erasure_reason, "Employee left the company");
+    assert_eq!(erasure_actor, ACTOR);
+    let notified: Vec<String> =
+        sqlx::query_scalar("SELECT processor FROM person_erasure_notification ORDER BY processor")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(notified, vec!["HMRC", "Payroll Bureau Ltd"]);
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM person_erasure_notification WHERE status='pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 2);
 
     let preserved_actor: Uuid =
         sqlx::query_scalar("SELECT actor FROM audit_entry WHERE action='core.test'")
@@ -415,7 +458,14 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .unwrap();
     assert_eq!((audit_count, erased_events), (1, 1));
 
-    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left the company")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
     let repeated: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
             .fetch_one(&pool)
@@ -427,9 +477,13 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations/core")]
 async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgPool) {
     let ctx = fixture(&pool).await;
-    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    let target = || erase_input(TARGET, "2@example.invalid", "Employee left the company");
+    assert_eq!(erase::erase(&ctx, target()).await, Err(ActionError::Denied));
     grant(&pool).await;
-    assert_eq!(erase::erase(&ctx, ACTOR).await, Err(ActionError::Denied));
+    assert_eq!(
+        erase::erase(&ctx, erase_input(ACTOR, "1@example.invalid", "Self")).await,
+        Err(ActionError::Denied)
+    );
     sqlx::raw_sql(
         r#"
         INSERT INTO role (id,created_by,name,superadmin)
@@ -442,7 +496,7 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    assert_eq!(erase::erase(&ctx, target()).await, Err(ActionError::Denied));
     let audits: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
             .fetch_one(&pool)
@@ -1496,4 +1550,198 @@ async fn regional_settings_require_full_access_and_audit_once(pool: PgPool) {
             .await
             .is_err()
     );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn person_erasure_needs_the_current_email_and_a_reason(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            erase_input(TARGET, "1@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Confirmation)
+    );
+    assert_eq!(
+        erase::erase(&ctx, erase_input(TARGET, "", "Employee left")).await,
+        Err(ActionError::Confirmation)
+    );
+    for reason in ["", "  ", "no"] {
+        assert_eq!(
+            erase::erase(&ctx, erase_input(TARGET, "2@example.invalid", reason)).await,
+            Err(ActionError::Reason)
+        );
+    }
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            erase_input(Uuid::nil(), "2@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let (email, erased, erasures, audits): (String, Option<String>, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT email FROM person WHERE id=$1),
+                (SELECT anonymized_at::text FROM person WHERE id=$1),
+                (SELECT count(*) FROM person_erasure),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_erase')",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(email, "2@example.invalid");
+    assert!(erased.is_none());
+    assert_eq!((erasures, audits), (0, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn legal_hold_and_legal_retention_block_erasure(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: true,
+            reason: "Litigation hold".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Held)
+    );
+
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: false,
+            reason: "Hold released by legal".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled,legal_obligation)
+         VALUES (gen_random_uuid(),$1,'payroll',2190,true,true)",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Retention("payroll".to_owned()))
+    );
+
+    // An administrator resolves the rule, then the erasure may run.
+    sqlx::query("UPDATE retention_rule SET enabled=false WHERE data_type='payroll'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase::erase(
+        &ctx,
+        erase_input(TARGET, "2@example.invalid", "Employee left"),
+    )
+    .await
+    .unwrap();
+
+    let holds: Vec<(bool, String)> =
+        sqlx::query_as("SELECT held,reason FROM person_hold WHERE person_id=$1 ORDER BY id")
+            .bind(TARGET)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(holds.len(), 2);
+    assert!(holds[0].0);
+    assert!(!holds[1].0);
+    assert_eq!(holds[1].1, "Hold released by legal");
+    let (hold_audits, erase_audits): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM audit_entry WHERE action='core.person_hold_set'),
+            (SELECT count(*) FROM audit_entry WHERE action='core.person_erase')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((hold_audits, erase_audits), (2, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn hold_action_requires_all_scope_records_a_reason_and_audits(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let input = |hold| erase::HoldInput {
+        target: TARGET,
+        hold,
+        reason: "Complaint under investigation".to_owned(),
+    };
+    assert_eq!(
+        erase::set_hold(&ctx, input(true)).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool).await;
+    assert_eq!(
+        erase::set_hold(
+            &ctx,
+            erase::HoldInput {
+                target: ACTOR,
+                hold: true,
+                reason: "Own record".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        erase::set_hold(
+            &ctx,
+            erase::HoldInput {
+                target: TARGET,
+                hold: true,
+                reason: " x ".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Reason)
+    );
+    erase::set_hold(&ctx, input(true)).await.unwrap();
+    erase::set_hold(&ctx, input(false)).await.unwrap();
+
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_hold WHERE person_id=$1 AND created_by=$2")
+            .bind(TARGET)
+            .bind(ACTOR)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 2);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action='core.person_hold_set' AND actor=$1",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 2);
+}
+
+#[test]
+fn app_role_cannot_rewrite_event_history() {
+    let script = include_str!("../../../../deploy/init-app.sh");
+    assert!(!script.contains("GRANT UPDATE (created_by, subject, payload"));
+    assert!(script.contains("REVOKE UPDATE, DELETE, TRUNCATE ON event FROM app;"));
+    assert!(script.contains("GRANT INSERT (id, created_by, kind, subject) ON event TO app;"));
 }
