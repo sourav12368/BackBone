@@ -593,7 +593,10 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
         purpose: "Manage employment and payroll administration".to_owned(),
         lawful_basis: "contract".to_owned(),
         data_subject_categories: vec!["employees".to_owned()],
-        personal_data_categories: vec!["contact details".to_owned(), "employment details".to_owned()],
+        personal_data_categories: vec![
+            "contact details".to_owned(),
+            "employment details".to_owned(),
+        ],
         recipient_categories: vec!["authorised staff".to_owned(), "payroll provider".to_owned()],
         transfer_details: None,
         transfer_safeguards: None,
@@ -619,7 +622,10 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
             lawful_basis: "legal_obligation".to_owned(),
             data_subject_categories: vec!["employees".to_owned(), "former employees".to_owned()],
             personal_data_categories: vec!["contact details".to_owned(), "pay details".to_owned()],
-            recipient_categories: vec!["authorised staff".to_owned(), "payroll provider".to_owned()],
+            recipient_categories: vec![
+                "authorised staff".to_owned(),
+                "payroll provider".to_owned(),
+            ],
             transfer_details: Some("Processing in the EEA".to_owned()),
             transfer_safeguards: Some("EEA adequacy and processor contract".to_owned()),
             retention_data_type: Some("sessions".to_owned()),
@@ -704,7 +710,10 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
         security_measures: "Restricted access".to_owned(),
         enabled: true,
     };
-    assert!(matches!(processing::list(&ctx).await, Err(ActionError::Denied)));
+    assert!(matches!(
+        processing::list(&ctx).await,
+        Err(ActionError::Denied)
+    ));
     assert_eq!(
         processing::save(&ctx, valid).await,
         Err(ActionError::Denied)
