@@ -507,7 +507,10 @@ async fn retention_rules_save_update_list_and_audit(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations/core")]
 async fn retention_rules_reject_invalid_values_and_require_all_scope(pool: PgPool) {
     let ctx = fixture(&pool).await;
-    assert!(matches!(retention::list(&ctx).await, Err(ActionError::Denied)));
+    assert!(matches!(
+        retention::list(&ctx).await,
+        Err(ActionError::Denied)
+    ));
     assert_eq!(
         retention::save(
             &ctx,
