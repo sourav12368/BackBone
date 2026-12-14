@@ -86,17 +86,30 @@ async fn send(app: &Router, call: Call<'_>) -> (StatusCode, HeaderMap) {
 }
 
 /// Sign in as the installed owner and return the session cookie pair.
+///
+/// A code is checked after the password hash, which can queue behind other tests, so a
+/// code generated just before a 30 second boundary may be stale on arrival. A refused
+/// sign-in consumes nothing, so retry with a fresh code instead of flaking.
 async fn sign_in(app: &Router, owner: &testing::Owner, cookie: Option<&str>) -> String {
-    let body = format!(
-        "email={}&password={}&code={}",
-        owner.email.replace('@', "%40"),
-        owner.password,
-        owner.code()
-    );
-    let (status, headers) = send(app, post("/sign-in", cookie, vec![ORIGIN], &body)).await;
-    assert!(status.is_success() || status.is_redirection(), "{status}");
-    let set = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
-    set.split(';').next().unwrap().to_owned()
+    for attempt in 0..4 {
+        let body = format!(
+            "email={}&password={}&code={}",
+            owner.email.replace('@', "%40"),
+            owner.password,
+            owner.code()
+        );
+        let (status, headers) = send(app, post("/sign-in", cookie, vec![ORIGIN], &body)).await;
+        if status.is_success() || status.is_redirection() {
+            let set = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+            return set.split(';').next().unwrap().to_owned();
+        }
+        assert!(
+            attempt < 3 && status == StatusCode::UNAUTHORIZED,
+            "{status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    unreachable!()
 }
 
 /// Rows a refused request must not change.
