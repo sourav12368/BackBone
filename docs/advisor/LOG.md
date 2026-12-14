@@ -87,3 +87,11 @@
 **Gemini** Use a private relay with verified implicit TLS. Fail closed without configuration, compile the sink only in tests and keep addresses and codes out of logs. Consider provider retention and hosting location.
 
 **Decision** Adopt the relay baseline in [0022](../decisions/0022-password-reset.md). Defer authenticated providers until the worker has separate credential provisioning.
+
+## Q12 - 2026-12-14 - M1
+
+**Question** Should self-export include reset metadata, and how should we handle retention settings that have no scheduled enforcement?
+
+**Gemini** Include timestamps and status only. Check erasure of active requests. Use explicit handlers for supported data types and label unenforced rules as policy only. Generic deletes could destroy audit history.
+
+**Decision** Follow [0023](../decisions/0023-reset-export-retention.md). The reset worker enforces its own expiry. General retention enforcement remains separate work.
