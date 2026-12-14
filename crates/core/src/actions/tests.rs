@@ -501,11 +501,7 @@ async fn retention_rules_save_update_list_and_audit(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    let revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_activity_revision")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!((events, audits, revisions), (2, 2, 2));
+    assert_eq!((events, audits), (2, 2));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -747,7 +743,11 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((events, audits), (2, 2));
+    let revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_activity_revision")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((events, audits, revisions), (2, 2, 2));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
