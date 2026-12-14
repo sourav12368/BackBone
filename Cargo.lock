@@ -232,6 +232,7 @@ dependencies = [
  "png",
  "semver",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "subtle",
@@ -261,8 +262,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tokio",
  "tower",
+ "uuid",
  "zeroize",
 ]
 

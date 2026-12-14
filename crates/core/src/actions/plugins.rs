@@ -26,6 +26,7 @@ pub struct Toggle;
 impl Action for Toggle {
     const NAME: &'static str = "core.plugin_toggle";
     const CAPABILITY: &'static str = "superadmin";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = true;
     type Input = Switch;
     type Output = ();

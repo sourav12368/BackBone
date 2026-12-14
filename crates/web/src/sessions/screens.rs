@@ -32,18 +32,51 @@ enum Page {
     Login(Option<&'static str>),
     Reset(bool, bool),
     Region(Regional, bool),
+    Consent(
+        Vec<backbone_core::actions::consent::ConsentRecord>,
+        Option<&'static str>,
+    ),
     Error(&'static str),
 }
 
+/// Show a stored slug as words: `payroll_provider` reads as `Payroll provider`.
+fn plain(value: &str) -> String {
+    let words = value.replace('_', " ");
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Show the stored capture method in words, falling back to the slug itself.
+fn source_text(kit: &Kit, source: &str) -> String {
+    kit.text(&format!("consent-source-{source}"))
+        .unwrap_or_else(|_| plain(source))
+}
+
+/// A date part of a stored timestamp, so a person reads a day, not microseconds.
+fn date(value: &str) -> &str {
+    value.get(..10).unwrap_or(value)
+}
+
 fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
-    let t = |key: &str| kit.text(key).unwrap_or_default();
+    // A missing label renders blank in production, so it fails loudly in debug and test
+    // builds, where `every_screen_renders_with_every_label_present` renders each page.
+    let t = |key: &str| {
+        kit.text(key).unwrap_or_else(|_| {
+            debug_assert!(false, "missing label: {key}");
+            String::new()
+        })
+    };
     let title = match page {
         Page::Login(_) => t("sign-in"),
         Page::Reset(..) => t("reset-title"),
         Page::Region(..) => t("regional"),
+        Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
     };
-    let signed_in = matches!(page, Page::Region(..));
+    let signed_in = matches!(page, Page::Region(..) | Page::Consent(..));
     let brand = kit.name.clone();
     let content=match page {
         Page::Login(error)=>view!{
@@ -108,6 +141,58 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
                 </form>
             }.into_any()
         },
+        Page::Consent(records,message)=>{
+            let rows=records.iter().map(|record|view!{
+                <li class="rounded-box border border-base-300 p-4">
+                    <p class="font-semibold wrap-anywhere">{plain(&record.purpose)}</p>
+                    <dl class="mt-2 grid gap-1 text-sm text-base-content/80">
+                        <div class="flex flex-wrap gap-x-2">
+                            <dt class="font-semibold">{t("consent-source")}</dt>
+                            <dd>{source_text(kit, &record.source)}</dd>
+                        </div>
+                        <div class="flex flex-wrap gap-x-2">
+                            <dt class="font-semibold">{t("consent-notice-version")}</dt>
+                            <dd>{record.notice_version.clone()}</dd>
+                        </div>
+                        <div class="flex flex-wrap gap-x-2">
+                            <dt class="font-semibold">{t("consent-given")}</dt>
+                            <dd>{date(&record.given_at).to_owned()}</dd>
+                        </div>
+                        {record.withdrawn_at.as_ref().map(|at|view!{
+                            <div class="flex flex-wrap gap-x-2">
+                                <dt class="font-semibold">{t("consent-withdrawn")}</dt>
+                                <dd>{date(at).to_owned()}</dd>
+                            </div>
+                        })}
+                    </dl>
+                </li>
+            }).collect_view();
+            view!{
+                <p class="text-base-content/80">{t("consent-info")}</p>
+                {message.map(|key|view!{<p role="status" class="alert alert-success">{t(key)}</p>})}
+                {records.is_empty().then(||view!{<p class="text-base-content/80">{t("consent-empty")}</p>})}
+                <ul class="grid gap-3">{rows}</ul>
+                <form action="/gdpr/consent" method="post" class="grid gap-4">
+                    <h2 class="text-xl font-semibold">{t("consent-give")}</h2>
+                    <label class="grid gap-2 text-sm font-semibold">{t("consent-purpose")}
+                        <input class="input w-full" name="purpose" maxlength="64" pattern="[a-z][a-z0-9_]*" required/>
+                        <span class="font-normal text-base-content/80">{t("consent-purpose-hint")}</span>
+                    </label>
+                    <label class="grid gap-2 text-sm font-semibold">{t("consent-notice-version")}
+                        <input class="input w-full" name="notice_version" maxlength="32" pattern="[a-z0-9][a-z0-9._-]*" required/>
+                        <span class="font-normal text-base-content/80">{t("consent-notice-hint")}</span>
+                    </label>
+                    <button class="btn btn-primary w-full" type="submit">{t("consent-give")}</button>
+                </form>
+                <form action="/gdpr/consent/withdraw" method="post" class="grid gap-4">
+                    <h2 class="text-xl font-semibold">{t("consent-withdraw")}</h2>
+                    <label class="grid gap-2 text-sm font-semibold">{t("consent-purpose")}
+                        <input class="input w-full" name="purpose" maxlength="64" pattern="[a-z][a-z0-9_]*" required/>
+                    </label>
+                    <button class="btn btn-secondary w-full" type="submit">{t("consent-withdraw")}</button>
+                </form>
+            }.into_any()
+        },
         Page::Error(key)=>view!{
             <p role="alert">{t(key)}</p>
             <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
@@ -167,6 +252,16 @@ async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
     response
+}
+
+/// Plain-worded page for a download that was refused for rate or size.
+pub(super) async fn export_refused(auth: Arc<Auth>, status: StatusCode) -> Response {
+    let key = if status == StatusCode::TOO_MANY_REQUESTS {
+        "export-limited"
+    } else {
+        "export-too-large"
+    };
+    render(auth, Page::Error(key), status).await
 }
 
 pub(super) async fn login(State(auth): State<Arc<Auth>>) -> Response {
@@ -255,6 +350,138 @@ pub(super) async fn save(
     settings_response(auth, headers, Some(input)).await
 }
 
+fn consent_status(error: &ActionError) -> StatusCode {
+    match error {
+        ActionError::Invalid => StatusCode::BAD_REQUEST,
+        ActionError::Conflict => StatusCode::CONFLICT,
+        ActionError::NotFound => StatusCode::NOT_FOUND,
+        ActionError::Denied => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn consent_key(error: &ActionError) -> &'static str {
+    match error {
+        ActionError::Invalid => "consent-invalid",
+        ActionError::Conflict => "consent-conflict",
+        ActionError::NotFound => "consent-not-found",
+        ActionError::Denied => "session-expired",
+        _ => "consent-retry",
+    }
+}
+
+/// Render the caller's own consent records, with an optional plain-worded notice.
+async fn consent_response(
+    auth: Arc<Auth>,
+    headers: HeaderMap,
+    message: Option<&'static str>,
+    status: StatusCode,
+) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match actions::consent::list(&ctx).await {
+        Ok(records) => render(auth, Page::Consent(records, message), status).await,
+        Err(error) => {
+            let key = consent_key(&error);
+            render(auth, Page::Error(key), consent_status(&error)).await
+        }
+    }
+}
+
+pub(super) async fn consent(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    consent_response(auth, headers, None, StatusCode::OK).await
+}
+
+pub(super) async fn give_consent(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<actions::consent::ConsentInput>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let Ok(Form(input)) = form else {
+        return consent_response(
+            auth,
+            headers,
+            Some("consent-invalid"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match actions::consent::record(&ctx, input).await {
+        Ok(()) => consent_response(auth, headers, Some("consent-given-ok"), StatusCode::OK).await,
+        Err(error) => {
+            let key = consent_key(&error);
+            let status = consent_status(&error);
+            consent_response(auth, headers, Some(key), status).await
+        }
+    }
+}
+
+pub(super) async fn withdraw_consent(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<actions::consent::WithdrawInput>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let Ok(Form(input)) = form else {
+        return consent_response(
+            auth,
+            headers,
+            Some("consent-invalid"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match actions::consent::withdraw(&ctx, input).await {
+        Ok(()) => {
+            consent_response(auth, headers, Some("consent-withdrawn-ok"), StatusCode::OK).await
+        }
+        Err(error) => {
+            let key = consent_key(&error);
+            let status = consent_status(&error);
+            consent_response(auth, headers, Some(key), status).await
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Address {
     email: String,
@@ -322,6 +549,36 @@ pub(super) async fn change(
 }
 #[cfg(test)]
 #[tokio::test]
+async fn consent_document_lists_records_and_offers_both_forms() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
+    let record = backbone_core::actions::consent::ConsentRecord {
+        id: "00000000-0000-0000-0000-000000000009".to_owned(),
+        purpose: "payroll_provider".to_owned(),
+        source: "web_self_service".to_owned(),
+        notice_version: "2026-01-v1".to_owned(),
+        given_at: "2026-01-14 09:30:00+00".to_owned(),
+        withdrawn_at: None,
+    };
+    let response = render_document(Arc::new(kit), Page::Consent(vec![record], None)).await;
+    let body = axum::body::to_bytes(response.into_body(), 100000)
+        .await
+        .unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    for needle in [
+        "Payroll provider",
+        "2026-01-v1",
+        "2026-01-14",
+        "Given in the app by you",
+        "/gdpr/consent/withdraw",
+        "name=\"notice_version\"",
+    ] {
+        assert!(body.contains(needle), "consent screen is missing {needle}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn login_document_renders() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
     let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
@@ -330,4 +587,96 @@ async fn login_document_renders() {
         .await
         .unwrap();
     assert!(std::str::from_utf8(&body).unwrap().contains("/sign-in"));
+}
+
+#[cfg(test)]
+async fn body_of(page: Page) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
+    let response = render_document(Arc::new(kit), page).await;
+    let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+/// Every page, in every state the handlers can put it in, with every label key they use.
+/// A key missing from the dictionary panics in `document` (debug builds), failing here.
+#[cfg(test)]
+#[tokio::test]
+async fn every_screen_renders_with_every_label_present() {
+    let regional = Regional {
+        locale: "en-GB".to_owned(),
+        timezone: "Europe/Paris".to_owned(),
+        currency: "EUR".to_owned(),
+        week_start: 7,
+    };
+    let record = |withdrawn: Option<&str>| backbone_core::actions::consent::ConsentRecord {
+        id: "00000000-0000-0000-0000-000000000009".to_owned(),
+        purpose: "payroll_provider".to_owned(),
+        source: "web_self_service".to_owned(),
+        notice_version: "unrecorded".to_owned(),
+        given_at: "2026-01-14 09:30:00+00".to_owned(),
+        withdrawn_at: withdrawn.map(str::to_owned),
+    };
+    let mut pages = vec![Page::Login(None)];
+    for key in ["session-expired", "sign-in-failed", "sign-in-limited"] {
+        pages.push(Page::Login(Some(key)));
+    }
+    for (confirm, failed) in [(false, false), (true, false), (true, true)] {
+        pages.push(Page::Reset(confirm, failed));
+    }
+    pages.push(Page::Region(regional.clone(), false));
+    pages.push(Page::Region(regional, true));
+    pages.push(Page::Consent(Vec::new(), None));
+    pages.push(Page::Consent(
+        vec![record(None), record(Some("2026-02-01 10:00:00+00"))],
+        None,
+    ));
+    for key in ["consent-given-ok", "consent-withdrawn-ok"] {
+        pages.push(Page::Consent(Vec::new(), Some(key)));
+    }
+    for key in [
+        "access-denied",
+        "settings-invalid",
+        "settings-retry",
+        "consent-invalid",
+        "consent-conflict",
+        "consent-not-found",
+        "consent-retry",
+        "session-expired",
+        "export-limited",
+        "export-too-large",
+    ] {
+        pages.push(Page::Error(key));
+    }
+    for page in pages {
+        let body = body_of(page).await;
+        assert!(body.contains("<html"), "page did not render");
+    }
+}
+
+/// Regional settings must show in the form, not only persist: a non-default company
+/// sees its own zone, currency and week start selected.
+#[cfg(test)]
+#[tokio::test]
+async fn the_regional_form_shows_non_default_settings() {
+    let body = body_of(Page::Region(
+        Regional {
+            locale: "en-GB".to_owned(),
+            timezone: "Europe/Paris".to_owned(),
+            currency: "EUR".to_owned(),
+            week_start: 7,
+        },
+        false,
+    ))
+    .await;
+    for selected in [
+        r#"value="Europe/Paris" selected"#,
+        r#"value="EUR" selected"#,
+        r#"value="7" selected"#,
+    ] {
+        assert!(body.contains(selected), "form does not show {selected}");
+    }
+    assert!(!body.contains(r#"value="GBP" selected"#));
 }

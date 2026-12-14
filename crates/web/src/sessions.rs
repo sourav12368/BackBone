@@ -34,6 +34,7 @@ struct Auth {
     limit: Mutex<Attempts>,
     requests: Mutex<Attempts>,
     confirmations: Mutex<Attempts>,
+    exports: Mutex<Attempts>,
 }
 
 struct Attempts {
@@ -89,8 +90,17 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
     let mut key = Zeroizing::new([0; 32]);
     let encoded = Zeroizing::new(std::env::var("FIELD_KEY").map_err(|_| invalid())?);
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    build(pool, kit, origin, key)
+}
+
+pub(crate) fn build(
+    pool: PgPool,
+    kit: Arc<backbone_core::brand::Kit>,
+    origin: String,
+    key: Zeroizing<[u8; 32]>,
+) -> io::Result<Router> {
     let mut salt = [0; 32];
-    getrandom::fill(&mut salt).map_err(|_| invalid())?;
+    getrandom::fill(&mut salt).map_err(|_| io::Error::other("auth.config"))?;
     let limit = || {
         Mutex::new(Attempts {
             key: salt,
@@ -112,6 +122,12 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
             get(screens::confirm).post(screens::change),
         )
         .route("/gdpr/export", get(download_export))
+        .route("/people/{id}/export", get(download_export_admin))
+        .route(
+            "/gdpr/consent",
+            get(screens::consent).post(screens::give_consent),
+        )
+        .route("/gdpr/consent/withdraw", post(screens::withdraw_consent))
         .route(
             "/gdpr/processing-register.csv",
             get(download_processing_register),
@@ -126,6 +142,7 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
             limit: limit(),
             requests: limit(),
             confirmations: limit(),
+            exports: limit(),
         })))
 }
 
@@ -333,26 +350,56 @@ mod tests {
 }
 
 fn csv_row(fields: &[String]) -> String {
-    let mut row = fields
-        .iter()
-        .map(|field| format!("\"{}\"", field.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(",");
-    row.push_str("\r\n");
-    row
+    backbone_core::csv::row(fields)
 }
 
 fn csv_file(headers: &[&str], rows: Vec<Vec<String>>) -> Vec<u8> {
-    let mut output = csv_row(
-        &headers
-            .iter()
-            .map(|value| (*value).to_owned())
-            .collect::<Vec<_>>(),
-    );
+    let mut output = backbone_core::csv::row(headers);
     for row in rows {
         output.push_str(&csv_row(&row));
     }
     output.into_bytes()
+}
+
+fn password_reset_csv_files(
+    resets: &[actions::gdpr::PasswordResetMetadata],
+    history: &[actions::gdpr::PasswordResetStatus],
+) -> Vec<(&'static str, Vec<u8>)> {
+    let reset_rows = resets
+        .iter()
+        .map(|row| {
+            vec![
+                row.requested_at.clone(),
+                row.updated_at.clone(),
+                row.expires_at.clone(),
+                row.request_status.clone(),
+                row.delivery_status.clone(),
+            ]
+        })
+        .collect();
+    let history_rows = history
+        .iter()
+        .map(|row| vec![row.occurred_at.clone(), row.status.clone()])
+        .collect();
+    vec![
+        (
+            "password_resets.csv",
+            csv_file(
+                &[
+                    "requested_at",
+                    "updated_at",
+                    "expires_at",
+                    "request_status",
+                    "delivery_status",
+                ],
+                reset_rows,
+            ),
+        ),
+        (
+            "password_reset_history.csv",
+            csv_file(&["occurred_at", "status"], history_rows),
+        ),
+    ]
 }
 
 fn push_u16(output: &mut Vec<u8>, value: u16) {
@@ -428,18 +475,51 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
     Ok(output)
 }
 
+/// Allow a download only if this session and this address are not asking too
+/// often. The session hash stands in for the account in the shared window.
+fn export_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), StatusCode> {
+    if auth
+        .exports
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &hex::encode(hash))
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
 async fn download_processing_register(
     State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let hash = session_hash(&headers)?;
+) -> Response {
+    let hash = match session_hash(&headers) {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = export_allowed(&auth, peer, &hash) {
+        return screens::export_refused(auth, status).await;
+    }
+    match register_csv(&auth, &hash).await {
+        Ok(response) => response,
+        Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
+        }
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn register_csv(auth: &Auth, hash: &[u8; 32]) -> Result<Response, StatusCode> {
     let csv = processing::export_csv(&Ctx {
         pool: &auth.pool,
-        session_hash: &hash,
+        session_hash: hash,
     })
     .await
     .map_err(|error| match error {
         ActionError::Denied => StatusCode::FORBIDDEN,
+        ActionError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::Invalid => StatusCode::BAD_REQUEST,
         _ => StatusCode::FORBIDDEN,
@@ -461,20 +541,49 @@ async fn download_processing_register(
 
 async fn download_export(
     State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let hash = session_hash(&headers)?;
+) -> Response {
+    let hash = match session_hash(&headers) {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = export_allowed(&auth, peer, &hash) {
+        return screens::export_refused(auth, status).await;
+    }
     let data = actions::gdpr::export(&Ctx {
         pool: &auth.pool,
         session_hash: &hash,
     })
-    .await
-    .map_err(|error| match error {
-        ActionError::Denied => StatusCode::UNAUTHORIZED,
-        ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::FORBIDDEN,
-    })?;
-    let json = serde_json::to_vec_pretty(&data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .await;
+    export_result(auth, data, StatusCode::UNAUTHORIZED).await
+}
+
+/// Turn an export result into the archive, or into a status the caller can act on.
+async fn export_result(
+    auth: Arc<Auth>,
+    data: Result<actions::gdpr::PersonExport, ActionError>,
+    denied: StatusCode,
+) -> Response {
+    match data {
+        Ok(data) => match export_archive(&data) {
+            Ok(archive) => export_response(archive),
+            Err(status) => status.into_response(),
+        },
+        Err(ActionError::TooLarge) => {
+            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
+        }
+        Err(ActionError::Denied) => denied.into_response(),
+        Err(ActionError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(ActionError::Invalid) => StatusCode::BAD_REQUEST.into_response(),
+        Err(ActionError::Storage) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+/// The JSON and CSV archive both exports share, so they cannot drift.
+fn export_archive(data: &actions::gdpr::PersonExport) -> Result<Vec<u8>, StatusCode> {
+    let json = serde_json::to_vec_pretty(data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let person = &data.person;
     let credential_rows = data
@@ -487,7 +596,7 @@ async fn download_export(
         .iter()
         .map(|row| vec![row.enrolled_at.clone(), row.updated_at.clone()])
         .collect();
-    let files = vec![
+    let mut files = vec![
         ("personal-data.json", json),
         (
             "person.csv",
@@ -643,14 +752,7 @@ async fn download_export(
         (
             "events.csv",
             csv_file(
-                &[
-                    "id",
-                    "kind",
-                    "occurred_at",
-                    "processed_at",
-                    "attempts",
-                    "relationship",
-                ],
+                &["id", "kind", "occurred_at", "processed_at", "relationship"],
                 data.events
                     .iter()
                     .map(|row| {
@@ -659,7 +761,6 @@ async fn download_export(
                             row.kind.clone(),
                             row.occurred_at.clone(),
                             row.processed_at.clone().unwrap_or_default(),
-                            row.attempts.clone(),
                             row.relationship.clone(),
                         ]
                     })
@@ -710,28 +811,84 @@ async fn download_export(
             ),
         ),
     ];
-    let archive = zip_store(files)?;
-    let headers = [
-        (
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/zip"),
-        ),
-        (
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment; filename=\"personal-data-export.zip\""),
-        ),
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
-    Ok((headers, archive).into_response())
+    files.extend(password_reset_csv_files(
+        &data.password_resets,
+        &data.password_reset_history,
+    ));
+    zip_store(files)
+}
+
+fn export_response(archive: Vec<u8>) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zip"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"personal-data-export.zip\""),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        archive,
+    )
+        .into_response()
+}
+
+/// An administrator exports a person who cannot sign in themselves.
+async fn download_export_admin(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let hash = match session_hash(&headers) {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    let Ok(target) = id.parse() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Err(status) = export_allowed(&auth, peer, &hash) {
+        return screens::export_refused(auth, status).await;
+    }
+    let data = actions::gdpr::export_admin(
+        &Ctx {
+            pool: &auth.pool,
+            session_hash: &hash,
+        },
+        target,
+    )
+    .await;
+    export_result(auth, data, StatusCode::FORBIDDEN).await
 }
 
 #[cfg(test)]
 mod export_tests {
     use super::*;
+
+    #[test]
+    fn exports_are_throttled_per_session_and_a_second_session_is_unaffected() {
+        let mut attempts = Attempts {
+            key: [3; 32],
+            window: VecDeque::new(),
+        };
+        let now = Instant::now();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let first = hex::encode([1u8; 32]);
+        let second = hex::encode([2u8; 32]);
+        for _ in 0..8 {
+            assert!(attempts.allow(now, ip, &first));
+        }
+        assert!(!attempts.allow(now, ip, &first), "ninth in a minute");
+        assert!(attempts.allow(now, ip, &second), "another session");
+        assert!(attempts.allow(now + Duration::from_secs(60), ip, &first));
+    }
 
     #[test]
     fn csv_fields_escape_quotes_and_commas() {
@@ -740,5 +897,137 @@ mod export_tests {
             String::from_utf8(bytes).unwrap(),
             "\"name\"\r\n\"A, \"\"B\"\"\"\r\n"
         );
+    }
+
+    #[test]
+    fn csv_cells_cannot_start_a_formula() {
+        let bytes = csv_file(
+            &["name"],
+            vec![vec!["=HYPERLINK(\"http://example.invalid\")".to_owned()]],
+        );
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "\"name\"\r\n\"'=HYPERLINK(\"\"http://example.invalid\"\")\"\r\n"
+        );
+    }
+
+    #[test]
+    fn reset_metadata_is_serialized_to_json_without_internal_fields() {
+        let data = actions::gdpr::PersonExport {
+            exported_at: "2026-12-14T12:00:00Z".to_owned(),
+            person: actions::gdpr::Person {
+                id: "person-1".to_owned(),
+                name: "Fixture".to_owned(),
+                email: "person@example.invalid".to_owned(),
+                status: "active".to_owned(),
+                locale: None,
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            },
+            company: actions::gdpr::Company {
+                id: "company-1".to_owned(),
+                name: "Fixture".to_owned(),
+                country: "GB".to_owned(),
+                locale: "en-GB".to_owned(),
+                timezone: "UTC".to_owned(),
+                currency: "GBP".to_owned(),
+                week_start: "1".to_owned(),
+            },
+            credential: None,
+            authenticator: None,
+            roles: vec![],
+            teams: vec![],
+            groups: vec![],
+            permissions: vec![],
+            sessions: vec![],
+            events: vec![],
+            activity: vec![],
+            consents: vec![],
+            password_resets: vec![actions::gdpr::PasswordResetMetadata {
+                requested_at: "2026-12-14T12:00:00Z".to_owned(),
+                updated_at: "2026-12-14T12:01:00Z".to_owned(),
+                expires_at: "2026-12-14T12:15:00Z".to_owned(),
+                request_status: "active".to_owned(),
+                delivery_status: "delivered".to_owned(),
+            }],
+            password_reset_history: vec![actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:01:00Z".to_owned(),
+                status: "delivered".to_owned(),
+            }],
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        for field in [
+            "password_resets",
+            "password_reset_history",
+            "requested_at",
+            "expires_at",
+            "delivery_status",
+            "delivered",
+        ] {
+            assert!(json.contains(field), "JSON is missing {field}");
+        }
+        for secret in [
+            "code_digest",
+            "outbox_enc",
+            "lease",
+            "attempts",
+            "next_attempt",
+            "ciphertext",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "JSON contains internal field {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_csv_files_are_added_to_zip_without_internal_reset_material() {
+        let resets = vec![actions::gdpr::PasswordResetMetadata {
+            requested_at: "2026-12-14T12:00:00Z".to_owned(),
+            updated_at: "2026-12-14T12:01:00Z".to_owned(),
+            expires_at: "2026-12-14T12:15:00Z".to_owned(),
+            request_status: "active".to_owned(),
+            delivery_status: "delivered".to_owned(),
+        }];
+        let history = vec![
+            actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:00:00Z".to_owned(),
+                status: "requested".to_owned(),
+            },
+            actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:01:00Z".to_owned(),
+                status: "delivered".to_owned(),
+            },
+        ];
+        let archive = zip_store(password_reset_csv_files(&resets, &history)).unwrap();
+        let contains = |value: &str| {
+            archive
+                .windows(value.len())
+                .any(|window| window == value.as_bytes())
+        };
+        for value in [
+            "password_resets.csv",
+            "password_reset_history.csv",
+            "\"requested_at\",\"updated_at\",\"expires_at\",\"request_status\",\"delivery_status\"",
+            "\"occurred_at\",\"status\"",
+            "delivery_status",
+            "delivered",
+        ] {
+            assert!(contains(value), "ZIP is missing {value}");
+        }
+        for secret in [
+            "RESET_CODE_SENTINEL",
+            "RESET_DIGEST_SENTINEL",
+            "RESET_LEASE_SENTINEL",
+            "RESET_CIPHERTEXT_SENTINEL",
+            "code_digest",
+            "outbox_enc",
+            "lease",
+            "attempts",
+            "next_attempt",
+        ] {
+            assert!(!contains(secret), "ZIP contains internal value {secret}");
+        }
     }
 }

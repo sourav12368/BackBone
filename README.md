@@ -30,6 +30,8 @@ Projects, daily work, HR and payroll, leads, WhatsApp, invoices and automation i
 
 </div>
 
+[![Backbone in 21 seconds. Select to play the intro video.](docs/assets/intro-poster.jpg)](docs/assets/intro.mp4)
+
 > [!NOTE]
 > **Build phase.** v1 is being built by a coding agent from [docs/BUILD.md](docs/BUILD.md). The working name "Backbone" and the payroll scope are still open decisions.
 
