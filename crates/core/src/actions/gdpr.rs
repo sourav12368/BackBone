@@ -115,6 +115,7 @@ pub struct Consent {
     pub id: String,
     pub purpose: String,
     pub source: String,
+    pub notice_version: String,
     pub given_at: String,
     pub withdrawn_at: Option<String>,
     pub anonymized_at: Option<String>,
@@ -271,7 +272,8 @@ impl Action for Export {
         .fetch_all(&mut **tx)
         .await?;
         let consents = sqlx::query_as::<_, Consent>(
-            "SELECT id::text AS id,purpose,source,given_at::text AS given_at,
+            "SELECT id::text AS id,purpose,source,notice_version,
+                    given_at::text AS given_at,
                     withdrawn_at::text AS withdrawn_at,anonymized_at::text AS anonymized_at
              FROM consent WHERE person_id=$1 ORDER BY given_at",
         )

@@ -30,7 +30,7 @@
 
 - India's DPDP Act applies to staff and lead data; GDPR for clients abroad.
 - Consent recorded for leads and WhatsApp opt-in, with source and time.
-- Consent purposes and sources are bounded machine-readable slugs; active consent is unique per person and purpose, and withdrawal is timestamped.
+- Consent purposes and notice versions are bounded machine-readable slugs; active consent is unique per person and purpose, and withdrawal is timestamped. The capture method (`source`) is set by the server, never accepted from the caller, and each record names the notice version the person was shown (`unrecorded` for rows created before that was captured). A person reads and changes only their own records at `GET /gdpr/consent` and the two POST routes, which check origin.
 - Personal-data exports are generated in memory, audited and returned with no-store headers. They omit password hashes, authenticator seeds, session token hashes, reset-code material, event payloads and raw audit snapshots.
 - Erasure replaces direct person identifiers with a non-identifying tombstone, removes authentication and membership data, clears event payloads, and detaches consent history. Immutable audit rows retain only opaque person UUID references for accountability; the action layer does not write raw before/after snapshots.
 - Retention rules are declarative per data type. Saving a rule does not run deletion; scheduled enforcement is a separate milestone, and append-only audit is never deleted by retention jobs.

@@ -126,35 +126,75 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
-async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
+async fn consent_record_withdraw_export_and_list_are_self_only(pool: PgPool) {
     let ctx = fixture(&pool).await;
-    let input = consent::ConsentInput {
-        purpose: "whatsapp_marketing".to_owned(),
-        source: "web_form".to_owned(),
+    let input = || consent::ConsentInput {
+        purpose: "payroll_provider".to_owned(),
+        notice_version: "2026-01-v1".to_owned(),
     };
-    consent::record(&ctx, input).await.unwrap();
-    assert_eq!(
-        consent::record(
-            &ctx,
-            consent::ConsentInput {
-                purpose: "whatsapp_marketing".to_owned(),
-                source: "web_form".to_owned(),
-            },
+    consent::record(&ctx, input()).await.unwrap();
+
+    // The server records the source; a client cannot claim its own provenance.
+    assert!(
+        serde_json::from_str::<consent::ConsentInput>(
+            r#"{"purpose":"payroll_provider","source":"web_form","notice_version":"2026-01-v1"}"#
         )
-        .await,
-        Err(ActionError::Denied)
+        .is_err()
     );
+    let stored: (String, String) = sqlx::query_as(
+        "SELECT source,notice_version FROM consent WHERE person_id=$1 AND purpose='payroll_provider'",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        (consent::SOURCE.to_owned(), "2026-01-v1".to_owned())
+    );
+
+    assert_eq!(
+        consent::record(&ctx, input()).await,
+        Err(ActionError::Conflict)
+    );
+
+    let mine = consent::list(&ctx).await.unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].purpose, "payroll_provider");
+    assert_eq!(mine[0].source, consent::SOURCE);
+    assert_eq!(mine[0].notice_version, "2026-01-v1");
+    assert!(mine[0].withdrawn_at.is_none());
+
+    // Another person's records are never in the caller's list.
+    let other = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    consent::record(
+        &other,
+        consent::ConsentInput {
+            purpose: "wellbeing".to_owned(),
+            notice_version: "2026-02-v1".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(consent::list(&ctx).await.unwrap().len(), 1);
+    let theirs = consent::list(&other).await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].purpose, "wellbeing");
 
     let exported = gdpr::export(&ctx).await.unwrap();
     assert_eq!(exported.consents.len(), 1);
-    assert_eq!(exported.consents[0].purpose, "whatsapp_marketing");
-    assert_eq!(exported.consents[0].source, "web_form");
+    assert_eq!(exported.consents[0].purpose, "payroll_provider");
+    assert_eq!(exported.consents[0].source, consent::SOURCE);
+    assert_eq!(exported.consents[0].notice_version, "2026-01-v1");
     assert!(exported.consents[0].withdrawn_at.is_none());
 
     consent::withdraw(
         &ctx,
         consent::WithdrawInput {
-            purpose: "whatsapp_marketing".to_owned(),
+            purpose: "payroll_provider".to_owned(),
         },
     )
     .await
@@ -163,20 +203,21 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
         consent::withdraw(
             &ctx,
             consent::WithdrawInput {
-                purpose: "whatsapp_marketing".to_owned(),
+                purpose: "payroll_provider".to_owned(),
             },
         )
         .await,
-        Err(ActionError::Denied)
+        Err(ActionError::NotFound)
     );
     let withdrawn: Option<String> = sqlx::query_scalar(
-        "SELECT withdrawn_at::text FROM consent WHERE person_id=$1 AND purpose='whatsapp_marketing'",
+        "SELECT withdrawn_at::text FROM consent WHERE person_id=$1 AND purpose='payroll_provider'",
     )
     .bind(ACTOR)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert!(withdrawn.is_some());
+    assert!(consent::list(&ctx).await.unwrap()[0].withdrawn_at.is_some());
     let (given, withdrawn): (i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM event WHERE kind='consent.given'),
@@ -185,7 +226,7 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((given, withdrawn), (1, 1));
+    assert_eq!((given, withdrawn), (2, 1));
     let (record_audits, withdraw_audits): (i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.consent_record'),
@@ -199,45 +240,41 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
-async fn consent_rejects_invalid_slugs_and_requires_a_live_session(pool: PgPool) {
+async fn consent_validates_values_and_requires_a_live_session(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let invalid = Ctx {
         pool: &pool,
         session_hash: &[9; 32],
     };
+    for (purpose, notice_version) in [
+        ("WhatsApp Marketing", "2026-01-v1"),
+        ("payroll_provider", "January 2026"),
+        ("payroll_provider", ""),
+    ] {
+        assert_eq!(
+            consent::record(
+                &invalid,
+                consent::ConsentInput {
+                    purpose: purpose.to_owned(),
+                    notice_version: notice_version.to_owned(),
+                },
+            )
+            .await,
+            Err(ActionError::Invalid)
+        );
+    }
     assert_eq!(
         consent::record(
             &invalid,
             consent::ConsentInput {
-                purpose: "WhatsApp Marketing".to_owned(),
-                source: "web_form".to_owned(),
-            },
-        )
-        .await,
-        Err(ActionError::Invalid)
-    );
-    assert_eq!(
-        consent::record(
-            &invalid,
-            consent::ConsentInput {
-                purpose: "whatsapp_marketing".to_owned(),
-                source: "web form".to_owned(),
-            },
-        )
-        .await,
-        Err(ActionError::Invalid)
-    );
-    assert_eq!(
-        consent::record(
-            &invalid,
-            consent::ConsentInput {
-                purpose: "whatsapp_marketing".to_owned(),
-                source: "web_form".to_owned(),
+                purpose: "payroll_provider".to_owned(),
+                notice_version: "2026-01-v1".to_owned(),
             },
         )
         .await,
         Err(ActionError::Denied)
     );
+    assert_eq!(consent::list(&invalid).await, Err(ActionError::Denied));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM consent")
         .fetch_one(&pool)
         .await
