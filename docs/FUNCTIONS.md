@@ -11,6 +11,7 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.install` | Private install terminal, empty company table | Creates the first owner with Argon2id and verified TOTP in one transaction | `company.installed` |
 | `core.sign_in` | public | POST `/sign-in` verifies the password and unused TOTP code for an enrolled owner and issues an eight-hour session | `session.started` |
 | `core.sign_out` | self | POST `/sign-out` revokes the current session and expires its cookie | `session.ended` |
+| `core.regional_save` | `admin.settings` (All) | Updates company locale, time zone, currency and week start | `settings.changed` |
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
 | `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |

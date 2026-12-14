@@ -253,5 +253,6 @@ async fn dispatch<A: Action>(
     Ok(output)
 }
 
+pub mod settings;
 #[cfg(test)]
 mod tests;

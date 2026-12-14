@@ -2,6 +2,7 @@ use axum::{Router, http::StatusCode, routing::get};
 mod sessions;
 use axum::{body::Bytes, http::header};
 use backbone_core::brand::Kit;
+use std::sync::Arc;
 
 pub fn load_kit() -> Result<Kit, &'static str> {
     let id = std::env::var("BRAND_KIT").unwrap_or_else(|_| "default".to_owned());
@@ -12,8 +13,8 @@ pub fn load_kit() -> Result<Kit, &'static str> {
     )
 }
 
-fn assets(kit: Kit) -> Router {
-    let css = Bytes::from(kit.css);
+fn assets(kit: &Kit) -> Router {
+    let css = Bytes::copy_from_slice(kit.css.as_bytes());
     let mut routes = Router::new().route(
         "/assets/theme.css",
         get(move || async move {
@@ -26,8 +27,8 @@ fn assets(kit: Kit) -> Router {
             )
         }),
     );
-    if let Some(image) = kit.logo {
-        let bytes = Bytes::from(image);
+    if let Some(image) = &kit.logo {
+        let bytes = Bytes::copy_from_slice(image);
         routes = routes.route(
             "/assets/logo.png",
             get(move || async move {
@@ -51,8 +52,22 @@ fn liveness() -> Router {
 pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
     let kit = load_kit().map_err(std::io::Error::other)?;
     Ok(liveness()
-        .merge(assets(kit))
-        .merge(sessions::routes(pool.clone())?)
+        .merge(assets(&kit))
+        .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
+        .route(
+            "/assets/app.css",
+            get(async || {
+                let path = if cfg!(debug_assertions) {
+                    "crates/web/assets/dist/app.css"
+                } else {
+                    "assets/app.css"
+                };
+                let bytes = tokio::fs::read(path)
+                    .await
+                    .map_err(|_| StatusCode::NOT_FOUND)?;
+                Ok::<_, StatusCode>(([(header::CONTENT_TYPE, "text/css; charset=utf-8")], bytes))
+            }),
+        )
         .route(
             "/readyz",
             get(move || async move {
@@ -107,7 +122,7 @@ mod brand_tests {
         for plugin in backbone_core::plugin::registry().unwrap().values() {
             assert!(!kit.text(&plugin.name).unwrap().is_empty());
         }
-        let resp = assets(kit)
+        let resp = assets(&kit)
             .oneshot(
                 Request::get("/assets/theme.css")
                     .body(Body::empty())

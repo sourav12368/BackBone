@@ -75,7 +75,9 @@ jobs:
           curl -fsS http://localhost:8080/readyz
           docker compose exec -T app backbone brand check
           curl -fsS http://localhost:8080/assets/theme.css | grep -q -- '--color-primary:'
-      - name: Verify first-owner setup in a disposable terminal
-        run: python3 scripts/check-install.py
+      - name: Verify setup, session, regional settings and accessibility
+        run: |
+          npm install --prefix "$RUNNER_TEMP/screen-tests" --ignore-scripts --no-audit --no-fund playwright-core@1.66.0 axe-core@4.14.1
+          NODE_PATH="$RUNNER_TEMP/screen-tests/node_modules" python3 scripts/check-install.py
       - if: always()
         run: docker compose down

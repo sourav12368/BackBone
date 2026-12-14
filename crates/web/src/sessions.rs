@@ -24,8 +24,10 @@ use std::{
 use zeroize::Zeroizing;
 
 const COOKIE: &str = "__Host-session";
+mod screens;
 
 struct Auth {
+    kit: Arc<backbone_core::brand::Kit>,
     pool: PgPool,
     origin: String,
     key: Zeroizing<[u8; 32]>,
@@ -68,7 +70,7 @@ impl Attempts {
     }
 }
 
-pub fn routes(pool: PgPool) -> io::Result<Router> {
+pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<Router> {
     let invalid = || io::Error::other("auth.config");
     let origin = std::env::var("PUBLIC_ORIGIN").map_err(|_| invalid())?;
     let uri = origin.parse::<Uri>().map_err(|_| invalid())?;
@@ -94,10 +96,13 @@ pub fn routes(pool: PgPool) -> io::Result<Router> {
     Ok(Router::new()
         .route("/api/plugins", get(menu).post(toggle))
         .route("/api/plugins/{id}", get(plugin))
-        .route("/sign-in", post(sign_in))
+        .route("/", get(screens::login))
+        .route("/sign-in", get(screens::login).post(screens::authenticate))
+        .route("/settings/region", get(screens::region).post(screens::save))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Arc::new(Auth {
+            kit,
             pool,
             origin,
             key,
@@ -262,7 +267,11 @@ async fn sign_out(
     sessions::sign_out(&auth.pool, token(&headers)?)
         .await
         .map_err(failure)?;
-    Ok(cookie("", 0))
+    Ok(screens::redirect_if_html(
+        &headers,
+        cookie("", 0),
+        "/sign-in",
+    ))
 }
 
 #[cfg(test)]
