@@ -1,0 +1,22 @@
+id = "my_work"
+name = "plugin-my-work"
+version = "1.0.0"
+requires = ["core>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "my_work.view"
+
+[[capabilities]]
+id = "my_work.team"
+
+[[capabilities]]
+id = "my_work.duties"
+
+[menu]
+section = "plugin-my-work"
+icon = "my_work"
+
+[events]
+publishes = ["task.completed","task.overdue"]
+listens = []

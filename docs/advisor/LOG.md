@@ -47,3 +47,11 @@
 **Gemini** Explicit denials override grants. Distinguish absent grants from off, resolve each transaction afresh and exclude archived teams. Broad memberships can expose sensitive records. Use one resolver for reads and writes and audit sensitive owner reads.
 
 **Decision** Follow [0018](../decisions/0018-scope-precedence.md). Sensitive reads will need explicit audit actions when those records are introduced.
+
+## Q7 - 2026-12-14 - M1
+
+**Question** How should the compiled registry enforce live switches and dependent plugins?
+
+**Gemini** Validate manifests and reject cycles at boot. Serialize toggles with the exclusive access lock. Enforce state in actions and worker loops as well as routes. Retain data and include disabled plugins in privacy operations.
+
+**Decision** Follow [0019](../decisions/0019-plugin-state.md). Reject dependency conflicts with a list of blockers. Leave business screens to their own milestones.

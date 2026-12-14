@@ -3,6 +3,7 @@
 import base64
 import hmac
 import http.client
+import json
 import os
 import pty
 import re
@@ -105,6 +106,31 @@ if not re.fullmatch(r"__Host-session=[0-9a-f]{64}", cookie) or set(attributes) !
         "Secure", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=28800"}:
     raise RuntimeError("Invalid session cookie")
 post("/sign-in", 401, body)
+
+
+def read_plugins(path, status):
+    conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
+    conn.request("GET", path, headers={"Cookie": cookie})
+    response = conn.getresponse()
+    payload = response.read()
+    conn.close()
+    if response.status != status:
+        raise RuntimeError(f"{path} expected {status}, got {response.status}")
+    return json.loads(payload) if payload else None
+
+
+post("/api/plugins", 409, "plugin=leads&enabled=true", cookie)
+post("/api/plugins", 204, "plugin=my_work&enabled=true", cookie)
+post("/api/plugins", 204, "plugin=leads&enabled=true", cookie)
+post("/api/plugins", 409, "plugin=my_work&enabled=false", cookie)
+if read_plugins("/api/plugins", 200) != ["leads", "my_work"]:
+    raise RuntimeError("Enabled plugins missing")
+read_plugins("/api/plugins/leads", 200)
+post("/api/plugins", 204, "plugin=leads&enabled=false", cookie)
+read_plugins("/api/plugins/leads", 404)
+if read_plugins("/api/plugins", 200) != ["my_work"]:
+    raise RuntimeError("Disabled plugin still visible")
+
 post("/sign-out", 403, cookie=cookie, origin=None)
 if "Max-Age=0" not in post("/sign-out", 204, cookie=cookie):
     raise RuntimeError("Session cookie not cleared")

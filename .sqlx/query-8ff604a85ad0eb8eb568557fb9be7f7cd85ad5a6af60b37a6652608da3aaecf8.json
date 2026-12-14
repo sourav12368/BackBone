@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO plugin_state (id,created_by,plugin,enabled)\n            VALUES ($1,$2,$3,$4) ON CONFLICT (plugin) DO UPDATE\n            SET enabled=EXCLUDED.enabled,updated_at=now() RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "plugin_state",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8ff604a85ad0eb8eb568557fb9be7f7cd85ad5a6af60b37a6652608da3aaecf8"
+}

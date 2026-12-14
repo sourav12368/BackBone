@@ -24,5 +24,6 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0016](0016-session-locks.md) | Recheck credentials before starting a session | Proposed |
 | [0017](0017-login-limits.md) | Limit sign-in attempts in memory | Proposed |
 | [0018](0018-scope-precedence.md) | Resolve role, group and personal grants | Proposed |
+| [0019](0019-plugin-state.md) | Enforce live plugin switches | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.

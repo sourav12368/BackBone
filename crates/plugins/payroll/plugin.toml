@@ -1,0 +1,25 @@
+id = "payroll"
+name = "plugin-payroll"
+version = "1.0.0"
+requires = ["core>=1.0", "people>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "payroll.view"
+
+[[capabilities]]
+id = "payroll.approve"
+
+[[capabilities]]
+id = "payroll.run"
+
+[[capabilities]]
+id = "payroll.setup"
+
+[menu]
+section = "plugin-payroll"
+icon = "payroll"
+
+[events]
+publishes = ["payroll.drafted","payroll.locked"]
+listens = []

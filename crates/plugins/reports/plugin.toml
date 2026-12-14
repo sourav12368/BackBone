@@ -1,0 +1,19 @@
+id = "reports"
+name = "plugin-reports"
+version = "1.0.0"
+requires = ["core>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "reports.view"
+
+[[capabilities]]
+id = "reports.edit"
+
+[menu]
+section = "plugin-reports"
+icon = "reports"
+
+[events]
+publishes = ["digest.sent"]
+listens = []

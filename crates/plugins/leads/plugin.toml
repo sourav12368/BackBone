@@ -1,0 +1,22 @@
+id = "leads"
+name = "plugin-leads"
+version = "1.0.0"
+requires = ["core>=1.0", "my_work>=1.0"]
+optional = ["whatsapp", "automation"]
+
+[[capabilities]]
+id = "leads.view"
+
+[[capabilities]]
+id = "leads.edit"
+
+[[capabilities]]
+id = "leads.assign"
+
+[menu]
+section = "plugin-leads"
+icon = "leads"
+
+[events]
+publishes = ["lead.created","lead.stage_changed","followup.due","followup.missed"]
+listens = ["whatsapp.message_received"]

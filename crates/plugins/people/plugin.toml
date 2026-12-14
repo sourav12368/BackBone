@@ -1,0 +1,19 @@
+id = "people"
+name = "plugin-people"
+version = "1.0.0"
+requires = ["core>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "people.view"
+
+[[capabilities]]
+id = "people.approve"
+
+[menu]
+section = "plugin-people"
+icon = "people"
+
+[events]
+publishes = ["employee.joined","employee.left","attendance.marked","leave.requested","leave.decided"]
+listens = []

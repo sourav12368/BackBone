@@ -15,7 +15,7 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
 | `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
-| `core.plugin_toggle` | `superadmin` | Switches a plugin on or off, checks dependencies | `plugin.toggled` |
+| `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
 | `core.brand_update` | `superadmin` | Changes run-time brand overrides | `brand.changed` |
 
 ## my_work

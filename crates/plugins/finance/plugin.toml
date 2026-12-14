@@ -1,0 +1,19 @@
+id = "finance"
+name = "plugin-finance"
+version = "1.0.0"
+requires = ["core>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "finance.view"
+
+[[capabilities]]
+id = "finance.edit"
+
+[menu]
+section = "plugin-finance"
+icon = "finance"
+
+[events]
+publishes = ["invoice.issued","payment.received","invoice.overdue"]
+listens = []
