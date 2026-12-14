@@ -111,6 +111,7 @@ Exact columns are decided in each milestone's migration; keep this table in step
 - **Migrations**: plain SQL, forward only, expand then contract. One folder per plugin, applied in dependency order.
 - **Tests**: unit tests beside the code; integration tests per crate in `tests/` against a real Postgres (testcontainers or the CI service). Each action has allowed, refused and audit tests.
 - **HTTP tests**: `crates/web/src/http_tests.rs` drives the real router over a real database with `tower`. It installs an owner through `backbone_core::actions::install::testing` (the `test-support` feature, enabled only for those tests). A refusal test must also assert that the database did not change, and show the same request succeeding when allowed.
+- **Plugins**: the first plugin with a route or an action ships with a test that its route returns 404 or 403, and its action returns `PluginDisabled`, while it is switched off.
 - **Config**: environment variables only, documented in `.env.example`. Secrets never in `setting` rows unless encrypted.
 - **Logging**: structured `tracing` events; never log tokens, passwords, pay or personal fields.
 - **Audit**: `core::audit` writes references only (actor, action, subject). Free text is personal data by default; `before`/`after` stay unused.
