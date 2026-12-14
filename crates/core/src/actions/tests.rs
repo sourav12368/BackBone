@@ -451,7 +451,6 @@ async fn reset_cleanup_removes_inactive_person_requests(pool: PgPool) {
     assert_eq!((events, audits), (1, 1));
 }
 
-
 #[sqlx::test(migrations = "../../migrations/core")]
 async fn reset_cleanup_empty_pass_does_not_audit(pool: PgPool) {
     let _ctx = fixture(&pool).await;
