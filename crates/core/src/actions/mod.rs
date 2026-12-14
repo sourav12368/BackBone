@@ -207,7 +207,10 @@ async fn dispatch<A: Action>(
         Authority::ResetSystem
             if matches!(
                 A::NAME,
-                "core.reset_request" | "core.reset_claim" | "core.reset_delivery"
+                "core.reset_request"
+                    | "core.reset_claim"
+                    | "core.reset_delivery"
+                    | "core.reset_cleanup"
             ) =>
         {
             Access {
