@@ -178,9 +178,7 @@ async fn seed_processing_register(
                 "authenticator seed",
             ],
             recipient_categories: &["authorised company administrators", "hosting provider"],
-            subprocessors: &[
-                "cloud hosting provider (identify legal entity and location)",
-            ],
+            subprocessors: &["cloud hosting provider (identify legal entity and location)"],
             retention_criteria: "Retain while the account is active; review deactivation and any post-employment period. The linked placeholder rule is disabled and must be configured.",
             security_measures: "Argon2id password hashing, encrypted TOTP seeds, secure session cookies, role-based access and append-only audit.",
         },
@@ -198,9 +196,7 @@ async fn seed_processing_register(
                 "session creation and expiry timestamps",
             ],
             recipient_categories: &["authorised security administrators", "hosting provider"],
-            subprocessors: &[
-                "cloud hosting provider (identify legal entity and location)",
-            ],
+            subprocessors: &["cloud hosting provider (identify legal entity and location)"],
             retention_criteria: "Sessions expire at their recorded expiry time; review the cleanup period. The linked placeholder rule is disabled and no scheduled deletion is active.",
             security_measures: "Opaque token hashes, secure HTTP-only cookies, expiry checks and restricted database access.",
         },
@@ -246,9 +242,7 @@ async fn seed_processing_register(
                 "limited action metadata",
             ],
             recipient_categories: &["authorised company administrators", "hosting provider"],
-            subprocessors: &[
-                "cloud hosting provider (identify legal entity and location)",
-            ],
+            subprocessors: &["cloud hosting provider (identify legal entity and location)"],
             retention_criteria: "Set a documented security and legal retention period. Audit is append-only and is not deleted by retention jobs.",
             security_measures: "Append-only audit records, least-privilege database grants and redaction of secrets and personal-data snapshots.",
         },
