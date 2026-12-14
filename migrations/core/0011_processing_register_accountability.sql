@@ -29,6 +29,16 @@ ALTER TABLE processing_activity
     ADD COLUMN reviewed_at timestamptz,
     ADD COLUMN next_review_at date NOT NULL DEFAULT (CURRENT_DATE + 90);
 
+UPDATE processing_activity
+SET legitimate_interest_reference = 'Needs review: document the legitimate-interests assessment.'
+WHERE lawful_basis = 'legitimate_interests'
+  AND legitimate_interest_reference IS NULL;
+
+UPDATE processing_activity
+SET consent_purpose = 'needs_review'
+WHERE lawful_basis = 'consent'
+  AND consent_purpose IS NULL;
+
 ALTER TABLE processing_activity
     ADD CONSTRAINT processing_activity_name_valid
         CHECK (btrim(name) <> '' AND char_length(btrim(name)) <= 120),
