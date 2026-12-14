@@ -43,10 +43,7 @@ fn valid_source(value: &str) -> bool {
     matches!(bytes.next(), Some(b'a'..=b'z'))
         && value.len() <= 64
         && bytes.all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || byte == b'_'
-                || byte == b'-'
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
         })
 }
 
