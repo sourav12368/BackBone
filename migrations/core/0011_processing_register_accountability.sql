@@ -47,7 +47,7 @@ ALTER TABLE processing_activity
         ),
     ADD CONSTRAINT processing_activity_controller_valid
         CHECK (
-            btrim(controller_name) <> '' AND char_length(btrim(controller_name)) <= 160
+            btrim(controller_name) <> '' AND char_length(btrim(controller_name)) <= 254
             AND btrim(controller_contact) <> '' AND char_length(btrim(controller_contact)) <= 254
             AND btrim(privacy_contact) <> '' AND char_length(btrim(privacy_contact)) <= 254
         ),
