@@ -1,0 +1,19 @@
+id = "automation"
+name = "plugin-automation"
+version = "1.0.0"
+requires = ["core>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "automation.view"
+
+[[capabilities]]
+id = "automation.edit"
+
+[menu]
+section = "plugin-automation"
+icon = "automation"
+
+[events]
+publishes = ["rule.run_finished"]
+listens = []

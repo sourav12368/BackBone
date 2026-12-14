@@ -1,0 +1,19 @@
+id = "whatsapp"
+name = "plugin-whatsapp"
+version = "1.0.0"
+requires = ["core>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "whatsapp.view"
+
+[[capabilities]]
+id = "whatsapp.send"
+
+[menu]
+section = "plugin-whatsapp"
+icon = "whatsapp"
+
+[events]
+publishes = ["whatsapp.message_received","whatsapp.message_status"]
+listens = []

@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 mod deactivate;
 pub mod install;
+pub mod plugins;
 pub mod sessions;
 pub use deactivate::Deactivate;
 
@@ -17,6 +18,8 @@ pub enum ActionError {
     Denied,
     #[error("action.plugin_disabled")]
     PluginDisabled,
+    #[error("action.dependencies")]
+    Dependencies(Vec<String>),
     #[error("action.storage")]
     Storage,
 }

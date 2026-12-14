@@ -1,12 +1,14 @@
 use axum::{
-    Form, Router,
+    Form, Json, Router,
+    extract::Path,
     extract::{ConnectInfo, DefaultBodyLimit, State, rejection::FormRejection},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
+    routing::get,
     routing::post,
 };
 use backbone_core::{
-    actions::{ActionError, sessions},
+    actions::{self, ActionError, Ctx, plugins, sessions},
     db::PgPool,
 };
 use hmac::{Hmac, Mac};
@@ -90,6 +92,8 @@ pub fn routes(pool: PgPool) -> io::Result<Router> {
         window: VecDeque::new(),
     });
     Ok(Router::new()
+        .route("/api/plugins", get(menu).post(toggle))
+        .route("/api/plugins/{id}", get(plugin))
         .route("/sign-in", post(sign_in))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192))
@@ -138,6 +142,73 @@ fn failure(error: ActionError) -> StatusCode {
     match error {
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::UNAUTHORIZED,
+    }
+}
+
+fn plugin_failure(error: ActionError) -> StatusCode {
+    match error {
+        ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
+        ActionError::PluginDisabled => StatusCode::NOT_FOUND,
+        ActionError::Invalid => StatusCode::BAD_REQUEST,
+        _ => StatusCode::FORBIDDEN,
+    }
+}
+
+fn session_hash(headers: &HeaderMap) -> Result<[u8; 32], StatusCode> {
+    sessions::digest(token(headers)?).map_err(failure)
+}
+
+async fn menu(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Result<Response, StatusCode> {
+    let hash = session_hash(&headers)?;
+    let ids = plugins::menu(&Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    })
+    .await
+    .map_err(plugin_failure)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(ids)).into_response())
+}
+
+async fn plugin(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    let hash = session_hash(&headers)?;
+    plugins::route(
+        &Ctx {
+            pool: &auth.pool,
+            session_hash: &hash,
+        },
+        &id,
+    )
+    .await
+    .map_err(plugin_failure)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(id)).into_response())
+}
+
+async fn toggle(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<plugins::Switch>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let hash = session_hash(&headers)?;
+    let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    match actions::run::<plugins::Toggle>(
+        &Ctx {
+            pool: &auth.pool,
+            session_hash: &hash,
+        },
+        input,
+    )
+    .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(ActionError::Dependencies(ids)) => {
+            Ok((StatusCode::CONFLICT, Json(ids)).into_response())
+        }
+        Err(error) => Err(plugin_failure(error)),
     }
 }
 

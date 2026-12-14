@@ -3,6 +3,7 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    backbone_core::plugin::registry().map_err(std::io::Error::other)?;
     let url = std::env::var("DATABASE_URL").map_err(|_| std::io::Error::other("db.config"))?;
     let pool = db::connect(&url)
         .await

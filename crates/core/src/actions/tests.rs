@@ -270,3 +270,54 @@ async fn actions_cannot_widen_own_scope(pool: PgPool) {
     assert_eq!(run::<Widen>(&ctx, TARGET).await, Err(ActionError::Denied));
     assert_eq!(counts(&pool).await, (2, 3, 0, 0));
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn owner_switches_are_atomic_and_keep_plugin_state(pool: PgPool) {
+    use plugins::{Switch, Toggle, menu, route};
+    let ctx = fixture(&pool).await;
+    let change = |id: &str, enabled| {
+        run::<Toggle>(
+            &ctx,
+            Switch {
+                plugin: id.to_owned(),
+                enabled,
+            },
+        )
+    };
+    assert_eq!(change("core", false).await, Err(ActionError::Invalid));
+    assert_eq!(change("my_work", true).await, Err(ActionError::Denied));
+    sqlx::raw_sql("UPDATE role SET superadmin=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        change("leads", true).await,
+        Err(ActionError::Dependencies(vec!["my_work".into()]))
+    );
+    change("my_work", true).await.unwrap();
+    change("leads", true).await.unwrap();
+    assert_eq!(
+        change("my_work", false).await,
+        Err(ActionError::Dependencies(vec!["leads".into()]))
+    );
+    assert_eq!(menu(&ctx).await.unwrap(), ["leads", "my_work"]);
+    route(&ctx, "leads").await.unwrap();
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM plugin_state WHERE plugin='leads'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    change("leads", false).await.unwrap();
+    assert_eq!(menu(&ctx).await.unwrap(), ["my_work"]);
+    assert_eq!(route(&ctx, "leads").await, Err(ActionError::PluginDisabled));
+    assert_eq!(
+        run::<PluginAction>(&ctx, TARGET).await,
+        Err(ActionError::PluginDisabled)
+    );
+    change("leads", true).await.unwrap();
+    let restored: Uuid = sqlx::query_scalar("SELECT id FROM plugin_state WHERE plugin='leads'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(id, restored);
+    assert_eq!(counts(&pool).await, (2, 3, 4, 4));
+}

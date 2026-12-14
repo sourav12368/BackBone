@@ -1,0 +1,19 @@
+id = "projects"
+name = "plugin-projects"
+version = "1.0.0"
+requires = ["core>=1.0", "my_work>=1.0"]
+optional = []
+
+[[capabilities]]
+id = "projects.view"
+
+[[capabilities]]
+id = "projects.edit"
+
+[menu]
+section = "plugin-projects"
+icon = "projects"
+
+[events]
+publishes = ["project.created","task.created"]
+listens = []

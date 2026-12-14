@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id\n        WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'\n        FOR SHARE OF s",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0e120aceb09f179cb793dac30d812ea87b43070cf93e332e17cec587274e49aa"
+}
