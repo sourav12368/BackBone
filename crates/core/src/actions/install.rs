@@ -322,6 +322,8 @@ async fn seed_processing_register(
                         'data_subject_categories',pa.data_subject_categories,
                         'personal_data_categories',pa.personal_data_categories,
                         'recipient_categories',pa.recipient_categories,
+                        'transfer_details',pa.transfer_details,
+                        'transfer_safeguards',pa.transfer_safeguards,
                         'retention_data_type',pa.retention_data_type,
                         'retention_criteria',pa.retention_criteria,
                         'security_measures',pa.security_measures,
@@ -331,7 +333,10 @@ async fn seed_processing_register(
                         'processing_role',pa.processing_role,
                         'subprocessor_categories',pa.subprocessor_categories,
                         'special_category_data',pa.special_category_data,
+                        'special_category_condition',pa.special_category_condition,
+                        'consent_purpose',pa.consent_purpose,
                         'legitimate_interest_reference',pa.legitimate_interest_reference,
+                        'reviewed_at',pa.reviewed_at,
                         'next_review_at',pa.next_review_at
                     )
              FROM processing_activity pa
