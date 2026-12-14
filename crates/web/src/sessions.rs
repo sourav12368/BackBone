@@ -689,7 +689,6 @@ async fn download_export(
                     "kind",
                     "occurred_at",
                     "processed_at",
-                    "attempts",
                     "relationship",
                 ],
                 data.events
@@ -700,7 +699,6 @@ async fn download_export(
                             row.kind.clone(),
                             row.occurred_at.clone(),
                             row.processed_at.clone().unwrap_or_default(),
-                            row.attempts.clone(),
                             row.relationship.clone(),
                         ]
                     })
@@ -818,12 +816,8 @@ mod export_tests {
             "\"requested_at\",\"updated_at\",\"expires_at\",\"request_status\",\"delivery_status\"",
             "\"occurred_at\",\"status\"",
             "delivery_status",
-            "password_changed",
             "delivered",
         ] {
-            if value == "password_changed" {
-                continue;
-            }
             assert!(contains(value), "ZIP is missing {value}");
         }
         for secret in [
