@@ -112,6 +112,7 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
             get(screens::confirm).post(screens::change),
         )
         .route("/gdpr/export", get(download_export))
+        .route("/people/{id}/export", get(download_export_admin))
         .route(
             "/gdpr/consent",
             get(screens::consent).post(screens::give_consent),
@@ -509,7 +510,12 @@ async fn download_export(
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::FORBIDDEN,
     })?;
-    let json = serde_json::to_vec_pretty(&data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(export_response(export_archive(&data)?))
+}
+
+/// The JSON and CSV archive both exports share, so they cannot drift.
+fn export_archive(data: &actions::gdpr::PersonExport) -> Result<Vec<u8>, StatusCode> {
+    let json = serde_json::to_vec_pretty(data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let person = &data.person;
     let credential_rows = data
@@ -741,23 +747,55 @@ async fn download_export(
         &data.password_resets,
         &data.password_reset_history,
     ));
-    let archive = zip_store(files)?;
-    let headers = [
-        (
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/zip"),
-        ),
-        (
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment; filename=\"personal-data-export.zip\""),
-        ),
-        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        (
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ),
-    ];
-    Ok((headers, archive).into_response())
+    zip_store(files)
+}
+
+fn export_response(archive: Vec<u8>) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zip"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"personal-data-export.zip\""),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        archive,
+    )
+        .into_response()
+}
+
+/// An administrator exports a person who cannot sign in themselves.
+async fn download_export_admin(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    let hash = session_hash(&headers)?;
+    let target = id.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    let data = actions::gdpr::export_admin(
+        &Ctx {
+            pool: &auth.pool,
+            session_hash: &hash,
+        },
+        target,
+    )
+    .await
+    .map_err(|error| match error {
+        ActionError::Denied => StatusCode::FORBIDDEN,
+        ActionError::NotFound => StatusCode::NOT_FOUND,
+        ActionError::Invalid => StatusCode::BAD_REQUEST,
+        ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    })?;
+    Ok(export_response(export_archive(&data)?))
 }
 
 #[cfg(test)]
@@ -770,6 +808,18 @@ mod export_tests {
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
             "\"name\"\r\n\"A, \"\"B\"\"\"\r\n"
+        );
+    }
+
+    #[test]
+    fn csv_cells_cannot_start_a_formula() {
+        let bytes = csv_file(
+            &["name"],
+            vec![vec!["=HYPERLINK(\"http://example.invalid\")".to_owned()]],
+        );
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "\"name\"\r\n\"'=HYPERLINK(\"\"http://example.invalid\"\")\"\r\n"
         );
     }
 
@@ -891,17 +941,5 @@ mod export_tests {
         ] {
             assert!(!contains(secret), "ZIP contains internal value {secret}");
         }
-    }
-
-    #[test]
-    fn csv_cells_cannot_start_a_formula() {
-        let bytes = csv_file(
-            &["name"],
-            vec![vec!["=HYPERLINK(\"http://example.invalid\")".to_owned()]],
-        );
-        assert_eq!(
-            String::from_utf8(bytes).unwrap(),
-            "\"name\"\r\n\"'=HYPERLINK(\"\"http://example.invalid\"\")\"\r\n"
-        );
     }
 }

@@ -17,6 +17,7 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.reset_cleanup` | worker system action | Delete one expired or inactive-person request; each deletion is separately audited | `reset.cleaned` |
 | `core.password_reset` | email code and fresh TOTP | Change the password and revoke all sessions | `password.changed` |
 | `core.person_export` | active person's session | Download the person's current core data as JSON and CSV in a ZIP; include only self-owned reset timestamps and allowlisted status history, never reset secrets or worker state | audit only |
+| `core.person_export_admin` | `admin.people` (All) | Download another person's core data as the same JSON and CSV ZIP, including a person whose account is inactive; refuses an anonymised person and leaves the audit row free of personal values. The export-row cap and background job are handled in the export-limit work | `person.exported` |
 | `core.consent_record` | self | Record the caller's consent for a purpose with the version of the notice shown; the server records how it was captured (`web_self_service`), and a duplicate active consent is a conflict | `consent.given` |
 | `core.consent_withdraw` | self | Withdraw the caller's active consent for a purpose; a purpose with no active consent is not found | `consent.withdrawn` |
 | `core.consent_list` | self session | List the caller's own consent records with purpose, capture method, notice version and dates | read only |
