@@ -17,7 +17,7 @@
 | CSRF | Same-site cookies plus origin checks on every state-changing request |
 | Authorization | Capability + scope checks in every action and read; PostgreSQL RLS on pay and personal tables |
 | Data at rest | Field-level encryption for salary, bank, ID numbers, phone numbers; key outside the database |
-| Secrets | Meta, WhatsApp and SMTP credentials encrypted, decrypted only in the worker that uses them |
+| Secrets | Meta/WhatsApp credentials, when introduced, must be encrypted and decrypted only by their worker. M1 reset mail uses a private implicit-TLS relay (`SMTP_RELAY`) and sender (`SMTP_FROM`) with no SMTP login; only worker code reads these settings. Web and worker currently share one app process/container, the `app` DB role and `FIELD_KEY`, so this is not OS-process, DB-role or key isolation. |
 | Webhooks | Meta and WhatsApp signatures verified before anything is stored; source tokens for web forms |
 | One-time links | Approval links are single-use, short-lived, scoped to one decision, audited |
 | Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay; deletes only expired or inactive-person requests, one audited row at a time |
@@ -27,6 +27,45 @@
 | Exports | CSV cells are escaped so a stored value cannot run as a spreadsheet formula (`core::csv`) |
 | Server | SSH keys only, firewall (80, 443, SSH), automatic security updates, non-root containers |
 | Backups | Encrypted, offsite, restore-tested weekly |
+
+## Production credential custody and recovery
+
+Use one private, encrypted host directory per install outside the checkout,
+data archives and brand kit. Run as the secret-store owner with Python 3
+and age. Disable shell tracing and core dumps. Never use shared identities.
+
+1. On an offline device run `age-keygen -o identity` and
+   `age-keygen -y identity > recipient`. Verify the public recipient with
+   the custodian. Only transfer that public file to the VPS. Use compatible
+   age versions at both ends for classic or hybrid native keys.
+2. For a **new database only**, run
+   `python3 deploy/credentials.py init /etc/install/keys /etc/install/recipient`.
+   Repeats check the original files. A lost directory needs recovery.
+   Store `escrow.age` off-host and the matching manifest independently in
+   the custodian's trusted records. The checksum alone cannot authenticate
+   a replacement archive and manifest supplied together.
+3. Before starting services run `python3 deploy/credentials.py check /etc/install/keys`.
+   Mount only the required files read-only. The app needs APP_DB_PASSWORD
+   and FIELD_KEY, the database and migrator need POSTGRES_PASSWORD,
+   enrolment also needs FIELD_KEY and grants need both database passwords.
+   Never put values in Compose arguments, logs or the image.
+4. After loss, take services offline. In a clean isolated recovery environment
+   use `python3 deploy/credentials.py recover /secure/new escrow.age manifest identity`.
+   Require a private 0600 identity. Check the new directory and transfer it
+   via the secret store. Leave the identity offline. Verify a staging sign-in
+   with an enrolled authenticator and a synthetic reset using a private mail
+   sink before restoring service. Keep traffic closed on any mismatch.
+5. To rotate database passwords, run `python3 deploy/credentials.py rotate-db /secure/next recipient /secure/current`.
+   Stop services, escrow the new set, update the administrator password
+   interactively with psql's password prompt and reapply restricted grants
+   with the new files. Recreate consumers and verify readiness and sign-in.
+   If unsuccessful, restore both role passwords and mounts together.
+   Field-key compromise needs reviewed re-encryption and a plan for old
+   backups. Generating a new field key would lose access to existing data.
+
+Run `scripts/check-credentials.py` with Python and PyNaCl as in the offline
+key recovery workflow. It uses an encrypted synthetic TOTP seed. Record
+only pass or fail and the custody date in the issue.
 
 ## Privacy
 

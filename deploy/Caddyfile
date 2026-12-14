@@ -1,0 +1,47 @@
+{
+	admin localhost:2019
+	skip_install_trust
+	http_port {$HTTP_PORT:80}
+	https_port {$HTTPS_PORT:443}
+	log {
+		output discard
+	}
+}
+
+{$DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		>Content-Security-Policy "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+		-Server
+	}
+
+	route {
+		# This is the first hop. Never derive a budget from a supplied header.
+		rate_limit {
+			zone authentication {
+				match {
+					method POST
+					path /sign-in /password-reset /password-reset/confirm
+				}
+				key {remote_host}
+				events 60
+				window 1m
+			}
+			zone downloads {
+				match {
+					path /gdpr/export /people/*/export /gdpr/processing-register.csv
+				}
+				key {remote_host}
+				events 60
+				window 1m
+			}
+		}
+		reverse_proxy {$UPSTREAM:blue:8080} {
+			header_up -Forwarded
+			header_up -X-Real-IP
+			header_up -X-Client-IP
+		}
+	}
+}

@@ -90,8 +90,17 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
     let mut key = Zeroizing::new([0; 32]);
     let encoded = Zeroizing::new(std::env::var("FIELD_KEY").map_err(|_| invalid())?);
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    build(pool, kit, origin, key)
+}
+
+pub(crate) fn build(
+    pool: PgPool,
+    kit: Arc<backbone_core::brand::Kit>,
+    origin: String,
+    key: Zeroizing<[u8; 32]>,
+) -> io::Result<Router> {
     let mut salt = [0; 32];
-    getrandom::fill(&mut salt).map_err(|_| invalid())?;
+    getrandom::fill(&mut salt).map_err(|_| io::Error::other("auth.config"))?;
     let limit = || {
         Mutex::new(Attempts {
             key: salt,
