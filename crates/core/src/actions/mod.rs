@@ -3,6 +3,8 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 mod deactivate;
+mod erase;
+pub use erase::Erase;
 pub mod consent;
 pub mod gdpr;
 pub mod install;
