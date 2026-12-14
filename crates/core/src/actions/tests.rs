@@ -253,6 +253,205 @@ async fn consent_rejects_invalid_slugs_and_requires_a_live_session(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO person_role (id,created_by,person_id,role_id)
+        SELECT gen_random_uuid(),created_by,'00000000-0000-0000-0000-000000000002',id
+        FROM role WHERE name='Manager';
+        INSERT INTO team (id,created_by,name,manager_id)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','Target team',
+                '00000000-0000-0000-0000-000000000002');
+        INSERT INTO team_member (id,created_by,team_id,person_id)
+        SELECT gen_random_uuid(),created_by,id,'00000000-0000-0000-0000-000000000002'
+        FROM team WHERE name='Target team';
+        INSERT INTO "group" (id,created_by,name)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','Target group');
+        INSERT INTO group_member (id,created_by,group_id,person_id)
+        SELECT gen_random_uuid(),created_by,id,'00000000-0000-0000-0000-000000000002'
+        FROM "group" WHERE name='Target group';
+        INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000002','reports.view','own');
+        INSERT INTO credential (id,created_by,person_id,password_hash)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
+                '00000000-0000-0000-0000-000000000002','erase-this-password-hash');
+        INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
+                '00000000-0000-0000-0000-000000000002',decode(repeat('02',40),'hex'),0);
+        INSERT INTO password_reset (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
+                '00000000-0000-0000-0000-000000000002',decode(repeat('03',32),'hex'),
+                clock_timestamp()+interval '10 minutes',decode(repeat('04',48),'hex'));
+        INSERT INTO consent (id,created_by,person_id,purpose,source)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
+                '00000000-0000-0000-0000-000000000002','whatsapp_marketing','web_form');
+        INSERT INTO event (id,created_by,kind,subject,payload,error)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','lead.created',
+                '00000000-0000-0000-0000-000000000002',
+                '{"email":"target@example.invalid"}','target@example.invalid');
+        INSERT INTO audit_entry (id,created_by,actor,action,subject)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
+                '00000000-0000-0000-0000-000000000002','core.test',
+                '00000000-0000-0000-0000-000000000002');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    erase::erase(&ctx, TARGET).await.unwrap();
+    let (name, email, status, locale, created_by, anonymized_at): (
+        String,
+        String,
+        String,
+        Option<String>,
+        Uuid,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT name,email,status,locale,created_by,anonymized_at::text
+         FROM person WHERE id=$1",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "Erased person");
+    assert!(email.starts_with("erased+"));
+    assert!(email.ends_with("@example.invalid"));
+    assert_eq!(status, "inactive");
+    assert!(locale.is_none());
+    assert_eq!(created_by, reset::SYSTEM);
+    assert!(anonymized_at.is_some());
+
+    let (sessions, credentials, totp, resets, roles, teams, groups, grants): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM session WHERE person_id=$1),
+            (SELECT count(*) FROM credential WHERE person_id=$1),
+            (SELECT count(*) FROM totp WHERE person_id=$1),
+            (SELECT count(*) FROM password_reset WHERE person_id=$1),
+            (SELECT count(*) FROM person_role WHERE person_id=$1),
+            (SELECT count(*) FROM team_member WHERE person_id=$1),
+            (SELECT count(*) FROM group_member WHERE person_id=$1),
+            (SELECT count(*) FROM person_grant WHERE person_id=$1)",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            sessions,
+            credentials,
+            totp,
+            resets,
+            roles,
+            teams,
+            groups,
+            grants
+        ),
+        (0, 0, 0, 0, 0, 0, 0, 0)
+    );
+
+    let manager: Option<Uuid> =
+        sqlx::query_scalar("SELECT manager_id FROM team WHERE name='Target team'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(manager.is_none());
+    let (consent_person, consent_withdrawn, consent_anonymized): (
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT person_id,withdrawn_at::text,anonymized_at::text
+         FROM consent WHERE purpose='whatsapp_marketing'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(consent_person.is_none());
+    assert!(consent_withdrawn.is_some());
+    assert!(consent_anonymized.is_some());
+
+    let (event_creator, event_subject, payload, error): (Uuid, Uuid, String, Option<String>) =
+        sqlx::query_as(
+            "SELECT created_by,subject,payload::text,error FROM event WHERE kind='lead.created'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (event_creator, event_subject),
+        (reset::SYSTEM, reset::SYSTEM)
+    );
+    assert_eq!(payload, "{}");
+    assert!(error.is_none());
+
+    let preserved_actor: Uuid =
+        sqlx::query_scalar("SELECT actor FROM audit_entry WHERE action='core.test'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(preserved_actor, TARGET);
+    let (audit_count, erased_events): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM audit_entry WHERE action='core.person_erase'),
+            (SELECT count(*) FROM event WHERE kind='person.erased')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audit_count, erased_events), (1, 1));
+
+    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    let repeated: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(repeated, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    grant(&pool).await;
+    assert_eq!(erase::erase(&ctx, ACTOR).await, Err(ActionError::Denied));
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO role (id,created_by,name,superadmin)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','Owner',true);
+        INSERT INTO person_role (id,created_by,person_id,role_id)
+        SELECT gen_random_uuid(),created_by,'00000000-0000-0000-0000-000000000002',id
+        FROM role WHERE name='Owner';
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn personal_data_export_requires_a_live_session(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let invalid = Ctx {
