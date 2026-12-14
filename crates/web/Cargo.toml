@@ -23,3 +23,5 @@ leptos_axum.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
+sqlx.workspace = true
+backbone-core = { workspace = true, features = ["test-support"] }
