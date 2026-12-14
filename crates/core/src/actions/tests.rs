@@ -497,7 +497,10 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((reset_creator, reset_subject), (reset::SYSTEM, reset::SYSTEM));
+    assert_eq!(
+        (reset_creator, reset_subject),
+        (reset::SYSTEM, reset::SYSTEM)
+    );
     assert_eq!(reset_payload, "{}");
     assert!(reset_error.is_none());
 
