@@ -49,6 +49,9 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `MarketingSuppression` | Do not contact | Permanent per-company, per-channel record that an address or number must not be marketed to |
 | `SoleTrader` | Sole trader | One person trading under a name; treated as an individual for marketing |
 | `NoticeVersion` | Notice version | The published version of the privacy notice a person was shown, such as `2026-01-v1`; `unrecorded` marks a record created before it was captured |
+| `RetentionRule` | Retention rule | One data type's retention period and switch; saving it never deletes anything |
+| `InForce` | In force | The retention switch: the rule applies, but enforcement is a separate step |
+| `RetentionRevision` | Retention change | An append-only record of one saved change to a rule, with its justification |
 | `ProcessingActivity` | Processing activity | A company-level record of a purpose, lawful basis, data categories, recipients, transfers, retention criteria and safeguards |
 | `ProcessingActivityRevision` | Processing activity revision | An append-only snapshot of a processing activity after a save |
 

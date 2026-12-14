@@ -697,7 +697,7 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
-async fn retention_rules_save_update_list_and_audit(pool: PgPool) {
+async fn retention_rules_save_update_list_history_and_audit(pool: PgPool) {
     let ctx = fixture(&pool).await;
     sqlx::query(
         "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
@@ -711,25 +711,27 @@ async fn retention_rules_save_update_list_and_audit(pool: PgPool) {
     retention::save(
         &ctx,
         retention::RetentionInput {
-            data_type: "sessions".to_owned(),
+            data_type: retention::DataType::Sessions,
             retention_days: 90,
-            enabled: true,
+            in_force: true,
+            justification: "Annual retention review".to_owned(),
         },
     )
     .await
     .unwrap();
     let initial = retention::list(&ctx).await.unwrap();
     assert_eq!(initial.len(), 1);
-    assert_eq!(initial[0].data_type, "sessions");
+    assert_eq!(initial[0].data_type, retention::DataType::Sessions);
     assert_eq!(initial[0].retention_days, 90);
-    assert!(initial[0].enabled);
+    assert!(initial[0].in_force);
 
     retention::save(
         &ctx,
         retention::RetentionInput {
-            data_type: "sessions".to_owned(),
+            data_type: retention::DataType::Sessions,
             retention_days: 30,
-            enabled: false,
+            in_force: false,
+            justification: "Shortened after the DPO review".to_owned(),
         },
     )
     .await
@@ -737,7 +739,26 @@ async fn retention_rules_save_update_list_and_audit(pool: PgPool) {
     let updated = retention::list(&ctx).await.unwrap();
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].retention_days, 30);
-    assert!(!updated[0].enabled);
+    assert!(!updated[0].in_force);
+
+    // The previous release still writes `enabled`; the trigger keeps it equal.
+    let (enabled, in_force): (bool, bool) =
+        sqlx::query_as("SELECT enabled,in_force FROM retention_rule WHERE data_type='sessions'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((enabled, in_force), (false, false));
+
+    let history = retention::history(&ctx, retention::DataType::Sessions)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].revision_no, 2);
+    assert_eq!(history[0].retention_days, 30);
+    assert!(!history[0].in_force);
+    assert_eq!(history[0].justification, "Shortened after the DPO review");
+    assert_eq!(history[1].revision_no, 1);
+    assert_eq!(history[1].justification, "Annual retention review");
 
     let (events, audits): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM event WHERE kind='retention.changed'),
@@ -760,9 +781,10 @@ async fn retention_rules_reject_invalid_values_and_require_all_scope(pool: PgPoo
         retention::save(
             &ctx,
             retention::RetentionInput {
-                data_type: "sessions".to_owned(),
+                data_type: retention::DataType::Sessions,
                 retention_days: 30,
-                enabled: true,
+                in_force: true,
+                justification: "Initial rule".to_owned(),
             },
         )
         .await,
@@ -781,9 +803,10 @@ async fn retention_rules_reject_invalid_values_and_require_all_scope(pool: PgPoo
         retention::save(
             &ctx,
             retention::RetentionInput {
-                data_type: "Session Data".to_owned(),
-                retention_days: 30,
-                enabled: true,
+                data_type: retention::DataType::Sessions,
+                retention_days: 0,
+                in_force: true,
+                justification: "Initial rule".to_owned(),
             },
         )
         .await,
@@ -793,23 +816,25 @@ async fn retention_rules_reject_invalid_values_and_require_all_scope(pool: PgPoo
         retention::save(
             &ctx,
             retention::RetentionInput {
-                data_type: "sessions".to_owned(),
-                retention_days: 0,
-                enabled: true,
+                data_type: retention::DataType::Sessions,
+                retention_days: 30,
+                in_force: true,
+                justification: "  ".to_owned(),
             },
         )
         .await,
         Err(ActionError::Invalid)
     );
-    let (rules, events, audits): (i64, i64, i64) = sqlx::query_as(
+    let (rules, revisions, events, audits): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM retention_rule),
+                (SELECT count(*) FROM retention_rule_revision),
                 (SELECT count(*) FROM event WHERE kind='retention.changed'),
                 (SELECT count(*) FROM audit_entry WHERE action='core.retention_save')",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((rules, events, audits), (0, 0, 0));
+    assert_eq!((rules, revisions, events, audits), (0, 0, 0, 0));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -825,7 +850,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     .unwrap();
     sqlx::query(
         "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
-         VALUES (gen_random_uuid(),$1,'staff_records',90,true)",
+         VALUES (gen_random_uuid(),$1,'staff_accounts',90,true)",
     )
     .bind(ACTOR)
     .execute(&pool)
@@ -845,7 +870,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
         recipient_categories: vec!["authorised staff".to_owned(), "payroll provider".to_owned()],
         transfer_details: None,
         transfer_safeguards: None,
-        retention_data_type: Some("staff_records".to_owned()),
+        retention_data_type: Some("staff_accounts".to_owned()),
         retention_criteria: "Retain for the configured employment-record period".to_owned(),
         security_measures: "Role-based access, encryption and audit logging".to_owned(),
         enabled: true,
@@ -877,7 +902,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     assert_eq!(initial[0].lawful_basis, "contract");
     assert_eq!(
         initial[0].retention_data_type.as_deref(),
-        Some("staff_records")
+        Some("staff_accounts")
     );
     let original_id = initial[0].id.clone();
 
@@ -896,7 +921,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
             ],
             transfer_details: Some("Processing in the EEA".to_owned()),
             transfer_safeguards: Some("EEA adequacy and processor contract".to_owned()),
-            retention_data_type: Some("staff_records".to_owned()),
+            retention_data_type: Some("staff_accounts".to_owned()),
             retention_criteria: "Retain for statutory employment-record periods".to_owned(),
             security_measures: "Role-based access, encryption and audit logging".to_owned(),
             enabled: true,

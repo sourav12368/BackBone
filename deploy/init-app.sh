@@ -39,9 +39,10 @@ GRANT UPDATE (name, email, locale, created_by, anonymized_at) ON person TO app;
 GRANT UPDATE (manager_id, updated_at) ON team TO app;
 GRANT UPDATE (person_id, anonymized_at) ON consent TO app;
 GRANT DELETE ON credential, totp, person_role, team_member, group_member, person_grant TO app;
-GRANT SELECT (id, data_type, retention_days, enabled, legal_obligation, updated_at) ON retention_rule TO app;
+GRANT SELECT (id, data_type, retention_days, enabled, in_force, legal_obligation, updated_at) ON retention_rule TO app;
 GRANT INSERT ON retention_rule TO app;
-GRANT UPDATE (retention_days, enabled, legal_obligation, updated_at) ON retention_rule TO app;
+GRANT UPDATE (retention_days, enabled, in_force, legal_obligation, updated_at) ON retention_rule TO app;
+GRANT SELECT, INSERT ON retention_rule_revision TO app;
 GRANT SELECT (
     id, company_id, data_type, name, purpose, lawful_basis,
     data_subject_categories, personal_data_categories, recipient_categories,
