@@ -452,8 +452,7 @@ fn csv_field(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
-pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
-    let activities = list(ctx).await?;
+fn csv_for(activities: Vec<ProcessingActivity>) -> String {
     let headers = [
         "data_type",
         "name",
@@ -522,5 +521,66 @@ pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
         );
         output.push_str("\r\n");
     }
-    Ok(output)
+    output
+}
+
+struct ExportInput;
+impl Validate for ExportInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
+struct Export;
+impl Action for Export {
+    const NAME: &'static str = "core.processing_activity_export";
+    const CAPABILITY: &'static str = "admin.settings";
+    const CHANGES_ACCESS: bool = false;
+    type Input = ExportInput;
+    type Output = String;
+
+    async fn authorize(
+        access: &Access,
+        _: &ExportInput,
+        _: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        if access.scope != Scope::All {
+            return Err(ActionError::Denied);
+        }
+        Ok(Scope::All)
+    }
+
+    async fn execute(
+        access: &Access,
+        _: ExportInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(String, Vec<Event>), ActionError> {
+        let company_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT company_id FROM person WHERE id=$1 AND status='active'",
+        )
+        .bind(access.actor)
+        .fetch_one(&mut **tx)
+        .await?;
+        let activities = sqlx::query_as::<_, ProcessingActivity>(
+            "SELECT id::text AS id,data_type,name,purpose,lawful_basis,
+                    data_subject_categories,personal_data_categories,recipient_categories,
+                    transfer_details,transfer_safeguards,retention_data_type,retention_criteria,
+                    security_measures,enabled,controller_name,controller_contact,privacy_contact,
+                    processing_role,subprocessor_categories,special_category_data,
+                    special_category_condition,consent_purpose,legitimate_interest_reference,
+                    reviewed_at::text AS reviewed_at,next_review_at::text AS next_review_at,
+                    updated_at::text AS updated_at
+             FROM processing_activity
+             WHERE company_id=$1
+             ORDER BY data_type",
+        )
+        .bind(company_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok((csv_for(activities), Vec::new()))
+    }
+}
+
+pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
+    run::<Export>(ctx, ExportInput).await
 }
