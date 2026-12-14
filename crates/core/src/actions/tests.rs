@@ -1497,3 +1497,20 @@ async fn regional_settings_require_full_access_and_audit_once(pool: PgPool) {
             .is_err()
     );
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn action_audit_rows_store_references_only(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    run::<Deactivate>(&ctx, TARGET).await.unwrap();
+
+    let (rows, leaked): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),
+                count(*) FILTER (WHERE before IS NOT NULL OR after IS NOT NULL)
+         FROM audit_entry WHERE action='core.person_deactivate'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((rows, leaked), (1, 0));
+}

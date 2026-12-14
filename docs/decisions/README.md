@@ -28,5 +28,6 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0020](0020-runtime-brand-kit.md) | Validate brand kits at startup | Proposed |
 | [0021](0021-regional-settings.md) | Keep regional preferences on the company | Proposed |
 | [0022](0022-password-reset.md) | Deliver single-use password codes through the worker | Proposed |
+| [0023](0023-audit-references-only.md) | Audit log stores references, never personal values | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.
