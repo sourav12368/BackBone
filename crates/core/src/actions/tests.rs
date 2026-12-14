@@ -126,6 +126,77 @@ async fn concurrent_deactivation_has_one_winner(pool: PgPool) {
     assert_eq!(counts(&pool).await, (1, 1, 1, 1));
 }
 
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn reset_cleanup_removes_expired_and_inactive_but_preserves_active_queue(pool: PgPool) {
+    let _ctx = fixture(&pool).await;
+    let third = Uuid::from_u128(3);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,created_by,'Third','third@example.invalid','active'
+         FROM person WHERE id=$2",
+    )
+    .bind(third)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
+        .bind(TARGET)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for (person_id, interval, payload) in [
+        (ACTOR, "1 hour", vec![0xA1_u8; 64]),
+        (TARGET, "1 hour", vec![0xB2_u8; 64]),
+        (third, "-1 minute", vec![0xC3_u8; 64]),
+    ] {
+        sqlx::query(
+            "INSERT INTO password_reset
+                (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+             VALUES ($1,$2,$3,decode(repeat('11',32),'hex'),
+                     clock_timestamp()+$5::interval,$4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(reset::SYSTEM)
+        .bind(person_id)
+        .bind(payload)
+        .bind(interval)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(reset::cleanup(&pool).await.unwrap(), 2);
+    let remaining: (Uuid, Vec<u8>) =
+        sqlx::query_as("SELECT person_id,outbox_enc FROM password_reset")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining.0, ACTOR);
+    assert_eq!(remaining.1, vec![0xA1; 64]);
+
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='reset.cleaned'),
+                (SELECT count(*) FROM audit_entry
+                 WHERE action='core.reset_cleanup' AND actor_kind='system' AND actor IS NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (2, 2));
+
+    assert_eq!(reset::cleanup(&pool).await.unwrap(), 0);
+    let (events_after, audits_after): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='reset.cleaned'),
+                (SELECT count(*) FROM audit_entry WHERE action='core.reset_cleanup')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events_after, audits_after), (2, 2));
+}
+
 struct PluginAction;
 
 impl Action for PluginAction {

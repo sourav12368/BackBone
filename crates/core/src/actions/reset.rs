@@ -335,6 +335,83 @@ impl Action for Claim {
     }
 }
 
+struct CleanupOne;
+impl Action for CleanupOne {
+    const NAME: &'static str = "core.reset_cleanup";
+    const CAPABILITY: &'static str = "system";
+    const CHANGES_ACCESS: bool = false;
+    type Input = Uuid;
+    type Output = ();
+
+    async fn authorize(access: &Access, id: &Uuid, tx: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        if access.actor != SYSTEM {
+            return Err(ActionError::Denied);
+        }
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT r.id
+             FROM password_reset r
+             JOIN person p ON p.id=r.person_id
+             WHERE r.id=$1
+               AND (r.expires_at<=clock_timestamp() OR p.status<>'active')
+             FOR UPDATE OF r",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        _: &Access,
+        id: Uuid,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let person_id = sqlx::query_scalar::<_, Uuid>(
+            "DELETE FROM password_reset r
+             USING person p
+             WHERE r.id=$1 AND p.id=r.person_id
+               AND (r.expires_at<=clock_timestamp() OR p.status<>'active')
+             RETURNING r.person_id",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "reset.cleaned",
+                subject: person_id,
+            }],
+        ))
+    }
+}
+
+/// Delete expired or inactive-person requests one at a time through the system action.
+/// Each successful deletion has its own event and audit entry; an empty pass is silent.
+pub async fn cleanup(pool: &PgPool) -> Result<usize, ActionError> {
+    let ids = sqlx::query_scalar::<_, Uuid>(
+        "SELECT r.id
+         FROM password_reset r
+         JOIN person p ON p.id=r.person_id
+         WHERE r.expires_at<=clock_timestamp() OR p.status<>'active'
+         ORDER BY r.expires_at,r.created_at
+         LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut removed = 0;
+    for id in ids {
+        match dispatch::<CleanupOne>(pool, Authority::ResetSystem, id).await {
+            Ok(()) => removed += 1,
+            Err(ActionError::Denied) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(removed)
+}
+
 pub async fn finish(pool: &PgPool, delivery: Delivery, success: bool) -> Result<(), ActionError> {
     dispatch::<Finish>(
         pool,

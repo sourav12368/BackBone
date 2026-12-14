@@ -14,6 +14,7 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.reset_request` | public, system audit | Queue a single-use email code for an active enrolled account | `password.requested` |
 | `core.reset_claim` | worker | Lease delivery or remove an expired request | `reset.claimed`, `reset.expired` |
 | `core.reset_delivery` | worker with current lease | Acknowledge delivery or schedule retry | `reset.delivered`, `reset.failed` |
+| `core.reset_cleanup` | worker system action | Delete one expired or inactive-person request; each deletion is separately audited | `reset.cleaned` |
 | `core.password_reset` | email code and fresh TOTP | Change the password and revoke all sessions | `password.changed` |
 | `core.regional_save` | `admin.settings` (All) | Updates company locale, time zone, currency and week start | `settings.changed` |
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
