@@ -42,6 +42,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Source` | Source | Where a lead came from: Meta form, website, CSV, manual |
 | `Radar` | Radar | The list of leads and work going cold or overdue |
 | `OptIn` | WhatsApp consent | Recorded permission to send a person WhatsApp messages |
+| `Consent` | Consent | Recorded permission for a named purpose, with its source and given/withdrawn times; separate from role access |
 
 ## People and pay
 

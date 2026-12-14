@@ -15,6 +15,7 @@ pub struct PersonExport {
     pub sessions: Vec<SessionMetadata>,
     pub events: Vec<EventMetadata>,
     pub activity: Vec<ActivityMetadata>,
+    pub consents: Vec<Consent>,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -107,6 +108,16 @@ pub struct ActivityMetadata {
     pub action: String,
     pub occurred_at: String,
     pub relationship: String,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub struct Consent {
+    pub id: String,
+    pub purpose: String,
+    pub source: String,
+    pub given_at: String,
+    pub withdrawn_at: Option<String>,
+    pub anonymized_at: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -259,6 +270,14 @@ impl Action for Export {
         .bind(id)
         .fetch_all(&mut **tx)
         .await?;
+        let consents = sqlx::query_as::<_, Consent>(
+            "SELECT id::text AS id,purpose,source,given_at::text AS given_at,
+                    withdrawn_at::text AS withdrawn_at,anonymized_at::text AS anonymized_at
+             FROM consent WHERE person_id=$1 ORDER BY given_at",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
         let exported_at: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
             .fetch_one(&mut **tx)
             .await?;
@@ -277,6 +296,7 @@ impl Action for Export {
                 sessions,
                 events,
                 activity,
+                consents,
             },
             Vec::new(),
         ))
