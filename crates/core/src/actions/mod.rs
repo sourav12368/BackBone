@@ -9,6 +9,7 @@ pub mod gdpr;
 pub mod install;
 pub mod plugins;
 pub mod reset;
+pub mod retention;
 pub mod sessions;
 pub use deactivate::Deactivate;
 pub use erase::Erase;
