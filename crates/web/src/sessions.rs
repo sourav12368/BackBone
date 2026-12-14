@@ -328,7 +328,6 @@ mod tests {
     }
 }
 
-
 fn csv_row(fields: &[String]) -> String {
     let mut row = fields
         .iter()
@@ -340,7 +339,12 @@ fn csv_row(fields: &[String]) -> String {
 }
 
 fn csv_file(headers: &[&str], rows: Vec<Vec<String>>) -> Vec<u8> {
-    let mut output = csv_row(&headers.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>());
+    let mut output = csv_row(
+        &headers
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>(),
+    );
     for row in rows {
         output.push_str(&csv_row(&row));
     }
@@ -365,12 +369,9 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
     let mut directory = Vec::new();
     for (name, data) in files {
         let name = name.as_bytes();
-        let name_len =
-            u16::try_from(name.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let size =
-            u32::try_from(data.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let offset =
-            u32::try_from(output.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let name_len = u16::try_from(name.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let size = u32::try_from(data.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let offset = u32::try_from(output.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let crc = crc32fast::hash(&data);
 
         push_u32(&mut output, 0x0403_4b50);
@@ -456,7 +457,15 @@ async fn download_export(
         (
             "person.csv",
             csv_file(
-                &["id", "name", "email", "status", "locale", "created_at", "updated_at"],
+                &[
+                    "id",
+                    "name",
+                    "email",
+                    "status",
+                    "locale",
+                    "created_at",
+                    "updated_at",
+                ],
                 vec![vec![
                     person.id.clone(),
                     person.name.clone(),
@@ -471,7 +480,15 @@ async fn download_export(
         (
             "company.csv",
             csv_file(
-                &["id", "name", "country", "locale", "timezone", "currency", "week_start"],
+                &[
+                    "id",
+                    "name",
+                    "country",
+                    "locale",
+                    "timezone",
+                    "currency",
+                    "week_start",
+                ],
                 vec![vec![
                     data.company.id.clone(),
                     data.company.name.clone(),
@@ -497,28 +514,38 @@ async fn download_export(
                 &["role_id", "role_name", "superadmin", "joined_at"],
                 data.roles
                     .iter()
-                    .map(|row| vec![
-                        row.role_id.clone(),
-                        row.role_name.clone(),
-                        row.superadmin.clone(),
-                        row.joined_at.clone(),
-                    ])
+                    .map(|row| {
+                        vec![
+                            row.role_id.clone(),
+                            row.role_name.clone(),
+                            row.superadmin.clone(),
+                            row.joined_at.clone(),
+                        ]
+                    })
                     .collect(),
             ),
         ),
         (
             "teams.csv",
             csv_file(
-                &["team_id", "team_name", "relationship", "archived", "joined_at"],
+                &[
+                    "team_id",
+                    "team_name",
+                    "relationship",
+                    "archived",
+                    "joined_at",
+                ],
                 data.teams
                     .iter()
-                    .map(|row| vec![
-                        row.team_id.clone(),
-                        row.team_name.clone(),
-                        row.relationship.clone(),
-                        row.archived.clone(),
-                        row.joined_at.clone(),
-                    ])
+                    .map(|row| {
+                        vec![
+                            row.team_id.clone(),
+                            row.team_name.clone(),
+                            row.relationship.clone(),
+                            row.archived.clone(),
+                            row.joined_at.clone(),
+                        ]
+                    })
                     .collect(),
             ),
         ),
@@ -528,27 +555,37 @@ async fn download_export(
                 &["group_id", "group_name", "joined_at"],
                 data.groups
                     .iter()
-                    .map(|row| vec![
-                        row.group_id.clone(),
-                        row.group_name.clone(),
-                        row.joined_at.clone(),
-                    ])
+                    .map(|row| {
+                        vec![
+                            row.group_id.clone(),
+                            row.group_name.clone(),
+                            row.joined_at.clone(),
+                        ]
+                    })
                     .collect(),
             ),
         ),
         (
             "permissions.csv",
             csv_file(
-                &["source_kind", "source_name", "capability", "scope", "granted_at"],
+                &[
+                    "source_kind",
+                    "source_name",
+                    "capability",
+                    "scope",
+                    "granted_at",
+                ],
                 data.permissions
                     .iter()
-                    .map(|row| vec![
-                        row.source_kind.clone(),
-                        row.source_name.clone(),
-                        row.capability.clone(),
-                        row.scope.clone(),
-                        row.granted_at.clone(),
-                    ])
+                    .map(|row| {
+                        vec![
+                            row.source_kind.clone(),
+                            row.source_name.clone(),
+                            row.capability.clone(),
+                            row.scope.clone(),
+                            row.granted_at.clone(),
+                        ]
+                    })
                     .collect(),
             ),
         ),
@@ -558,28 +595,39 @@ async fn download_export(
                 &["created_at", "expires_at", "active"],
                 data.sessions
                     .iter()
-                    .map(|row| vec![
-                        row.created_at.clone(),
-                        row.expires_at.clone(),
-                        row.active.clone(),
-                    ])
+                    .map(|row| {
+                        vec![
+                            row.created_at.clone(),
+                            row.expires_at.clone(),
+                            row.active.clone(),
+                        ]
+                    })
                     .collect(),
             ),
         ),
         (
             "events.csv",
             csv_file(
-                &["id", "kind", "occurred_at", "processed_at", "attempts", "relationship"],
+                &[
+                    "id",
+                    "kind",
+                    "occurred_at",
+                    "processed_at",
+                    "attempts",
+                    "relationship",
+                ],
                 data.events
                     .iter()
-                    .map(|row| vec![
-                        row.id.clone(),
-                        row.kind.clone(),
-                        row.occurred_at.clone(),
-                        row.processed_at.clone().unwrap_or_default(),
-                        row.attempts.clone(),
-                        row.relationship.clone(),
-                    ])
+                    .map(|row| {
+                        vec![
+                            row.id.clone(),
+                            row.kind.clone(),
+                            row.occurred_at.clone(),
+                            row.processed_at.clone().unwrap_or_default(),
+                            row.attempts.clone(),
+                            row.relationship.clone(),
+                        ]
+                    })
                     .collect(),
             ),
         ),
@@ -589,20 +637,25 @@ async fn download_export(
                 &["id", "action", "actor_kind", "occurred_at", "relationship"],
                 data.activity
                     .iter()
-                    .map(|row| vec![
-                        row.id.clone(),
-                        row.action.clone(),
-                        row.actor_kind.clone(),
-                        row.occurred_at.clone(),
-                        row.relationship.clone(),
-                    ])
+                    .map(|row| {
+                        vec![
+                            row.id.clone(),
+                            row.action.clone(),
+                            row.actor_kind.clone(),
+                            row.occurred_at.clone(),
+                            row.relationship.clone(),
+                        ]
+                    })
                     .collect(),
             ),
         ),
     ];
     let archive = zip_store(files)?;
     let headers = [
-        (header::CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        ),
         (
             header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment; filename=\"personal-data-export.zip\""),
