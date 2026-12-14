@@ -626,7 +626,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     assert_eq!(initial[0].data_type, "staff_records");
     assert_eq!(initial[0].name, "Staff records");
     assert_eq!(initial[0].purpose, "Manage employment and payroll administration");
-    assert_eq!(initial[0].data_subject_categories, vec!["employees"]);
+    assert_eq!(initial[0].data_subject_categories, vec!["employees".to_owned()]);
     assert_eq!(initial[0].lawful_basis, "contract");
     assert_eq!(initial[0].retention_data_type.as_deref(), Some("staff_records"));
     let original_id = initial[0].id.clone();
