@@ -13,7 +13,7 @@ pub mod reset;
 pub mod retention;
 pub mod sessions;
 pub use deactivate::Deactivate;
-pub use erase::Erase;
+pub use erase::{Erase, SetHold};
 
 pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -31,6 +31,16 @@ pub enum ActionError {
     NotFound,
     #[error("action.conflict")]
     Conflict,
+    #[error("action.confirmation")]
+    Confirmation,
+    #[error("action.reason")]
+    Reason,
+    #[error("action.step_up")]
+    StepUp,
+    #[error("action.held")]
+    Held,
+    #[error("action.retention")]
+    Retention(String),
     #[error("action.storage")]
     Storage,
 }

@@ -18,6 +18,8 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Plugin` | Feature | A switchable part of Backbone, such as Leads or Payroll |
 | `Action` | (not shown) | One server-side operation with validation, permission, audit |
 | `Event` | (not shown) | A row recording that something happened; workers react to it |
+| `LegalHold` | Legal hold | A recorded instruction to keep one person's records; blocks erasure until it is released with a reason |
+| `Erasure` | Erasure | Irreversibly anonymising one person's account after a second confirmation and a recorded reason |
 | `AuditEntry` | Activity | A permanent record of who did what, when |
 | `BrandKit` | Branding | The `brand/` folder: name, logos, tokens, wording |
 

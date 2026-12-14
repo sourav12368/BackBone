@@ -1,43 +1,191 @@
 use super::*;
 
+/// Erasing a person needs the target, the target's current email typed again,
+/// and a reason. The email is compared and discarded; the reason is recorded in
+/// the append-only `person_erasure` table.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EraseInput {
+    pub target: Uuid,
+    pub confirm_email: String,
+    pub reason: String,
+    /// The TOTP step the caller proved with a fresh code. Only [`erase`] sets it,
+    /// after checking the code, so a client can never send it.
+    #[serde(skip)]
+    step: Option<i64>,
+}
+
+impl EraseInput {
+    pub fn new(target: Uuid, confirm_email: String, reason: String) -> Self {
+        Self {
+            target,
+            confirm_email,
+            reason,
+            step: None,
+        }
+    }
+}
+
+impl Validate for EraseInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        self.target.validate()?;
+        let email = self.confirm_email.trim();
+        if email.is_empty() || email.chars().count() > 254 || !email.contains('@') {
+            return Err(ActionError::Confirmation);
+        }
+        if !valid_reason(&self.reason) {
+            return Err(ActionError::Reason);
+        }
+        Ok(())
+    }
+}
+
+/// A hold needs a target, the direction, and a reason that is kept on record.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldInput {
+    pub target: Uuid,
+    pub hold: bool,
+    pub reason: String,
+}
+
+impl Validate for HoldInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        self.target.validate()?;
+        if !valid_reason(&self.reason) {
+            return Err(ActionError::Reason);
+        }
+        Ok(())
+    }
+}
+
+/// A reason is human text, bounded so it cannot become a document.
+fn valid_reason(value: &str) -> bool {
+    let length = value.trim().chars().count();
+    (3..=500).contains(&length)
+}
+
+/// The reason someone gave for an erasure or a hold, trimmed.
+fn reason(value: String) -> String {
+    value.trim().to_owned()
+}
+
 pub struct Erase;
+
+/// Whether a person is under a legal hold right now.
+async fn held(target: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
+    let held = sqlx::query_scalar::<_, bool>(
+        "SELECT COALESCE(
+            (SELECT held FROM person_hold WHERE person_id=$1
+             ORDER BY created_at DESC, id DESC LIMIT 1), false)",
+    )
+    .bind(target)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(held)
+}
+
+/// The first in-force retention rule that records a legal obligation.
+///
+/// Until retention data types are typed (issue #52) the erasure cannot know
+/// which rule covers the rows it destroys, so any such rule is a stop sign.
+async fn legally_retained(tx: &mut Tx<'_>) -> Result<Option<String>, ActionError> {
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT data_type FROM retention_rule
+         WHERE enabled AND legal_obligation
+         ORDER BY data_type LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?)
+}
 
 impl Action for Erase {
     const NAME: &'static str = "core.person_erase";
     const CAPABILITY: &'static str = "admin.people";
     const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = true;
-    type Input = Uuid;
+    type Input = EraseInput;
     type Output = ();
 
     async fn authorize(
         access: &Access,
-        target: &Uuid,
+        input: &EraseInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
-        if access.scope != Scope::All || *target == access.actor {
+        if access.scope != Scope::All || input.target == access.actor {
             return Err(ActionError::Denied);
         }
-        let protected = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id
-                WHERE pr.person_id=$1 AND r.superadmin
-            )",
+        let (exists, protected) = sqlx::query_as::<_, (bool, bool)>(
+            "SELECT EXISTS (SELECT 1 FROM person WHERE id=$1 AND anonymized_at IS NULL),
+                    EXISTS (SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id
+                            WHERE pr.person_id=$1 AND r.superadmin)",
         )
-        .bind(target)
+        .bind(input.target)
         .fetch_one(&mut **tx)
         .await?;
-        if protected {
+        if !exists || protected {
             return Err(ActionError::Denied);
+        }
+        if held(input.target, tx).await? {
+            return Err(ActionError::Held);
+        }
+        if let Some(data_type) = legally_retained(tx).await? {
+            return Err(ActionError::Retention(data_type));
         }
         Ok(Scope::All)
     }
 
     async fn execute(
-        _: &Access,
-        target: Uuid,
+        access: &Access,
+        input: EraseInput,
         tx: &mut Tx<'_>,
     ) -> Result<((), Vec<Event>), ActionError> {
+        let target = input.target;
+        // A code is good for one use: a replayed or stale step is refused, and a
+        // later failure in this transaction gives the code back.
+        let step = input.step.ok_or(ActionError::StepUp)?;
+        sessions::consume_step(tx, access.actor, step)
+            .await
+            .map_err(|_| ActionError::StepUp)?;
+        let email = sqlx::query_scalar::<_, String>(
+            "SELECT email FROM person WHERE id=$1 AND anonymized_at IS NULL FOR UPDATE",
+        )
+        .bind(target)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        // The typed email is compared with the stored one and never kept.
+        if !email.eq_ignore_ascii_case(input.confirm_email.trim()) {
+            return Err(ActionError::Confirmation);
+        }
+
+        let erasure = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO person_erasure (id,created_by,person_id,actor,reason)
+             VALUES ($1,$2,$3,$2,$4)",
+        )
+        .bind(erasure)
+        .bind(access.actor)
+        .bind(target)
+        .bind(reason(input.reason))
+        .execute(&mut **tx)
+        .await?;
+
+        // Article 19: record who has to be told, so no processor is forgotten.
+        sqlx::query(
+            "INSERT INTO person_erasure_notification (id,created_by,erasure_id,processor,status)
+             SELECT gen_random_uuid(),$1,$2,registered.processor,'pending'
+             FROM (SELECT DISTINCT btrim(entry) AS processor
+                   FROM processing_activity, unnest(subprocessors) AS entries(entry)
+                   WHERE company_id=(SELECT company_id FROM person WHERE id=$3)) registered
+             WHERE registered.processor <> ''",
+        )
+        .bind(access.actor)
+        .bind(erasure)
+        .bind(target)
+        .execute(&mut **tx)
+        .await?;
+
         let erased_email = format!("erased+{}@example.invalid", Uuid::now_v7());
         let changed = sqlx::query(
             "UPDATE person
@@ -101,15 +249,9 @@ impl Action for Erase {
         .bind(target)
         .execute(&mut **tx)
         .await?;
-        sqlx::query(
-            "UPDATE event
-             SET created_by=$2,subject=$2,payload='{}'::jsonb,error=NULL,updated_at=clock_timestamp()
-             WHERE created_by=$1 OR subject=$1",
-        )
-        .bind(target)
-        .bind(reset::SYSTEM)
-        .execute(&mut **tx)
-        .await?;
+        // `event` is append-only and the app role can no longer rewrite it, so
+        // history keeps the person's UUID as an opaque reference and nothing
+        // more. See decision 0025.
 
         Ok((
             (),
@@ -121,6 +263,89 @@ impl Action for Erase {
     }
 }
 
-pub async fn erase(ctx: &Ctx<'_>, target: Uuid) -> Result<(), ActionError> {
-    run::<Erase>(ctx, target).await
+pub struct SetHold;
+
+impl Action for SetHold {
+    const NAME: &'static str = "core.person_hold_set";
+    const CAPABILITY: &'static str = "admin.people";
+    // A hold decides whether an erasure may run, so it serialises with it.
+    const CHANGES_ACCESS: bool = true;
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    type Input = HoldInput;
+    type Output = ();
+
+    async fn authorize(
+        access: &Access,
+        input: &HoldInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        if access.scope != Scope::All || input.target == access.actor {
+            return Err(ActionError::Denied);
+        }
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM person WHERE id=$1 AND anonymized_at IS NULL)",
+        )
+        .bind(input.target)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !exists {
+            return Err(ActionError::Denied);
+        }
+        Ok(Scope::All)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: HoldInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        sqlx::query(
+            "INSERT INTO person_hold (id,created_by,person_id,held,reason)
+             VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(access.actor)
+        .bind(input.target)
+        .bind(input.hold)
+        .bind(reason(input.reason))
+        .execute(&mut **tx)
+        .await?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "person.hold_changed",
+                subject: input.target,
+            }],
+        ))
+    }
+}
+
+/// Erase a person after the signed-in admin proves who they are again with a
+/// fresh authenticator code. Retyping the email confirms the target; the code
+/// is the step-up that confirms the caller.
+pub async fn erase(
+    ctx: &Ctx<'_>,
+    key: &[u8; 32],
+    mut input: EraseInput,
+    code: &str,
+) -> Result<(), ActionError> {
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ActionError::StepUp);
+    }
+    let (actor, seed) = sqlx::query_as::<_, (Uuid, Vec<u8>)>(
+        "SELECT p.id,t.seed_enc FROM session s
+         JOIN person p ON p.id=s.person_id JOIN totp t ON t.person_id=p.id
+         WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'",
+    )
+    .bind(&ctx.session_hash[..])
+    .fetch_optional(ctx.pool)
+    .await?
+    .ok_or(ActionError::Denied)?;
+    input.step =
+        Some(sessions::verify_step(key, actor, &seed, code).map_err(|_| ActionError::StepUp)?);
+    run::<Erase>(ctx, input).await
+}
+
+pub async fn set_hold(ctx: &Ctx<'_>, input: HoldInput) -> Result<(), ActionError> {
+    run::<SetHold>(ctx, input).await
 }
