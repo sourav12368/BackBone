@@ -23,8 +23,9 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
 | `core.person_erase` | `admin.people` (All) | Anonymises another non-owner, removes credentials/access, redacts events and detaches consent while preserving append-only audit references | `person.erased` |
-| `core.retention_save` | `admin.settings` (All) | Creates or updates one retention period per data type | `retention.changed` |
-| `core.retention_list` | `admin.settings` (All) | Lists configured retention periods | read only |
+| `core.retention_save` | `admin.settings` (All) | Creates or updates one retention period for a type in the closed set, requires a justification and appends a revision; saving never deletes | `retention.changed` |
+| `core.retention_list` | `admin.settings` (All) | Lists configured retention periods with the `in_force` switch | read only |
+| `core.retention_history` | `admin.settings` (All) | Lists the append-only change history for one data type, newest first | read only |
 | `core.processing_activity_save` | `admin.settings` (All) | Creates or updates the company's GDPR processing register | `processing.activity_changed` |
 | `core.processing_activity_list` | `admin.settings` (All) | Lists the company's processing activities | read only |
 | `core.processing_activity_history` | `admin.settings` (All) | Lists append-only snapshots for one processing activity | read only |

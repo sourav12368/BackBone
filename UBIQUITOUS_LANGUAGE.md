@@ -43,6 +43,9 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Radar` | Radar | The list of leads and work going cold or overdue |
 | `OptIn` | WhatsApp consent | Recorded permission to send a person WhatsApp messages |
 | `Consent` | Consent | Recorded permission for a named purpose, with its source and given/withdrawn times; separate from role access |
+| `RetentionRule` | Retention rule | One data type's retention period and switch; saving it never deletes anything |
+| `InForce` | In force | The retention switch: the rule applies, but enforcement is a separate step |
+| `RetentionRevision` | Retention change | An append-only record of one saved change to a rule, with its justification |
 | `ProcessingActivity` | Processing activity | A company-level record of a purpose, lawful basis, data categories, recipients, transfers, retention criteria and safeguards |
 | `ProcessingActivityRevision` | Processing activity revision | An append-only snapshot of a processing activity after a save |
 
