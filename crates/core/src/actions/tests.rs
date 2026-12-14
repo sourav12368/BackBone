@@ -136,12 +136,11 @@ async fn personal_data_export_requires_a_live_session(pool: PgPool) {
         gdpr::export(&invalid).await,
         Err(ActionError::Denied)
     ));
-    let audits: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_entry WHERE action='core.person_export'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_export'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(audits, 0);
 }
 
