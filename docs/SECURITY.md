@@ -23,6 +23,7 @@
 | Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay; deletes only expired or inactive-person requests, one audited row at a time |
 | Logs | Structured, with secrets and personal data redacted |
 | Dependencies | `cargo audit` and `cargo deny` in CI; license allowlist excludes AGPL/GPL/SSPL |
+| Exports | CSV cells are escaped so a stored value cannot run as a spreadsheet formula (`core::csv`) |
 | Server | SSH keys only, firewall (80, 443, SSH), automatic security updates, non-root containers |
 | Backups | Encrypted, offsite, restore-tested weekly |
 
