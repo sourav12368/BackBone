@@ -15,7 +15,7 @@ pub mod sessions;
 pub use deactivate::Deactivate;
 pub use erase::Erase;
 
-type Tx<'a> = Transaction<'a, Postgres>;
+pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ActionError {
@@ -295,19 +295,11 @@ async fn dispatch<A: Action>(
         .execute(&mut *tx)
         .await?;
     }
+    let metadata = crate::audit::Metadata::references([subject]);
     if system {
-        sqlx::query!("INSERT INTO audit_entry (id,created_by,actor_kind,actor,action,subject) VALUES ($1,$2,'system',NULL,$3,$4)",
-            Uuid::now_v7(),actor.actor,A::NAME,subject).execute(&mut *tx).await?;
+        crate::audit::record_system(&mut tx, actor.actor, A::NAME, &metadata).await?;
     } else {
-        sqlx::query!(
-        "INSERT INTO audit_entry (id, created_by, actor, action, subject) VALUES ($1,$2,$2,$3,$4)",
-        Uuid::now_v7(),
-        actor.actor,
-        A::NAME,
-        subject
-    )
-    .execute(&mut *tx)
-    .await?;
+        crate::audit::record_person(&mut tx, actor.actor, A::NAME, &metadata).await?;
     }
     tx.commit().await?;
     Ok(output)
