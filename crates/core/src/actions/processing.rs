@@ -205,6 +205,7 @@ struct Save;
 impl Action for Save {
     const NAME: &'static str = "core.processing_activity_save";
     const CAPABILITY: &'static str = "admin.settings";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = ProcessingActivityInput;
     type Output = ();
@@ -524,6 +525,7 @@ struct Export;
 impl Action for Export {
     const NAME: &'static str = "core.processing_activity_export";
     const CAPABILITY: &'static str = "admin.settings";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = ExportInput;
     type Output = ();

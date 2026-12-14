@@ -15,6 +15,7 @@ impl Validate for Uuid {
 impl Action for Deactivate {
     const NAME: &'static str = "core.person_deactivate";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = true;
     type Input = Uuid;
     type Output = ();

@@ -1249,6 +1249,7 @@ struct PluginAction;
 impl Action for PluginAction {
     const NAME: &'static str = "leads.test";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = ();
@@ -1361,6 +1362,7 @@ struct Widen;
 impl Action for Widen {
     const NAME: &'static str = "core.test";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = ();
@@ -1496,4 +1498,31 @@ async fn regional_settings_require_full_access_and_audit_once(pool: PgPool) {
             .await
             .is_err()
     );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn dispatch_rejects_an_authority_the_action_does_not_declare(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let before = counts(&pool).await;
+
+    // Erase declares a session; these entry points must not reach it even though
+    // the caller holds admin.people.
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::Install(ACTOR), TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::ResetSystem, TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::Credentials(ACTOR), TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::Revoke(&[7; 32]), TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
 }
