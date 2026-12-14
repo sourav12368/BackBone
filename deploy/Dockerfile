@@ -15,6 +15,7 @@ RUN cargo build --locked --release -p backbone
 
 FROM debian:bookworm-slim
 WORKDIR /srv
+COPY crates/worker/LICENSE-webpki-roots /usr/share/doc/backbone/LICENSE-webpki-roots
 COPY brand/vendor.toml brand/vendor.toml
 COPY brand/default brand/default
 COPY --from=css /src/crates/web/assets/dist/app.css assets/app.css
