@@ -2,8 +2,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-mod deactivate;
 pub mod consent;
+mod deactivate;
 pub mod gdpr;
 pub mod install;
 pub mod plugins;
