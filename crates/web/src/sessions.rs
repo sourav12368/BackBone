@@ -8,7 +8,7 @@ use axum::{
     routing::post,
 };
 use backbone_core::{
-    actions::{self, ActionError, Ctx, plugins, sessions},
+    actions::{self, ActionError, Ctx, plugins, processing, sessions},
     db::PgPool,
 };
 use hmac::{Hmac, Mac};
@@ -112,6 +112,10 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
             get(screens::confirm).post(screens::change),
         )
         .route("/gdpr/export", get(download_export))
+        .route(
+            "/gdpr/processing-register.csv",
+            get(download_processing_register),
+        )
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Arc::new(Auth {
@@ -422,6 +426,37 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
     push_u32(&mut output, directory_offset);
     push_u16(&mut output, 0);
     Ok(output)
+}
+
+async fn download_processing_register(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let hash = session_hash(&headers)?;
+    let csv = processing::export_csv(&Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    })
+    .await
+    .map_err(|error| match error {
+        ActionError::Denied => StatusCode::FORBIDDEN,
+        ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
+        ActionError::Invalid => StatusCode::BAD_REQUEST,
+        _ => StatusCode::FORBIDDEN,
+    })?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"processing-register.csv\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        csv,
+    )
+        .into_response())
 }
 
 async fn download_export(
