@@ -54,7 +54,7 @@ Sizes are rough guides for splitting work, not deadlines.
 
 ### M1. Core
 
-- Persons, sign-in (Argon2id), server-side sessions in secure cookies, sign-out, password reset by email, TOTP for owner and admins.
+- Persons, sign-in (Argon2id), server-side sessions in secure cookies, sign-out, password reset by email, TOTP for owner and admins. Expired and inactive-person reset requests are cleaned even when mail delivery is disabled.
 - Roles, groups, capabilities, scopes (Own, Team, All), teams and managers.
 - The action layer, events table, audit log, settings, as described in [CODING.md](CODING.md#the-action-layer).
 - Plugin registry: manifests loaded at start-up, on/off per company stored in the database, capability list feeds the permission grid.
