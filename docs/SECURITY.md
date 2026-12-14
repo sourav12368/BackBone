@@ -20,7 +20,7 @@
 | Secrets | Meta, WhatsApp and SMTP credentials encrypted, decrypted only in the worker that uses them |
 | Webhooks | Meta and WhatsApp signatures verified before anything is stored; source tokens for web forms |
 | One-time links | Approval links are single-use, short-lived, scoped to one decision, audited |
-| Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay |
+| Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay; deletes only expired or inactive-person requests, one audited row at a time |
 | Logs | Structured, with secrets and personal data redacted |
 | Dependencies | `cargo audit` and `cargo deny` in CI; license allowlist excludes AGPL/GPL/SSPL |
 | Server | SSH keys only, firewall (80, 443, SSH), automatic security updates, non-root containers |
