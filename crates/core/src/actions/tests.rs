@@ -620,6 +620,9 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     let initial = processing::list(&ctx).await.unwrap();
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].data_type, "staff_records");
+    assert_eq!(initial[0].name, "Staff records");
+    assert_eq!(initial[0].purpose, "Manage employment and payroll administration");
+    assert_eq!(initial[0].data_subject_categories, vec!["employees"]);
     assert_eq!(initial[0].lawful_basis, "contract");
     assert_eq!(initial[0].retention_data_type.as_deref(), Some("staff_records"));
     let original_id = initial[0].id.clone();
@@ -833,15 +836,6 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
         .await,
         Err(ActionError::Invalid)
     );
-    let (activities, events, audits): (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM processing_activity),
-                (SELECT count(*) FROM event WHERE kind='processing.activity_changed'),
-                (SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_save')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!((activities, events, audits), (0, 0, 0));
     assert_eq!(
         processing::save(
             &ctx,
@@ -875,6 +869,139 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
         .await,
         Err(ActionError::Invalid)
     );
+
+    assert_eq!(
+        processing::save(
+            &ctx,
+            processing::ProcessingActivityInput {
+                data_type: "staff_records".to_owned(),
+                name: "Staff records".to_owned(),
+                purpose: "Manage employment records".to_owned(),
+                lawful_basis: "consent".to_owned(),
+                data_subject_categories: vec!["employees".to_owned()],
+                personal_data_categories: vec!["contact details".to_owned()],
+                recipient_categories: vec!["authorised staff".to_owned()],
+                transfer_details: None,
+                transfer_safeguards: None,
+                retention_data_type: None,
+                retention_criteria: "As required by law".to_owned(),
+                security_measures: "Restricted access".to_owned(),
+                enabled: true,
+                controller_name: "Test Company".to_owned(),
+                controller_contact: "owner@example.invalid".to_owned(),
+                privacy_contact: "privacy@example.invalid".to_owned(),
+                processing_role: "controller".to_owned(),
+                subprocessor_categories: vec![],
+                special_category_data: false,
+                special_category_condition: None,
+                consent_purpose: Some("newsletter".to_owned()),
+                legitimate_interest_reference: None,
+                review_interval_days: 90,
+                mark_reviewed: false,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        processing::save(
+            &ctx,
+            processing::ProcessingActivityInput {
+                data_type: "staff_records".to_owned(),
+                name: "Staff records".to_owned(),
+                purpose: "Manage employment records".to_owned(),
+                lawful_basis: "legitimate_interests".to_owned(),
+                data_subject_categories: vec!["employees".to_owned()],
+                personal_data_categories: vec!["contact details".to_owned()],
+                recipient_categories: vec!["authorised staff".to_owned()],
+                transfer_details: None,
+                transfer_safeguards: None,
+                retention_data_type: None,
+                retention_criteria: "As required by law".to_owned(),
+                security_measures: "Restricted access".to_owned(),
+                enabled: true,
+                controller_name: "Test Company".to_owned(),
+                controller_contact: "owner@example.invalid".to_owned(),
+                privacy_contact: "privacy@example.invalid".to_owned(),
+                processing_role: "controller".to_owned(),
+                subprocessor_categories: vec![],
+                special_category_data: false,
+                special_category_condition: None,
+                consent_purpose: None,
+                legitimate_interest_reference: None,
+                review_interval_days: 90,
+                mark_reviewed: false,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let (activities, events, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM processing_activity),
+                (SELECT count(*) FROM event WHERE kind='processing.activity_changed'),
+                (SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_save')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((activities, events, audits), (0, 0, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn processing_activity_consent_basis_and_special_category_are_linked(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.settings','all'
+         FROM role WHERE name='Manager'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO consent (id,created_by,person_id,purpose,source)
+         VALUES (gen_random_uuid(),$1,$1,'marketing','website')",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    processing::save(
+        &ctx,
+        processing::ProcessingActivityInput {
+            data_type: "marketing".to_owned(),
+            name: "Marketing communications".to_owned(),
+            purpose: "Send communications only where the person has opted in".to_owned(),
+            lawful_basis: "consent".to_owned(),
+            data_subject_categories: vec!["customers".to_owned()],
+            personal_data_categories: vec!["email address".to_owned()],
+            recipient_categories: vec!["authorised marketing staff".to_owned()],
+            transfer_details: None,
+            transfer_safeguards: None,
+            retention_data_type: None,
+            retention_criteria: "Retain while consent remains active and for the documented evidence period".to_owned(),
+            security_measures: "Purpose-specific consent, withdrawal and restricted access".to_owned(),
+            enabled: true,
+            controller_name: "Test Company".to_owned(),
+            controller_contact: "owner@example.invalid".to_owned(),
+            privacy_contact: "privacy@example.invalid".to_owned(),
+            processing_role: "controller".to_owned(),
+            subprocessor_categories: vec![],
+            special_category_data: true,
+            special_category_condition: Some("Article 9 condition documented by the controller".to_owned()),
+            consent_purpose: Some("marketing".to_owned()),
+            legitimate_interest_reference: None,
+            review_interval_days: 90,
+            mark_reviewed: false,
+        },
+    )
+    .await
+    .unwrap();
+    let activities = processing::list(&ctx).await.unwrap();
+    assert_eq!(activities.len(), 1);
+    assert_eq!(activities[0].consent_purpose.as_deref(), Some("marketing"));
+    assert!(activities[0].special_category_data);
+    assert!(activities[0].special_category_condition.is_some());
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
