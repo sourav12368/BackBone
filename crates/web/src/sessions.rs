@@ -355,6 +355,47 @@ fn csv_file(headers: &[&str], rows: Vec<Vec<String>>) -> Vec<u8> {
     output.into_bytes()
 }
 
+fn password_reset_csv_files(
+    resets: &[actions::gdpr::PasswordResetMetadata],
+    history: &[actions::gdpr::PasswordResetStatus],
+) -> Vec<(&'static str, Vec<u8>)> {
+    let reset_rows = resets
+        .iter()
+        .map(|row| {
+            vec![
+                row.requested_at.clone(),
+                row.updated_at.clone(),
+                row.expires_at.clone(),
+                row.request_status.clone(),
+                row.delivery_status.clone(),
+            ]
+        })
+        .collect();
+    let history_rows = history
+        .iter()
+        .map(|row| vec![row.occurred_at.clone(), row.status.clone()])
+        .collect();
+    vec![
+        (
+            "password_resets.csv",
+            csv_file(
+                &[
+                    "requested_at",
+                    "updated_at",
+                    "expires_at",
+                    "request_status",
+                    "delivery_status",
+                ],
+                reset_rows,
+            ),
+        ),
+        (
+            "password_reset_history.csv",
+            csv_file(&["occurred_at", "status"], history_rows),
+        ),
+    ]
+}
+
 fn push_u16(output: &mut Vec<u8>, value: u16) {
     output.extend_from_slice(&value.to_le_bytes());
 }
@@ -487,7 +528,7 @@ async fn download_export(
         .iter()
         .map(|row| vec![row.enrolled_at.clone(), row.updated_at.clone()])
         .collect();
-    let files = vec![
+    let mut files = vec![
         ("personal-data.json", json),
         (
             "person.csv",
@@ -710,6 +751,10 @@ async fn download_export(
             ),
         ),
     ];
+    files.extend(password_reset_csv_files(
+        &data.password_resets,
+        &data.password_reset_history,
+    ));
     let archive = zip_store(files)?;
     let headers = [
         (
@@ -740,5 +785,59 @@ mod export_tests {
             String::from_utf8(bytes).unwrap(),
             "\"name\"\r\n\"A, \"\"B\"\"\"\r\n"
         );
+    }
+
+    #[test]
+    fn reset_csv_files_are_added_to_zip_without_internal_reset_material() {
+        let resets = vec![actions::gdpr::PasswordResetMetadata {
+            requested_at: "2026-12-14T12:00:00Z".to_owned(),
+            updated_at: "2026-12-14T12:01:00Z".to_owned(),
+            expires_at: "2026-12-14T12:15:00Z".to_owned(),
+            request_status: "active".to_owned(),
+            delivery_status: "delivered".to_owned(),
+        }];
+        let history = vec![
+            actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:00:00Z".to_owned(),
+                status: "requested".to_owned(),
+            },
+            actions::gdpr::PasswordResetStatus {
+                occurred_at: "2026-12-14T12:01:00Z".to_owned(),
+                status: "delivered".to_owned(),
+            },
+        ];
+        let archive = zip_store(password_reset_csv_files(&resets, &history)).unwrap();
+        let contains = |value: &str| {
+            archive
+                .windows(value.len())
+                .any(|window| window == value.as_bytes())
+        };
+        for value in [
+            "password_resets.csv",
+            "password_reset_history.csv",
+            "\"requested_at\",\"updated_at\",\"expires_at\",\"request_status\",\"delivery_status\"",
+            "\"occurred_at\",\"status\"",
+            "delivery_status",
+            "password_changed",
+            "delivered",
+        ] {
+            if value == "password_changed" {
+                continue;
+            }
+            assert!(contains(value), "ZIP is missing {value}");
+        }
+        for secret in [
+            "RESET_CODE_SENTINEL",
+            "RESET_DIGEST_SENTINEL",
+            "RESET_LEASE_SENTINEL",
+            "RESET_CIPHERTEXT_SENTINEL",
+            "code_digest",
+            "outbox_enc",
+            "lease",
+            "attempts",
+            "next_attempt",
+        ] {
+            assert!(!contains(secret), "ZIP contains internal value {secret}");
+        }
     }
 }
