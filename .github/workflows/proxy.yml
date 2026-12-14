@@ -1,0 +1,22 @@
+name: TLS and client limits
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/Caddyfile'
+      - 'deploy/proxy.Dockerfile'
+      - 'scripts/check-proxy.py'
+      - '.github/workflows/proxy.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker build --target drill -t proxy-test - < deploy/proxy.Dockerfile
+          docker run --rm --network none -v "$PWD:/ops:ro" -w /ops proxy-test python scripts/check-proxy.py

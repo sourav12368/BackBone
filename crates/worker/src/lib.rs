@@ -52,6 +52,20 @@ impl Template {
     }
 }
 
+async fn send_delivery<T: AsyncTransport + Sync>(
+    template: &Template,
+    relay: &T,
+    delivery: &reset::Delivery,
+) -> bool {
+    match template.message(&delivery.email, &delivery.code) {
+        Ok(message) => matches!(
+            tokio::time::timeout(Duration::from_secs(30), relay.send(message)).await,
+            Ok(Ok(_))
+        ),
+        Err(_) => false,
+    }
+}
+
 pub fn start(pool: PgPool) -> io::Result<()> {
     let host = std::env::var("SMTP_RELAY").unwrap_or_default();
     let from = std::env::var("SMTP_FROM").unwrap_or_default();
@@ -92,14 +106,7 @@ pub fn start(pool: PgPool) -> io::Result<()> {
             }
             match reset::claim(&pool, &key).await {
                 Ok(Some(delivery)) => {
-                    let sent = match template.message(&delivery.email, &delivery.code) {
-                        Ok(message) => matches!(
-                            tokio::time::timeout(Duration::from_secs(30), relay.send(message))
-                                .await,
-                            Ok(Ok(_))
-                        ),
-                        Err(_) => false,
-                    };
+                    let sent = send_delivery(&template, &relay, &delivery).await;
                     if reset::finish(&pool, delivery, sent).await.is_err() {
                         eprintln!("mail.ack_failed")
                     }
@@ -136,5 +143,158 @@ mod tests {
                 .message("bad\r\nBcc: other@example.invalid", "code")
                 .is_err()
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn worker_delivery_uses_stub_and_records_success_failure_and_retry(pool: PgPool) {
+        const PERSON: &str = "00000000-0000-0000-0000-000000000001";
+        const SYSTEM: &str = "00000000-0000-7000-8000-000000000001";
+        const EMAIL: &str = "worker@example.invalid";
+
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+            VALUES ('00000000-0000-0000-0000-000000000002',
+                    '00000000-0000-7000-8000-000000000001','Worker test','UTC','GBP',1,'GB');
+            INSERT INTO person (id,company_id,created_by,name,email,status)
+            VALUES ('00000000-0000-0000-0000-000000000001',
+                    '00000000-0000-0000-0000-000000000002',
+                    '00000000-0000-7000-8000-000000000001',
+                    'Worker fixture','worker@example.invalid','active');
+            INSERT INTO credential (id,created_by,person_id,password_hash)
+            VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                    '00000000-0000-0000-0000-000000000001','fixture-password-hash');
+            INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
+            VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                    '00000000-0000-0000-0000-000000000001',decode(repeat('01',40),'hex'),0);
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let key = [0x42; 32];
+        let template = Template::new("sender@example.invalid").unwrap();
+
+        reset::request(&pool, &key, EMAIL).await.unwrap();
+        let first = reset::claim(&pool, &key).await.unwrap().unwrap();
+        let first_code = first.code.to_string();
+        assert_eq!(first.email, EMAIL);
+        let success_sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        assert!(send_delivery(&template, &success_sink, &first).await);
+        let messages = success_sink.messages().await;
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].1.contains("To: worker@example.invalid"));
+        assert!(messages[0].1.contains(&first_code));
+        reset::finish(&pool, first, true).await.unwrap();
+
+        let first_state: (bool, i16, bool) = sqlx::query_as(
+            "SELECT outbox_enc IS NOT NULL,attempts,lease IS NOT NULL
+             FROM password_reset WHERE person_id=$1::uuid",
+        )
+        .bind(PERSON)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(first_state, (false, 1, false));
+
+        reset::request(&pool, &key, EMAIL).await.unwrap();
+        let failed = reset::claim(&pool, &key).await.unwrap().unwrap();
+        let failed_code = failed.code.to_string();
+        let failure_sink = lettre::transport::stub::AsyncStubTransport::new_error();
+        assert!(!send_delivery(&template, &failure_sink, &failed).await);
+        let failed_messages = failure_sink.messages().await;
+        assert_eq!(failed_messages.len(), 1);
+        assert!(failed_messages[0].1.contains("To: worker@example.invalid"));
+        assert!(failed_messages[0].1.contains(&failed_code));
+        reset::finish(&pool, failed, false).await.unwrap();
+
+        let retry_state: (bool, i16, bool, bool) = sqlx::query_as(
+            "SELECT outbox_enc IS NOT NULL,attempts,lease IS NOT NULL,
+                    next_attempt > clock_timestamp()
+             FROM password_reset WHERE person_id=$1::uuid",
+        )
+        .bind(PERSON)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retry_state, (true, 1, false, true));
+
+        // Make the retry eligible immediately; this changes only the test fixture clock.
+        sqlx::query(
+            "UPDATE password_reset SET next_attempt=clock_timestamp() WHERE person_id=$1::uuid",
+        )
+        .bind(PERSON)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let retry = reset::claim(&pool, &key).await.unwrap().unwrap();
+        assert_eq!(retry.email, EMAIL);
+        let retry_sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        assert!(send_delivery(&template, &retry_sink, &retry).await);
+        let retry_messages = retry_sink.messages().await;
+        assert_eq!(retry_messages.len(), 1);
+        assert!(retry_messages[0].1.contains("To: worker@example.invalid"));
+        reset::finish(&pool, retry, true).await.unwrap();
+
+        let final_state: (bool, i16, bool) = sqlx::query_as(
+            "SELECT outbox_enc IS NOT NULL,attempts,lease IS NOT NULL
+             FROM password_reset WHERE person_id=$1::uuid",
+        )
+        .bind(PERSON)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(final_state, (false, 2, false));
+
+        let event_counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                count(*) FILTER (WHERE kind='password.requested'),
+                count(*) FILTER (WHERE kind='reset.claimed'),
+                count(*) FILTER (WHERE kind='reset.delivered'),
+                count(*) FILTER (WHERE kind='reset.failed'),
+                count(*) FILTER (
+                    WHERE created_by<>$1::uuid OR subject<>$2::uuid
+                       OR payload<>'{}'::jsonb OR error IS NOT NULL
+                )
+             FROM event",
+        )
+        .bind(SYSTEM)
+        .bind(PERSON)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(event_counts, (2, 3, 2, 1, 0));
+
+        let audit_counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*),
+                count(*) FILTER (WHERE actor_kind='system' AND actor IS NULL
+                                 AND created_by=$1::uuid AND subject=$2::uuid),
+                count(*) FILTER (WHERE before IS NOT NULL OR after IS NOT NULL),
+                count(*) FILTER (WHERE action IN
+                    ('core.reset_request','core.reset_claim','core.reset_delivery'))
+             FROM audit_entry",
+        )
+        .bind(SYSTEM)
+        .bind(PERSON)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_counts, (8, 8, 0, 8));
+
+        let event_data: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT payload::text,error FROM event")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let audit_data: Vec<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT before::text,after::text FROM audit_entry")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let stored_metadata = format!("{event_data:?}{audit_data:?}");
+        assert!(!stored_metadata.contains(EMAIL));
+        assert!(!stored_metadata.contains(&first_code));
+        assert!(!stored_metadata.contains(&failed_code));
     }
 }

@@ -61,7 +61,14 @@ fn date(value: &str) -> &str {
 }
 
 fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
-    let t = |key: &str| kit.text(key).unwrap_or_default();
+    // A missing label renders blank in production, so it fails loudly in debug and test
+    // builds, where `every_screen_renders_with_every_label_present` renders each page.
+    let t = |key: &str| {
+        kit.text(key).unwrap_or_else(|_| {
+            debug_assert!(false, "missing label: {key}");
+            String::new()
+        })
+    };
     let title = match page {
         Page::Login(_) => t("sign-in"),
         Page::Reset(..) => t("reset-title"),
@@ -580,4 +587,96 @@ async fn login_document_renders() {
         .await
         .unwrap();
     assert!(std::str::from_utf8(&body).unwrap().contains("/sign-in"));
+}
+
+#[cfg(test)]
+async fn body_of(page: Page) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
+    let response = render_document(Arc::new(kit), page).await;
+    let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+/// Every page, in every state the handlers can put it in, with every label key they use.
+/// A key missing from the dictionary panics in `document` (debug builds), failing here.
+#[cfg(test)]
+#[tokio::test]
+async fn every_screen_renders_with_every_label_present() {
+    let regional = Regional {
+        locale: "en-GB".to_owned(),
+        timezone: "Europe/Paris".to_owned(),
+        currency: "EUR".to_owned(),
+        week_start: 7,
+    };
+    let record = |withdrawn: Option<&str>| backbone_core::actions::consent::ConsentRecord {
+        id: "00000000-0000-0000-0000-000000000009".to_owned(),
+        purpose: "payroll_provider".to_owned(),
+        source: "web_self_service".to_owned(),
+        notice_version: "unrecorded".to_owned(),
+        given_at: "2026-01-14 09:30:00+00".to_owned(),
+        withdrawn_at: withdrawn.map(str::to_owned),
+    };
+    let mut pages = vec![Page::Login(None)];
+    for key in ["session-expired", "sign-in-failed", "sign-in-limited"] {
+        pages.push(Page::Login(Some(key)));
+    }
+    for (confirm, failed) in [(false, false), (true, false), (true, true)] {
+        pages.push(Page::Reset(confirm, failed));
+    }
+    pages.push(Page::Region(regional.clone(), false));
+    pages.push(Page::Region(regional, true));
+    pages.push(Page::Consent(Vec::new(), None));
+    pages.push(Page::Consent(
+        vec![record(None), record(Some("2026-02-01 10:00:00+00"))],
+        None,
+    ));
+    for key in ["consent-given-ok", "consent-withdrawn-ok"] {
+        pages.push(Page::Consent(Vec::new(), Some(key)));
+    }
+    for key in [
+        "access-denied",
+        "settings-invalid",
+        "settings-retry",
+        "consent-invalid",
+        "consent-conflict",
+        "consent-not-found",
+        "consent-retry",
+        "session-expired",
+        "export-limited",
+        "export-too-large",
+    ] {
+        pages.push(Page::Error(key));
+    }
+    for page in pages {
+        let body = body_of(page).await;
+        assert!(body.contains("<html"), "page did not render");
+    }
+}
+
+/// Regional settings must show in the form, not only persist: a non-default company
+/// sees its own zone, currency and week start selected.
+#[cfg(test)]
+#[tokio::test]
+async fn the_regional_form_shows_non_default_settings() {
+    let body = body_of(Page::Region(
+        Regional {
+            locale: "en-GB".to_owned(),
+            timezone: "Europe/Paris".to_owned(),
+            currency: "EUR".to_owned(),
+            week_start: 7,
+        },
+        false,
+    ))
+    .await;
+    for selected in [
+        r#"value="Europe/Paris" selected"#,
+        r#"value="EUR" selected"#,
+        r#"value="7" selected"#,
+    ] {
+        assert!(body.contains(selected), "form does not show {selected}");
+    }
+    assert!(!body.contains(r#"value="GBP" selected"#));
 }
