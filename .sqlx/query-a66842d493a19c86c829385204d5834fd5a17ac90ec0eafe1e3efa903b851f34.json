@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id,p.id AS actor,r.code_digest,t.seed_enc FROM password_reset r\n        JOIN person p ON p.id=r.person_id JOIN totp t ON t.person_id=p.id\n        WHERE lower(p.email)=lower($1) AND r.expires_at>clock_timestamp() AND p.status='active'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "password_reset",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "actor",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "code_digest",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "password_reset",
+            "name": "code_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "seed_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "totp",
+            "name": "seed_enc"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a66842d493a19c86c829385204d5834fd5a17ac90ec0eafe1e3efa903b851f34"
+}

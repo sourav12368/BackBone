@@ -373,4 +373,59 @@ mod tests {
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM session),(SELECT count(*) FROM event),(SELECT count(*) FROM audit_entry)").fetch_one(&pool).await.unwrap();
         assert_eq!(counts, (0, 3, 3));
     }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn reset_is_single_use_and_revokes_sessions(pool: PgPool) {
+        use crate::actions::{reset, sessions};
+        let (actor, mut input, password, secret) = prepared();
+        input.step = 0;
+        dispatch::<Install>(&pool, Authority::Install(actor), input)
+            .await
+            .unwrap();
+        let key = [23; 32];
+        let email = "owner@example.invalid";
+        let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, secret.to_vec()).unwrap();
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let otp = || Zeroizing::new(totp.generate(now()));
+        assert!(
+            reset::request(&pool, &key, "absent@example.invalid")
+                .await
+                .is_err()
+        );
+        assert!(reset::claim(&pool, &key).await.unwrap().is_none());
+        reset::request(&pool, &key, email).await.unwrap();
+        let stale = reset::claim(&pool, &key).await.unwrap().unwrap();
+        assert!(reset::claim(&pool, &key).await.unwrap().is_none());
+        reset::request(&pool, &key, email).await.unwrap();
+        let delivery = reset::claim(&pool, &key).await.unwrap().unwrap();
+        let code = delivery.code.clone();
+        reset::finish(&pool, delivery, true).await.unwrap();
+        let new_password = Zeroizing::new(Uuid::now_v7().to_string());
+        let change = |code| reset::complete(&pool, &key, email, code, otp(), new_password.clone());
+        assert!(change(stale.code).await.is_err());
+        while now() % 30 > 24 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        let _token = sessions::sign_in(&pool, &key, email, password, otp())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE totp SET last_totp_step=0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        change(code.clone()).await.unwrap();
+        assert!(change(code).await.is_err());
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM session),(SELECT count(*) FROM password_reset)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0));
+    }
 }

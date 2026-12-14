@@ -12,7 +12,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/settings/region']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({

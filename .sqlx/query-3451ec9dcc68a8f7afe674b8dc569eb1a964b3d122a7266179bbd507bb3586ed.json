@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE credential SET password_hash=$1,updated_at=now() WHERE person_id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3451ec9dcc68a8f7afe674b8dc569eb1a964b3d122a7266179bbd507bb3586ed"
+}

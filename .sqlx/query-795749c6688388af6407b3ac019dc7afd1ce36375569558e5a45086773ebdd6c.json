@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id FROM password_reset r JOIN person p ON p.id=r.person_id\n            JOIN totp t ON t.person_id=p.id WHERE r.id=$1 AND p.id=$2 AND p.status='active'\n            AND t.seed_enc=$3 AND r.expires_at>clock_timestamp() FOR UPDATE OF r",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "password_reset",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "795749c6688388af6407b3ac019dc7afd1ce36375569558e5a45086773ebdd6c"
+}

@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use totp_rs::{Algorithm, TOTP};
 use zeroize::Zeroizing;
 
-static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+pub(super) static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
 
 struct Proof {
     hash: Zeroizing<String>,
@@ -60,31 +60,14 @@ pub async fn sign_in(
     })
     .await
     .map_err(|_| ActionError::Storage)??;
-    let (nonce, encrypted) = seed.split_at_checked(24).ok_or(ActionError::Denied)?;
-    let secret = XChaCha20Poly1305::new(key.into())
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: encrypted,
-                aad: format!("totp.seed:{actor}").as_bytes(),
-            },
-        )
-        .map_err(|_| ActionError::Denied)?;
-    let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, secret).map_err(|_| ActionError::Denied)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ActionError::Storage)?
-        .as_secs();
-    if !totp.check(&code, now) {
-        return Err(ActionError::Denied);
-    }
+    let step = verify_step(key, actor, &seed, &code)?;
     let mut bytes = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(bytes.as_mut());
     let token = Zeroizing::new(hex::encode(bytes.as_slice()));
     let input = Proof {
         hash,
         seed,
-        step: (now / 30) as i64,
+        step,
         digest: digest(&token)?,
     };
     dispatch::<SignIn>(pool, Authority::Credentials(actor), input).await?;
@@ -133,12 +116,7 @@ impl Action for SignIn {
         tx: &mut Tx<'_>,
     ) -> Result<((), Vec<Event>), ActionError> {
         let actor = access.actor;
-        let changed=sqlx::query!("UPDATE totp SET last_totp_step=$2,updated_at=now()
-            WHERE person_id=$1 AND last_totp_step<$2 AND $2=floor(extract(epoch FROM clock_timestamp())/30)::bigint",
-            actor,input.step).execute(&mut **tx).await?;
-        if changed.rows_affected() != 1 {
-            return Err(ActionError::Denied);
-        }
+        consume_step(tx, actor, input.step).await?;
         let id = Uuid::now_v7();
         sqlx::query!(
             "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
@@ -202,4 +180,44 @@ impl Action for SignOut {
             }],
         ))
     }
+}
+
+pub(super) fn verify_step(
+    key: &[u8; 32],
+    actor: Uuid,
+    seed: &[u8],
+    code: &str,
+) -> Result<i64, ActionError> {
+    let (nonce, encrypted) = seed.split_at_checked(24).ok_or(ActionError::Denied)?;
+    let secret = XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: encrypted,
+                aad: format!("totp.seed:{actor}").as_bytes(),
+            },
+        )
+        .map_err(|_| ActionError::Denied)?;
+    let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, secret).map_err(|_| ActionError::Denied)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ActionError::Storage)?
+        .as_secs();
+    if !totp.check(code, now) {
+        return Err(ActionError::Denied);
+    }
+    Ok((now / 30) as i64)
+}
+pub(super) async fn consume_step(
+    tx: &mut Tx<'_>,
+    actor: Uuid,
+    step: i64,
+) -> Result<(), ActionError> {
+    let changed=sqlx::query!("UPDATE totp SET last_totp_step=$2,updated_at=now()
+            WHERE person_id=$1 AND last_totp_step<$2 AND $2=floor(extract(epoch FROM clock_timestamp())/30)::bigint",
+            actor,step).execute(&mut **tx).await?;
+    if changed.rows_affected() != 1 {
+        return Err(ActionError::Denied);
+    }
+    Ok(())
 }

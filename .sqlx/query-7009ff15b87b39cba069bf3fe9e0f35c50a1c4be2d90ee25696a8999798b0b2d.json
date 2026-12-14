@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_entry (id,created_by,actor_kind,actor,action,subject) VALUES ($1,$2,'system',NULL,$3,$4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7009ff15b87b39cba069bf3fe9e0f35c50a1c4be2d90ee25696a8999798b0b2d"
+}

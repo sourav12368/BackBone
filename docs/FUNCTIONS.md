@@ -11,6 +11,10 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.install` | Private install terminal, empty company table | Creates the first owner with Argon2id and verified TOTP in one transaction | `company.installed` |
 | `core.sign_in` | public | POST `/sign-in` verifies the password and unused TOTP code for an enrolled owner and issues an eight-hour session | `session.started` |
 | `core.sign_out` | self | POST `/sign-out` revokes the current session and expires its cookie | `session.ended` |
+| `core.reset_request` | public, system audit | Queue a single-use email code for an active enrolled account | `password.requested` |
+| `core.reset_claim` | worker | Lease delivery or remove an expired request | `reset.claimed`, `reset.expired` |
+| `core.reset_delivery` | worker with current lease | Acknowledge delivery or schedule retry | `reset.delivered`, `reset.failed` |
+| `core.password_reset` | email code and fresh TOTP | Change the password and revoke all sessions | `password.changed` |
 | `core.regional_save` | `admin.settings` (All) | Updates company locale, time zone, currency and week start | `settings.changed` |
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |

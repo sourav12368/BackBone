@@ -5,6 +5,7 @@ use uuid::Uuid;
 mod deactivate;
 pub mod install;
 pub mod plugins;
+pub mod reset;
 pub mod sessions;
 pub use deactivate::Deactivate;
 
@@ -185,6 +186,8 @@ where
 }
 
 enum Authority<'a> {
+    ResetSystem,
+    ResetVerified(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
     Credentials(Uuid),
@@ -199,7 +202,23 @@ async fn dispatch<A: Action>(
     let mut tx = pool.begin().await?;
     input.validate()?;
     lock(A::CHANGES_ACCESS, &mut tx).await?;
+    let system = matches!(&authority, Authority::ResetSystem);
     let mut actor = match authority {
+        Authority::ResetSystem
+            if matches!(
+                A::NAME,
+                "core.reset_request" | "core.reset_claim" | "core.reset_delivery"
+            ) =>
+        {
+            Access {
+                actor: reset::SYSTEM,
+                scope: Scope::Own,
+            }
+        }
+        Authority::ResetVerified(actor) if A::NAME == "core.password_reset" => Access {
+            actor,
+            scope: Scope::Own,
+        },
         Authority::Session(ctx) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
             access(plugin, A::CAPABILITY, ctx, &mut tx).await?
@@ -240,7 +259,11 @@ async fn dispatch<A: Action>(
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query!(
+    if system {
+        sqlx::query!("INSERT INTO audit_entry (id,created_by,actor_kind,actor,action,subject) VALUES ($1,$2,'system',NULL,$3,$4)",
+            Uuid::now_v7(),actor.actor,A::NAME,subject).execute(&mut *tx).await?;
+    } else {
+        sqlx::query!(
         "INSERT INTO audit_entry (id, created_by, actor, action, subject) VALUES ($1,$2,$2,$3,$4)",
         Uuid::now_v7(),
         actor.actor,
@@ -249,6 +272,7 @@ async fn dispatch<A: Action>(
     )
     .execute(&mut *tx)
     .await?;
+    }
     tx.commit().await?;
     Ok(output)
 }
