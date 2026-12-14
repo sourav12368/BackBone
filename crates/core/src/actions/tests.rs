@@ -42,6 +42,98 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO team (id,created_by,name,manager_id)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','Core','00000000-0000-0000-0000-000000000001');
+        INSERT INTO team_member (id,created_by,team_id,person_id)
+        SELECT gen_random_uuid(),created_by,id,manager_id FROM team WHERE name='Core';
+        INSERT INTO "group" (id,created_by,name)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','Ops');
+        INSERT INTO group_member (id,created_by,group_id,person_id)
+        SELECT gen_random_uuid(),created_by,id,'00000000-0000-0000-0000-000000000001' FROM "group" WHERE name='Ops';
+        INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+        SELECT gen_random_uuid(),created_by,id,'admin.people','all' FROM role WHERE name='Manager';
+        INSERT INTO role_deny (id,created_by,role_id,capability)
+        SELECT gen_random_uuid(),created_by,id,'payroll.view' FROM role WHERE name='Manager';
+        INSERT INTO group_grant (id,created_by,group_id,capability,scope)
+        SELECT gen_random_uuid(),created_by,id,'reports.view','own' FROM "group" WHERE name='Ops';
+        INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000001','my_work.view','own');
+        INSERT INTO credential (id,created_by,person_id,password_hash)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000001','NEVER_EXPORT_PASSWORD_HASH');
+        INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000001',decode(repeat('01',40),'hex'),0);
+        INSERT INTO event (id,created_by,kind,subject,payload)
+        VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','lead.created',
+             '00000000-0000-0000-0000-000000000002','{"email":"other-person@example.invalid"}'),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','person.updated',
+             '00000000-0000-0000-0000-000000000001','{"secret":"not-for-export"}');
+        INSERT INTO audit_entry (id,created_by,actor,action,subject,before,after)
+        VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+             '00000000-0000-0000-0000-000000000001','core.test','00000000-0000-0000-0000-000000000002',
+             '{"email":"other-person@example.invalid"}','{"email":"changed@example.invalid"}'),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+             '00000000-0000-0000-0000-000000000002','core.test','00000000-0000-0000-0000-000000000001',
+             '{"secret":"not-for-export"}','{"secret":"still-not-for-export"}');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let data = gdpr::export(&ctx).await.unwrap();
+    assert_eq!(data.person.id, ACTOR.to_string());
+    assert_eq!(data.person.email, "1@example.invalid");
+    assert_eq!(data.company.name, "Test");
+    assert_eq!(data.roles.len(), 1);
+    assert_eq!(data.teams.len(), 1);
+    assert_eq!(data.teams[0].relationship, "manager");
+    assert_eq!(data.groups.len(), 1);
+    assert_eq!(data.permissions.len(), 4);
+    assert_eq!(data.sessions.len(), 1);
+    assert!(data.credential.is_some());
+    assert!(data.authenticator.is_some());
+    assert_eq!(data.events.len(), 2);
+    assert_eq!(data.activity.len(), 2);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.person_export'",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn personal_data_export_requires_a_live_session(pool: PgPool) {
+    let _ctx = fixture(&pool).await;
+    let invalid = Ctx {
+        pool: &pool,
+        session_hash: &[9; 32],
+    };
+    assert!(matches!(
+        gdpr::export(&invalid).await,
+        Err(ActionError::Denied)
+    ));
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action='core.person_export'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn deactivation_revokes_every_session_and_audits_once(pool: PgPool) {
     let ctx = fixture(&pool).await;
     grant(&pool).await;
