@@ -19,5 +19,6 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0011](0011-uk-eu-market.md) | Sell to UK and EU companies | Accepted |
 | [0012](0012-advisor-log.md) | Record architecture consultations | Proposed |
 | [0013](0013-health-probes.md) | Separate liveness and database readiness | Proposed |
+| [0014](0014-install-access.md) | Serialise access changes during actions | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.

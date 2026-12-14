@@ -36,6 +36,16 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - 127.0.0.1:5432:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      SQLX_OFFLINE: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,6 +55,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
+        env:
+          DATABASE_URL: postgres://postgres:${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1/postgres
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   compose:
@@ -60,5 +72,6 @@ jobs:
           code=$(curl --retry 10 --retry-connrefused -fsS -o "$RUNNER_TEMP/body" -w '%{http_code}' http://localhost:8080/healthz)
           test "$code" = 200
           test ! -s "$RUNNER_TEMP/body"
+          curl -fsS http://localhost:8080/readyz
       - if: always()
         run: docker compose down

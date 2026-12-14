@@ -11,7 +11,7 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.sign_in` | public | Password check, TOTP if required, new session | `session.started` |
 | `core.sign_out` | self | Ends session | `session.ended` |
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
-| `core.person_deactivate` | `admin.people` | Ends all sessions at once, keeps history | `person.deactivated` |
+| `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
 | `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | Switches a plugin on or off, checks dependencies | `plugin.toggled` |

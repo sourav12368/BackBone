@@ -48,7 +48,11 @@ curl --retry 10 --retry-connrefused -fsS -i http://localhost:8080/healthz
 
 Expect HTTP 200 and an empty body. Compose waits for Postgres 17 before starting the app. The probe checks HTTP liveness only. The first command creates a private `.env` and refuses to overwrite it. Keep it with the local database volume. Use `docker compose down` to stop both services and keep the volume.
 
-To build CSS separately, run `npm ci` then `npm run build:css`. For native development use `cargo run -p backbone`. The binary reads `LISTEN_ADDR` from the process environment and defaults to loopback.
+Compose runs migrations and grants the HTTP service limited database access. Check `/readyz` for database availability. When upgrading an M0 checkout, keep the original `.env` and append a new password with `printf 'APP_DB_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> .env` once.
+
+To build CSS separately, run `npm ci` then `npm run build:css`. For native development set `DATABASE_URL` to a dedicated local PostgreSQL 17 database, then run `cargo run -- migrate` and `cargo run -p backbone`. The binary reads `LISTEN_ADDR` from the process environment and defaults to loopback.
+
+Use a disposable PostgreSQL instance with database creation privileges for `cargo test --workspace`. SQLx creates isolated databases for action tests. After query changes, run `cargo sqlx prepare --workspace` against the migrated schema and commit the updated `.sqlx` files.
 
 ## Why Backbone
 

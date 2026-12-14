@@ -8,6 +8,8 @@ RUN npm run build:css && test -s crates/web/assets/dist/app.css
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY .sqlx .sqlx
+COPY migrations migrations
 COPY crates crates
 RUN cargo build --locked --release -p backbone
 
