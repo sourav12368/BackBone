@@ -7,6 +7,7 @@ SELECT 'CREATE ROLE app LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE roln
 ALTER ROLE app PASSWORD :'app_password';
 GRANT SELECT (id) ON company TO app;
 GRANT SELECT ON person, session, role, person_role, role_grant, plugin_state TO app;
+GRANT SELECT ON person_capability, active_team_member TO app;
 GRANT UPDATE (status, updated_at) ON person TO app;
 GRANT DELETE ON session TO app;
 GRANT INSERT, UPDATE (updated_at) ON session TO app;

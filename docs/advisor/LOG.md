@@ -39,3 +39,11 @@
 **Gemini** Keep counters in memory. Add an ephemeral keyed client address digest to account and global limits, evict expired entries and reject missing origins.
 
 **Decision** Use the direct peer and exact configured Origin. See [0017](../decisions/0017-login-limits.md).
+
+## Q6 - 2026-12-14 - M1
+
+**Question** How should conflicts between roles, group exceptions, individual access and team membership resolve?
+
+**Gemini** Explicit denials override grants. Distinguish absent grants from off, resolve each transaction afresh and exclude archived teams. Broad memberships can expose sensitive records. Use one resolver for reads and writes and audit sensitive owner reads.
+
+**Decision** Follow [0018](../decisions/0018-scope-precedence.md). Sensitive reads will need explicit audit actions when those records are introduced.

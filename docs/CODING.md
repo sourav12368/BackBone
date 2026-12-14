@@ -77,7 +77,7 @@ pub trait Action {
 
 `core::actions::run::<A>(ctx, input)` opens a transaction, validates, authorizes, executes, writes the events and one audit entry, then commits. Screens, JSON endpoints, automation rules, the worker and the CLI all call `run`. Nothing else writes to the database. A plugin that switched off makes `run` return `PluginDisabled`.
 
-Reads go through query functions that take `&Ctx` and apply the caller's scope (`Own`: `owner_id = ctx.person_id`; `Team`: owner in the caller's teams; `All`). Sensitive tables (pay, personal documents) also have Postgres row-level security keyed on a session variable set per transaction.
+Resolve grants using [0018](decisions/0018-scope-precedence.md). Reads go through query functions that take `&Ctx` and apply the caller's scope (`Own`: `owner_id = ctx.person_id`; `Team`: owner in the caller's teams; `All`). Sensitive tables (pay, personal documents) also have Postgres row-level security keyed on a session variable set per transaction.
 
 ## Data model outline
 
@@ -85,7 +85,7 @@ Every table: `id uuid primary key` (v7), `created_at timestamptz`, `updated_at t
 
 | Area | Tables (main columns) |
 | --- | --- |
-| Core | `company` (name, locale, timezone, currency, week_start, country), `person` (name, email, status, locale), `credential`, `session`, `totp`, `team`, `team_member`, `role`, `role_grant` (role, capability, scope), `group`, `group_member`, `person_role`, `plugin_state` (plugin, enabled), `setting` (key, value jsonb), `event` (kind, subject, payload, created_at, processed_at, attempts, error), `audit_entry` (actor, action, subject, before, after, at; append-only), `file` (path, mime, size, owner), `consent` (subject, purpose, source, given_at, withdrawn_at), `retention_rule` |
+| Core | `company` (name, locale, timezone, currency, week_start, country), `person` (name, email, status, locale), `credential`, `session`, `totp`, `team` (manager_id, archived), `team_member`, `role`, `role_grant` (role, capability, scope), `role_deny`, `group`, `group_member`, `group_grant`, `person_grant`, `person_role`, `plugin_state` (plugin, enabled), `setting` (key, value jsonb), `event` (kind, subject, payload, created_at, processed_at, attempts, error), `audit_entry` (actor, action, subject, before, after, at; append-only), `file` (path, mime, size, owner), `consent` (subject, purpose, source, given_at, withdrawn_at), `retention_rule` |
 | my_work | `my_work_duty` (title, rrule, assignee, next_run), `my_work_task` (title, due_at, assignee, status, source_kind, source_id) |
 | projects | `projects_project`, `projects_member`, `projects_task` (my_work task link), `projects_checklist_item`, `projects_comment`, `projects_time_log` |
 | leads | `leads_pipeline`, `leads_stage` (name, position, is_won, is_lost), `leads_lead` (name, email, phone, company, source, owner, stage, next_followup_at, value), `leads_followup`, `leads_contact_log`, `leads_source_token` |

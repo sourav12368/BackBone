@@ -164,3 +164,109 @@ async fn missing_and_disabled_plugins_are_denied(pool: PgPool) {
     );
     assert_eq!(counts(&pool).await, (2, 3, 0, 0));
 }
+
+async fn visible(ctx: &Ctx<'_>, plugin: &str, cap: &str, owner: Uuid) -> Result<bool, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, plugin, cap, &mut tx).await?;
+    let result = access.covers(owner, &mut tx).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn group_scope_includes_manager_but_excludes_archived_teams(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let read = |owner| visible(&ctx, "core", "admin.people", owner);
+    assert_eq!(read(TARGET).await, Err(ActionError::Denied));
+    sqlx::raw_sql(r#"
+        INSERT INTO "group" (id,created_by,name) SELECT gen_random_uuid(),created_by,'Reviewers' FROM company;
+        INSERT INTO group_member (id,created_by,group_id,person_id) SELECT gen_random_uuid(),created_by,id,created_by FROM "group";
+        INSERT INTO group_grant (id,created_by,group_id,capability,scope) SELECT gen_random_uuid(),created_by,id,'admin.people','team' FROM "group";
+        INSERT INTO person_grant (id,created_by,person_id,capability,scope) SELECT gen_random_uuid(),created_by,created_by,'admin.people','own' FROM company;
+        INSERT INTO team (id,created_by,name,manager_id) SELECT gen_random_uuid(),created_by,'Support',created_by FROM company;
+        INSERT INTO team_member (id,created_by,team_id,person_id) SELECT gen_random_uuid(),t.created_by,t.id,p.id FROM team t CROSS JOIN person p WHERE p.id<>p.created_by;
+    "#).execute(&pool).await.unwrap();
+    assert_eq!(read(ACTOR).await, Ok(true));
+    assert_eq!(read(TARGET).await, Ok(true));
+    assert_eq!(read(Uuid::now_v7()).await, Ok(false));
+    sqlx::raw_sql("UPDATE team SET archived=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(read(TARGET).await, Ok(false));
+    grant(&pool).await;
+    assert_eq!(read(TARGET).await, Ok(true));
+    sqlx::raw_sql("UPDATE group_grant SET scope='off'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(read(TARGET).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<Deactivate>(&ctx, TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, (2, 3, 0, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn explicit_denials_and_company_switch_have_priority(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let read = || visible(&ctx, "leads", "leads.edit", TARGET);
+    sqlx::raw_sql("INSERT INTO plugin_state (id,created_by,plugin,enabled) SELECT gen_random_uuid(),created_by,'leads',true FROM company;
+        INSERT INTO person_grant (id,created_by,person_id,capability,scope) SELECT gen_random_uuid(),created_by,created_by,'leads.edit','all' FROM company;
+        INSERT INTO role_deny (id,created_by,role_id,capability) SELECT gen_random_uuid(),created_by,id,'leads.view' FROM role;")
+        .execute(&pool).await.unwrap();
+    assert_eq!(read().await, Err(ActionError::Denied));
+    sqlx::raw_sql("DELETE FROM role_deny")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await, Ok(true));
+    sqlx::raw_sql("UPDATE person_grant SET scope='off'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await, Err(ActionError::Denied));
+    sqlx::raw_sql("UPDATE role SET superadmin=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await, Ok(true));
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=false")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await, Err(ActionError::PluginDisabled));
+}
+
+struct Widen;
+impl Action for Widen {
+    const NAME: &'static str = "core.test";
+    const CAPABILITY: &'static str = "admin.people";
+    const CHANGES_ACCESS: bool = false;
+    type Input = Uuid;
+    type Output = ();
+    async fn authorize(_: &Access, _: &Uuid, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        Ok(Scope::All)
+    }
+    async fn execute(_: &Access, _: Uuid, _: &mut Tx<'_>) -> Result<((), Vec<Event>), ActionError> {
+        panic!("scope escalation reached the write")
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn actions_cannot_widen_own_scope(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    sqlx::raw_sql("UPDATE role_grant SET scope='own'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(visible(&ctx, "core", "admin.people", ACTOR).await, Ok(true));
+    assert_eq!(
+        visible(&ctx, "core", "admin.people", TARGET).await,
+        Ok(false)
+    );
+    assert_eq!(run::<Widen>(&ctx, TARGET).await, Err(ActionError::Denied));
+    assert_eq!(counts(&pool).await, (2, 3, 0, 0));
+}
