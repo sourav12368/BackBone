@@ -29,6 +29,8 @@ pub enum ActionError {
     Dependencies(Vec<String>),
     #[error("action.not_found")]
     NotFound,
+    #[error("action.too_large")]
+    TooLarge,
     #[error("action.conflict")]
     Conflict,
     #[error("action.confirmation")]

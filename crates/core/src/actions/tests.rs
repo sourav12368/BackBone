@@ -2181,3 +2181,89 @@ async fn dispatch_rejects_an_authority_the_action_does_not_declare(pool: PgPool)
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn export_section_at_the_cap_succeeds_and_one_more_is_refused(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let extra = |count: i64| {
+        sqlx::query(
+            "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+             SELECT gen_random_uuid(),$1,$1,decode(md5(n::text||'a')||md5(n::text||'b'),'hex'),
+                    now()+interval '1 hour'
+             FROM generate_series(1,$2) AS n",
+        )
+        .bind(ACTOR)
+        .bind(count)
+    };
+    // The fixture already holds one session, so this brings the section to the cap.
+    extra(gdpr::EXPORT_ROW_CAP as i64 - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let data = gdpr::export(&ctx).await.unwrap();
+    assert_eq!(data.sessions.len(), gdpr::EXPORT_ROW_CAP);
+
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('ee',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        gdpr::export(&ctx).await,
+        Err(ActionError::TooLarge)
+    ));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn register_export_over_the_cap_is_refused_not_cut(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.settings','all'
+         FROM role WHERE name='Manager'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fill = |count: i64| {
+        sqlx::query(
+            "INSERT INTO processing_activity (
+                id,created_by,company_id,data_type,name,purpose,lawful_basis,
+                data_subject_categories,personal_data_categories,recipient_categories,
+                retention_criteria,security_measures
+             ) SELECT gen_random_uuid(),$1,(SELECT id FROM company),'activity_'||n,'Activity','Purpose',
+                    'contract',ARRAY['staff'],ARRAY['contact'],ARRAY['admins'],'As required','Restricted'
+               FROM generate_series(1,$2) AS n",
+        )
+        .bind(ACTOR)
+        .bind(count)
+    };
+    fill(processing::REGISTER_ROW_CAP as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let csv = processing::export_csv(&ctx).await.unwrap();
+    assert_eq!(
+        csv.matches("\r\n").count(),
+        processing::REGISTER_ROW_CAP + 1
+    );
+    sqlx::query(
+        "INSERT INTO processing_activity (
+            id,created_by,company_id,data_type,name,purpose,lawful_basis,
+            data_subject_categories,personal_data_categories,recipient_categories,
+            retention_criteria,security_measures
+         ) SELECT gen_random_uuid(),$1,(SELECT id FROM company),'one_more','Activity','Purpose',
+                'contract',ARRAY['staff'],ARRAY['contact'],ARRAY['admins'],'As required','Restricted'",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        processing::export_csv(&ctx).await,
+        Err(ActionError::TooLarge)
+    ));
+}
