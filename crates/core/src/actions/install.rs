@@ -146,7 +146,7 @@ struct DefaultProcessingActivity {
     data_subject_categories: &'static [&'static str],
     personal_data_categories: &'static [&'static str],
     recipient_categories: &'static [&'static str],
-    subprocessor_categories: &'static [&'static str],
+    subprocessors: &'static [&'static str],
     retention_criteria: &'static str,
     security_measures: &'static str,
 }
@@ -178,7 +178,7 @@ async fn seed_processing_register(
                 "authenticator seed",
             ],
             recipient_categories: &["authorised company administrators", "hosting provider"],
-            subprocessor_categories: &[
+            subprocessors: &[
                 "cloud hosting provider (identify legal entity and location)",
             ],
             retention_criteria: "Retain while the account is active; review deactivation and any post-employment period. The linked placeholder rule is disabled and must be configured.",
@@ -198,7 +198,7 @@ async fn seed_processing_register(
                 "session creation and expiry timestamps",
             ],
             recipient_categories: &["authorised security administrators", "hosting provider"],
-            subprocessor_categories: &[
+            subprocessors: &[
                 "cloud hosting provider (identify legal entity and location)",
             ],
             retention_criteria: "Sessions expire at their recorded expiry time; review the cleanup period. The linked placeholder rule is disabled and no scheduled deletion is active.",
@@ -223,7 +223,7 @@ async fn seed_processing_register(
                 "authorised administrators",
                 "email delivery provider when configured",
             ],
-            subprocessor_categories: &[
+            subprocessors: &[
                 "email delivery provider when configured",
                 "cloud hosting provider",
             ],
@@ -246,7 +246,7 @@ async fn seed_processing_register(
                 "limited action metadata",
             ],
             recipient_categories: &["authorised company administrators", "hosting provider"],
-            subprocessor_categories: &[
+            subprocessors: &[
                 "cloud hosting provider (identify legal entity and location)",
             ],
             retention_criteria: "Set a documented security and legal retention period. Audit is append-only and is not deleted by retention jobs.",
@@ -263,7 +263,7 @@ async fn seed_processing_register(
                 "personal data already held by the enabled Backbone features",
             ],
             recipient_categories: &["verified data subject", "authorised privacy contact"],
-            subprocessor_categories: &[],
+            subprocessors: &[],
             retention_criteria: "Export archives are generated in memory and are not retained by the application; document any separate request evidence retention.",
             security_measures: "Permission-checked export, no-store response headers and exclusion of credentials, token hashes and raw audit snapshots.",
         },
@@ -283,7 +283,7 @@ async fn seed_processing_register(
                 "authorised privacy contact",
                 "authorised company administrators",
             ],
-            subprocessor_categories: &[],
+            subprocessors: &[],
             retention_criteria: "Retain evidence for the approved accountability period; apply the documented erasure and anonymisation process where appropriate.",
             security_measures: "Purpose and source validation, timestamped withdrawal, unique active consent per person and purpose, and restricted access.",
         },
@@ -303,7 +303,7 @@ async fn seed_processing_register(
                 "authorised privacy contact",
                 "authorised company administrators",
             ],
-            subprocessor_categories: &[],
+            subprocessors: &[],
             retention_criteria: "Retain only the minimum evidence needed to demonstrate completion; the linked placeholder rule is disabled.",
             security_measures: "Permission-checked erasure, removal of credentials and memberships, anonymisation and append-only audit references.",
         },
@@ -322,7 +322,7 @@ async fn seed_processing_register(
                 "authorised company administrators",
                 "supervisory authority on request",
             ],
-            subprocessor_categories: &[],
+            subprocessors: &[],
             retention_criteria: "Keep current and historical register revisions for the documented accountability period.",
             security_measures: "All-scope administrative access, append-only revision snapshots, audit events and CSV export.",
         },
@@ -346,7 +346,7 @@ async fn seed_processing_register(
                 data_subject_categories,personal_data_categories,recipient_categories,
                 retention_data_type,retention_criteria,security_measures,enabled,
                 controller_name,controller_contact,privacy_contact,processing_role,
-                subprocessor_categories,special_category_data,legitimate_interest_reference,
+                subprocessors,special_category_data,legitimate_interest_reference,
                 next_review_at
              ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$4,$11,$12,true,
@@ -384,7 +384,7 @@ async fn seed_processing_register(
         .bind(company_name)
         .bind(owner_email)
         .bind(
-            seed.subprocessor_categories
+            seed.subprocessors
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect::<Vec<_>>(),
@@ -413,7 +413,7 @@ async fn seed_processing_register(
                         'controller_contact',pa.controller_contact,
                         'privacy_contact',pa.privacy_contact,
                         'processing_role',pa.processing_role,
-                        'subprocessor_categories',pa.subprocessor_categories,
+                        'subprocessors',pa.subprocessors,
                         'special_category_data',pa.special_category_data,
                         'special_category_condition',pa.special_category_condition,
                         'consent_purpose',pa.consent_purpose,
