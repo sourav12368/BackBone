@@ -2,8 +2,24 @@ use backbone_core::db;
 use tokio::net::TcpListener;
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn main() -> std::process::ExitCode {
+    match start().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn start() -> std::io::Result<()> {
     backbone_core::plugin::registry().map_err(std::io::Error::other)?;
+    if std::env::args_os()
+        .skip(1)
+        .eq(["brand", "check"].map(std::ffi::OsString::from))
+    {
+        return backbone_cli::brand_check(backbone_web::load_kit());
+    }
     let url = std::env::var("DATABASE_URL").map_err(|_| std::io::Error::other("db.config"))?;
     let pool = db::connect(&url)
         .await

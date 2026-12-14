@@ -18,3 +18,7 @@ sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
 semver.workspace = true
+png.workspace = true
+unicode-segmentation.workspace = true
+fluent-bundle.workspace = true
+unic-langid.workspace = true

@@ -73,6 +73,8 @@ jobs:
           test "$code" = 200
           test ! -s "$RUNNER_TEMP/body"
           curl -fsS http://localhost:8080/readyz
+          docker compose exec -T app backbone brand check
+          curl -fsS http://localhost:8080/assets/theme.css | grep -q -- '--color-primary:'
       - name: Verify first-owner setup in a disposable terminal
         run: python3 scripts/check-install.py
       - if: always()

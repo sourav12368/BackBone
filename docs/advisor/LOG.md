@@ -55,3 +55,11 @@
 **Gemini** Validate manifests and reject cycles at boot. Serialize toggles with the exclusive access lock. Enforce state in actions and worker loops as well as routes. Retain data and include disabled plugins in privacy operations.
 
 **Decision** Follow [0019](../decisions/0019-plugin-state.md). Reject dependency conflicts with a list of blockers. Leave business screens to their own milestones.
+
+## Q8 - 2026-12-14 - M1
+
+**Question** Should each client theme be compiled separately or loaded by the same code at startup and in the CLI? Which validation rules apply?
+
+**Gemini** Share a runtime loader. Check controls as well as text, preserve Fluent variables and inspect image dimensions before decoding. Remove metadata, disallow remote assets and escape displayed text.
+
+**Decision** Adopt [0020](../decisions/0020-runtime-brand-kit.md). Limit voice overrides to static label keys.

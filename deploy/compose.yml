@@ -46,6 +46,9 @@ services:
       LISTEN_ADDR: 0.0.0.0:8080
       FIELD_KEY: ${FIELD_KEY:?Provide the original field encryption key}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8080}
+      BRAND_KIT: ${BRAND_KIT:-default}
+    volumes:
+      - ../brand:/srv/brand:ro
     ports:
       - "127.0.0.1:8080:8080"
 volumes:
