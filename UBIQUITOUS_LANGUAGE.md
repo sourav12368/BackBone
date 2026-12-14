@@ -43,6 +43,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Radar` | Radar | The list of leads and work going cold or overdue |
 | `OptIn` | WhatsApp consent | Recorded permission to send a person WhatsApp messages |
 | `Consent` | Consent | Recorded permission for a named purpose, with its source and given/withdrawn times; separate from role access |
+| `ProcessingActivity` | Processing activity | A company-level record of a purpose, lawful basis, data categories, recipients, transfers, retention criteria and safeguards |
 
 ## People and pay
 
