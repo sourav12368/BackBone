@@ -77,7 +77,7 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
              '00000000-0000-0000-0000-000000000001',decode(repeat('ab',32),'hex'),
              now()+interval '1 hour',convert_to('OWN_RESET_CIPHERTEXT_SENTINEL','UTF8'),2,
              'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
-            (gen_random_uuid(),'00000000-0000-7000-8000-000000000001',
+            (gen_random_uuid(),now(),now(),'00000000-0000-7000-8000-000000000001',
              '00000000-0000-0000-0000-000000000002',decode(repeat('cd',32),'hex'),
              now()+interval '1 hour',convert_to('OTHER_PERSON_RESET_CIPHERTEXT_SENTINEL','UTF8'),3,
              'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
