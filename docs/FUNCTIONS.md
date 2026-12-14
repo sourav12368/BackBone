@@ -16,6 +16,8 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.reset_delivery` | worker with current lease | Acknowledge delivery or schedule retry | `reset.delivered`, `reset.failed` |
 | `core.password_reset` | email code and fresh TOTP | Change the password and revoke all sessions | `password.changed` |
 | `core.person_export` | active person's session | Download the person's current core data as JSON and CSV in a ZIP; secrets are excluded | audit only |
+| `core.consent_record` | self | Record purpose-specific consent with a validated source and timestamp | `consent.given` |
+| `core.consent_withdraw` | self | Withdraw the caller's active consent for a purpose | `consent.withdrawn` |
 | `core.regional_save` | `admin.settings` (All) | Updates company locale, time zone, currency and week start | `settings.changed` |
 | `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
