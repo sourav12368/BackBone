@@ -69,12 +69,40 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
                 '00000000-0000-0000-0000-000000000001',decode(repeat('01',40),'hex'),0);
-        INSERT INTO event (id,created_by,kind,subject,payload)
+        INSERT INTO password_reset
+            (id,created_by,person_id,code_digest,expires_at,outbox_enc,attempts,lease)
         VALUES
-            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','lead.created',
+            (gen_random_uuid(),'00000000-0000-7000-8000-000000000001',
+             '00000000-0000-0000-0000-000000000001',decode(repeat('ab',32),'hex'),
+             now()+interval '1 hour',NULL,1,NULL),
+            (gen_random_uuid(),'00000000-0000-7000-8000-000000000001',
+             '00000000-0000-0000-0000-000000000002',decode(repeat('cd',32),'hex'),
+             now()+interval '1 hour',convert_to('RESET_CIPHERTEXT_SENTINEL','UTF8'),3,
+             'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+        INSERT INTO event (id,created_at,created_by,kind,subject,payload)
+        VALUES
+            (gen_random_uuid(),now(),'00000000-0000-0000-0000-000000000001','lead.created',
              '00000000-0000-0000-0000-000000000002','{"email":"other-person@example.invalid"}'),
-            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','person.updated',
-             '00000000-0000-0000-0000-000000000001','{"secret":"not-for-export"}');
+            (gen_random_uuid(),now(),'00000000-0000-0000-0000-000000000001','person.updated',
+             '00000000-0000-0000-0000-000000000001','{"secret":"not-for-export"}'),
+            (gen_random_uuid(),now()+interval '1 second','00000000-0000-7000-8000-000000000001',
+             'password.requested','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '2 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.claimed','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '3 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.delivered','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '4 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.failed','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '5 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.expired','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '6 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.cleaned','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '7 seconds','00000000-0000-7000-8000-000000000001',
+             'password.changed','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '8 seconds','00000000-0000-7000-8000-000000000001',
+             'password.requested','00000000-0000-0000-0000-000000000002','{}'),
+            (gen_random_uuid(),now()+interval '9 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.claimed','00000000-0000-0000-0000-000000000002','{}');
         INSERT INTO audit_entry (id,created_by,actor,action,subject,before,after)
         VALUES
             (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
@@ -101,9 +129,28 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
     assert_eq!(data.sessions.len(), 1);
     assert!(data.credential.is_some());
     assert!(data.authenticator.is_some());
-    assert_eq!(data.events.len(), 2);
+    assert_eq!(data.events.len(), 9);
     assert_eq!(data.activity.len(), 2);
-    let exported = format!("{data:?}");
+    assert_eq!(data.password_resets.len(), 1);
+    assert_eq!(data.password_resets[0].request_status, "active");
+    assert_eq!(data.password_resets[0].delivery_status, "delivered");
+    assert_eq!(data.password_reset_history.len(), 7);
+    assert_eq!(
+        data.password_reset_history
+            .iter()
+            .map(|row| row.status.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "requested",
+            "delivery_claimed",
+            "delivered",
+            "delivery_failed",
+            "expired",
+            "cleaned",
+            "password_changed",
+        ]
+    );
+    let exported = serde_json::to_string(&data).unwrap();
     for secret in [
         "NEVER_EXPORT_PASSWORD_HASH",
         "not-for-export",
@@ -112,6 +159,15 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         "token_hash",
         "outbox_enc",
         "code_digest",
+        "lease",
+        "attempts",
+        "next_attempt",
+        "RESET_CIPHERTEXT_SENTINEL",
+        "RESET_CODE_SENTINEL",
+        "RESET_LEASE_SENTINEL",
+        &"ab".repeat(32),
+        &"cd".repeat(32),
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     ] {
         assert!(!exported.contains(secret), "export leaked {secret}");
     }
@@ -133,6 +189,28 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
         source: "web_form".to_owned(),
     };
     consent::record(&ctx, input).await.unwrap();
+    sqlx::query(
+        "INSERT INTO password_reset
+         (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+         VALUES ($1,$2,$3,decode(repeat('ef',32),'hex'),now()+interval '15 minutes',NULL)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(reset::SYSTEM)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO event (id,created_by,kind,subject)
+         VALUES
+         (gen_random_uuid(),'00000000-0000-7000-8000-000000000001','password.requested',
+          '00000000-0000-0000-0000-000000000001'),
+         (gen_random_uuid(),'00000000-0000-7000-8000-000000000001','reset.delivered',
+          '00000000-0000-0000-0000-000000000001')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         consent::record(
             &ctx,
@@ -150,6 +228,9 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
     assert_eq!(exported.consents[0].purpose, "whatsapp_marketing");
     assert_eq!(exported.consents[0].source, "web_form");
     assert!(exported.consents[0].withdrawn_at.is_none());
+    assert_eq!(exported.password_resets.len(), 1);
+    assert_eq!(exported.password_resets[0].delivery_status, "delivered");
+    assert_eq!(exported.password_reset_history.len(), 2);
 
     consent::withdraw(
         &ctx,
@@ -289,9 +370,13 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
                 '00000000-0000-0000-0000-000000000002','whatsapp_marketing','web_form');
         INSERT INTO event (id,created_by,kind,subject,payload,error)
-        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','lead.created',
-                '00000000-0000-0000-0000-000000000002',
-                '{"email":"target@example.invalid"}','target@example.invalid');
+        VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','lead.created',
+             '00000000-0000-0000-0000-000000000002',
+             '{"email":"target@example.invalid"}','target@example.invalid'),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','password.requested',
+             '00000000-0000-0000-0000-000000000002',
+             '{"reset_code":"NEVER_EXPORT_RESET_CODE"}','NEVER_EXPORT_RESET_ERROR');
         INSERT INTO audit_entry (id,created_by,actor,action,subject)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
                 '00000000-0000-0000-0000-000000000002','core.test',
@@ -398,6 +483,21 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     );
     assert_eq!(payload, "{}");
     assert!(error.is_none());
+    let (reset_creator, reset_subject, reset_payload, reset_error): (
+        Uuid,
+        Uuid,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT created_by,subject,payload::text,error
+         FROM event WHERE kind='password.requested'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((reset_creator, reset_subject), (reset::SYSTEM, reset::SYSTEM));
+    assert_eq!(reset_payload, "{}");
+    assert!(reset_error.is_none());
 
     let preserved_actor: Uuid =
         sqlx::query_scalar("SELECT actor FROM audit_entry WHERE action='core.test'")
