@@ -391,3 +391,49 @@ impl Action for Finish {
         ))
     }
 }
+
+
+/// Remove one expired or inactive reset request through the audited system action.
+pub async fn cleanup(pool: &PgPool) -> Result<(), ActionError> {
+    loop {
+        let removed = dispatch::<Cleanup>(pool, Authority::ResetSystem, Uuid::now_v7()).await?;
+        if !removed {
+            return Ok(());
+        }
+    }
+}
+
+struct Cleanup;
+impl Action for Cleanup {
+    const NAME: &'static str = "core.reset_cleanup";
+    const CAPABILITY: &'static str = "system";
+    const CHANGES_ACCESS: bool = false;
+    type Input = Uuid;
+    type Output = bool;
+
+    async fn authorize(access: &Access, _: &Uuid, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        if access.actor != SYSTEM {
+            return Err(ActionError::Denied);
+        }
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        _: &Access,
+        _: Uuid,
+        tx: &mut Tx<'_>,
+    ) -> Result<(bool, Vec<Event>), ActionError> {
+        let removed = sqlx::query_scalar::<_, Uuid>(
+            "DELETE FROM password_reset r USING person p
+             WHERE p.id=r.person_id
+               AND (r.expires_at<=clock_timestamp() OR p.status<>'active')
+             RETURNING r.person_id"
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(match removed {
+            Some(subject) => (true, vec![Event { kind: "reset.cleaned", subject }]),
+            None => (false, Vec::new()),
+        })
+    }
+}
