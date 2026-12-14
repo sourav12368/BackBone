@@ -15,3 +15,11 @@ allow = ["CC0-1.0"]
 [[licenses.exceptions]]
 name = "xxhash-rust"
 allow = ["BSL-1.0"]
+
+[[licenses.exceptions]]
+name = "quoted_printable"
+allow = ["0BSD"]
+
+[[licenses.exceptions]]
+name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]

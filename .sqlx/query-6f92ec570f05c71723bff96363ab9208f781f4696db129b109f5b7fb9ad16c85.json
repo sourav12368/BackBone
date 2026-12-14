@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE password_reset SET attempts=attempts+1,lease=$2,updated_at=now(),\n            next_attempt=clock_timestamp()+interval '60 seconds' WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6f92ec570f05c71723bff96363ab9208f781f4696db129b109f5b7fb9ad16c85"
+}

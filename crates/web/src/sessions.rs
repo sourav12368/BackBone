@@ -32,6 +32,8 @@ struct Auth {
     origin: String,
     key: Zeroizing<[u8; 32]>,
     limit: Mutex<Attempts>,
+    requests: Mutex<Attempts>,
+    confirmations: Mutex<Attempts>,
 }
 
 struct Attempts {
@@ -89,16 +91,26 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
     let mut salt = [0; 32];
     getrandom::fill(&mut salt).map_err(|_| invalid())?;
-    let limit = Mutex::new(Attempts {
-        key: salt,
-        window: VecDeque::new(),
-    });
+    let limit = || {
+        Mutex::new(Attempts {
+            key: salt,
+            window: VecDeque::new(),
+        })
+    };
     Ok(Router::new()
         .route("/api/plugins", get(menu).post(toggle))
         .route("/api/plugins/{id}", get(plugin))
         .route("/", get(screens::login))
         .route("/sign-in", get(screens::login).post(screens::authenticate))
         .route("/settings/region", get(screens::region).post(screens::save))
+        .route(
+            "/password-reset",
+            get(screens::forgot).post(screens::request_code),
+        )
+        .route(
+            "/password-reset/confirm",
+            get(screens::confirm).post(screens::change),
+        )
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Arc::new(Auth {
@@ -106,7 +118,9 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
             pool,
             origin,
             key,
-            limit,
+            limit: limit(),
+            requests: limit(),
+            confirmations: limit(),
         })))
 }
 

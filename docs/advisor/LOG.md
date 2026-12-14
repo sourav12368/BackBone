@@ -71,3 +71,19 @@
 **Gemini** Use company columns, require admin.settings with All on both paths and lock the company on writes. Validate in the database and application. Keep formatting reads separate, check Origin and verify a refusal writes nothing. Freeze currency changes once ledger data exists.
 
 **Decision** Follow [0021](../decisions/0021-regional-settings.md). Avoid sensitive data in events. Revisit the currency guard before adding financial records.
+
+## Q10 - 2026-12-14 - M1
+
+**Question** How should the system audit unauthenticated password requests and retry email delivery?
+
+**Gemini** Use a typed 128-bit code and encrypted outbox. Skip unknown addresses, pad response timing, attribute requests to the system and completion to the verified person. Require enrolled TOTP, supersede old codes, compare digests in constant time, claim with SKIP LOCKED, bound retries and clear ciphertext after delivery or expiry. Keep codes, addresses and IPs out of logs.
+
+**Decision** Follow [0022](../decisions/0022-password-reset.md). A system audit has a separate actor kind so it never impersonates the account holder.
+
+## Q11 - 2026-12-14 - M1
+
+**Question** Should the worker start with a TLS relay or provision encrypted SMTP credentials now?
+
+**Gemini** Use a private relay with verified implicit TLS. Fail closed without configuration, compile the sink only in tests and keep addresses and codes out of logs. Consider provider retention and hosting location.
+
+**Decision** Adopt the relay baseline in [0022](../decisions/0022-password-reset.md). Defer authenticated providers until the worker has separate credential provisioning.

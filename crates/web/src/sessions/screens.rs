@@ -30,6 +30,7 @@ pub(super) fn redirect_if_html(
 #[derive(Clone)]
 enum Page {
     Login(Option<&'static str>),
+    Reset(bool, bool),
     Region(Regional, bool),
     Error(&'static str),
 }
@@ -38,10 +39,11 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
     let t = |key: &str| kit.text(key).unwrap_or_default();
     let title = match page {
         Page::Login(_) => t("sign-in"),
+        Page::Reset(..) => t("reset-title"),
         Page::Region(..) => t("regional"),
         Page::Error(_) => t("unavailable"),
     };
-    let signed_in = !matches!(page, Page::Login(_));
+    let signed_in = matches!(page, Page::Region(..));
     let brand = kit.name.clone();
     let content=match page {
         Page::Login(error)=>view!{
@@ -60,6 +62,21 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
                 </label>
                 <button class="btn btn-primary w-full" type="submit">{t("sign-in")}</button>
             </form>
+            <a class="link link-primary" href="/password-reset">{t("forgot")}</a>
+        }.into_any(),
+        Page::Reset(confirm,failed)=>view!{
+            <p>{t(if confirm {"reset-info"} else {"reset-request"})}</p>
+            {failed.then(||view!{<p role="alert">{t("reset-error")}</p>})}
+            <form method="post" class="grid gap-5" action=if confirm {"/password-reset/confirm"} else {"/password-reset"}>
+                <label class="grid gap-2">{t("email")}<input class="input w-full" type="email" autocomplete="username" name="email" maxlength="254" required/></label>
+                {confirm.then(||view!{
+                    <label class="grid gap-2">{t("reset-code")}<input class="input w-full" name="code" autocomplete="off" maxlength="32" required/></label>
+                    <label class="grid gap-2">{t("authenticator-code")}<input class="input w-full" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required/></label>
+                    <label class="grid gap-2">{t("new-password")}<input class="input w-full" name="password" type="password" autocomplete="new-password" minlength="15" maxlength="256" required/></label>
+                })}
+                <button class="btn btn-primary" type="submit">{t(if confirm {"reset-title"} else {"reset-send"})}</button>
+            </form>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
         }.into_any(),
         Page::Region(current,saved)=>{
             let zones=settings::ZONES.iter().map(|&zone|view!{
@@ -236,6 +253,72 @@ pub(super) async fn save(
         .await;
     };
     settings_response(auth, headers, Some(input)).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct Address {
+    email: String,
+}
+#[derive(Deserialize)]
+pub(super) struct Change {
+    email: String,
+    code: String,
+    totp: String,
+    password: String,
+}
+
+pub(super) async fn forgot(State(auth): State<Arc<Auth>>) -> Response {
+    render(auth, Page::Reset(false, false), StatusCode::OK).await
+}
+pub(super) async fn confirm(State(auth): State<Arc<Auth>>) -> Response {
+    render(auth, Page::Reset(true, false), StatusCode::OK).await
+}
+pub(super) async fn request_code(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(input): Form<Address>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let allowed = auth
+        .requests
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &input.email);
+    if allowed && input.email.len() <= 254 {
+        let _ = actions::reset::request(&auth.pool, &auth.key, &input.email).await;
+    }
+    tokio::time::sleep_until(deadline).await;
+    Ok(axum::response::Redirect::to("/password-reset/confirm").into_response())
+}
+pub(super) async fn change(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(input): Form<Change>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let allowed = auth
+        .confirmations
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &input.email);
+    if allowed
+        && actions::reset::complete(
+            &auth.pool,
+            &auth.key,
+            &input.email,
+            Zeroizing::new(input.code),
+            Zeroizing::new(input.totp),
+            Zeroizing::new(input.password),
+        )
+        .await
+        .is_ok()
+    {
+        return Ok(axum::response::Redirect::to("/sign-in").into_response());
+    }
+    Ok(render(auth, Page::Reset(true, true), StatusCode::BAD_REQUEST).await)
 }
 #[cfg(test)]
 #[tokio::test]

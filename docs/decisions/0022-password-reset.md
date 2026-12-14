@@ -1,0 +1,23 @@
+# 0022: Deliver single-use password codes through the worker
+
+- Status: Proposed
+- Date: 2026-12-14
+- Proposed by Codex
+
+## Context
+
+Unauthenticated visitors can request a password change. Email links may be prefetched and request URLs may be logged. Delivery can fail after a request commits.
+
+## Decision
+
+Use a random 128-bit code entered with the enrolled authenticator. Store the digest and an encrypted delivery payload for at most 15 minutes. Supersede previous codes. Attribute requests and delivery actions to the system using a reserved creator UUID and a system discriminator with no person foreign key. Attribute completion to the verified person.
+
+Claim delivery under a short lease with bounded retries. Clear ciphertext after successful delivery or expiry. Change the password, consume the code and authenticator step, revoke sessions and audit in one transaction.
+
+## Consequences
+
+Unknown addresses receive the same public response without creating records. Audit readers must account for system actions. The worker alone receives SMTP configuration. A mail provider may see duplicate delivery after a crash, but each code works at most once.
+
+## Relay configuration
+
+Set both SMTP_RELAY (a private relay hostname) and SMTP_FROM (a sender mailbox). The relay must restrict access to this deployment and accept implicit TLS on port 465 with a trusted certificate for the hostname. Review provider location and retention before use. The worker has no SMTP login or plaintext fallback. Missing configuration disables delivery. Partial or malformed configuration prevents startup. Only tests use a sink.

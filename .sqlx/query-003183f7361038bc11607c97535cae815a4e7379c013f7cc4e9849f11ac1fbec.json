@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE password_reset SET lease=NULL,updated_at=now(),\n            outbox_enc=CASE WHEN $2 OR attempts>=5 THEN NULL ELSE outbox_enc END,\n            next_attempt=clock_timestamp()+interval '10 seconds'*power(2,attempts)\n            WHERE lease=$1 RETURNING person_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "password_reset",
+            "name": "person_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "003183f7361038bc11607c97535cae815a4e7379c013f7cc4e9849f11ac1fbec"
+}
