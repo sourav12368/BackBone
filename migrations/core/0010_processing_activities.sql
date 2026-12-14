@@ -35,5 +35,3 @@ CREATE TABLE processing_activity (
     UNIQUE (company_id, data_type),
     CHECK ((transfer_details IS NULL) = (transfer_safeguards IS NULL))
 );
-
-CREATE INDEX processing_activity_company ON processing_activity (company_id, data_type);
