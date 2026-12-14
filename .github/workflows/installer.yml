@@ -1,0 +1,32 @@
+name: Install twice
+on:
+  pull_request:
+    paths:
+      - 'deploy/install.sh'
+      - 'deploy/production.yml'
+      - 'deploy/start.sh'
+      - 'scripts/check-vps.sh'
+      - 'scripts/check-install.py'
+      - '.github/workflows/installer.yml'
+permissions:
+  contents: read
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the installer and its dependencies from this checkout
+        run: |
+          set -eu
+          for file in backup.sh recovery.Dockerfile Caddyfile proxy.Dockerfile credentials.py; do
+            test -s "deploy/$file"
+          done
+          sudo apt-get update -qq
+          sudo apt-get install -y age cron
+          sudo systemctl start cron
+          docker pull postgres:17-bookworm
+          docker build -t install-recovery:local - < deploy/recovery.Dockerfile
+          docker build -t install-edge:local - < deploy/proxy.Dockerfile
+          docker build -t install-app:local -f deploy/Dockerfile .
+      - run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" scripts/check-vps.sh
