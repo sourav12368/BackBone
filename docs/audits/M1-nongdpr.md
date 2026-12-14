@@ -102,3 +102,16 @@ Hardening for M10: F-01, F-04, F-05, F-19, F-20, F-21 and the headers noted abov
 - Decision records 0016 to 0022 are still "Proposed" although the code follows them. Accept or amend them. 0018 should be amended to state plainly that superadmin overrides an explicit refusal.
 - The duplicate decision number 0023 is resolved on `main`: audit references became 0027. PR #41 still carries 0023 for reset-export retention and is not merged.
 - This audit covers M1 acceptance only. Production go-live work (installer, backups and restore, TLS and trusted proxy, secrets, monitoring, signed releases and rollback) is tracked separately and does not count towards M1.
+
+## Status after the follow-up PRs
+
+Closed by tests (main at `3b782a5`): F-06 (plugin toggle, settings screen and admin export refused for a person without the capability, with nothing changed; signed-out requests refused), F-07 (a test fails if anything but `dispatch` can write an audit entry), F-12 (a missing label fails debug and test builds; every page renders with every key; the regional form shows non-default settings), F-17 (bad reset requests change nothing, concurrent redemption succeeds once, known and unknown addresses look the same, requests are throttled), F-20 (a supplied cookie is never adopted) and F-21 (every state-changing route refuses a missing, foreign, `null` or duplicate origin). The tests are in `crates/web/src/http_tests.rs` and `crates/core/src/actions/`.
+
+Still open, with an owner:
+- F-18 (a visitor can replace someone's pending reset code): needs a decision on the mitigation before public deployment.
+- F-02, F-01, F-04, F-19 (limits behind a proxy and across restarts or replicas): belong with the production hardening work, not M1 tests.
+- F-03, F-08, F-11: M2 design. F-05, F-13, F-14, F-10, F-15, F-16: Low, M10.
+- F-09 stays a standing rule: the first plugin with a route or action ships with a switched-off test.
+- ADRs 0016 to 0022 are still "Proposed" and need accepting or amending.
+
+M1 sign-off is not given by this document.
