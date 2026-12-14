@@ -111,6 +111,7 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
             "/password-reset/confirm",
             get(screens::confirm).post(screens::change),
         )
+        .route("/gdpr/export", get(download_export))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Arc::new(Auth {
@@ -325,4 +326,292 @@ mod tests {
         );
         assert_eq!(token(&headers), Err(StatusCode::BAD_REQUEST));
     }
+}
+
+
+fn csv_row(fields: &[String]) -> String {
+    let mut row = fields
+        .iter()
+        .map(|field| format!("\"{}\"", field.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+    row.push_str("\r\n");
+    row
+}
+
+fn csv_file(headers: &[&str], rows: Vec<Vec<String>>) -> Vec<u8> {
+    let mut output = csv_row(&headers.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>());
+    for row in rows {
+        output.push_str(&csv_row(&row));
+    }
+    output.into_bytes()
+}
+
+fn push_u16(output: &mut Vec<u8>, value: u16) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(output: &mut Vec<u8>, value: u32) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Build a standards-compliant ZIP using the store method; exports are intentionally small.
+fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
+    if files.len() > u16::MAX as usize {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let mut output = Vec::new();
+    let mut directory = Vec::new();
+    for (name, data) in files {
+        let name = name.as_bytes();
+        let name_len =
+            u16::try_from(name.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let size =
+            u32::try_from(data.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let offset =
+            u32::try_from(output.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let crc = crc32fast::hash(&data);
+
+        push_u32(&mut output, 0x0403_4b50);
+        push_u16(&mut output, 20);
+        push_u16(&mut output, 0);
+        push_u16(&mut output, 0);
+        push_u16(&mut output, 0);
+        push_u16(&mut output, 0x0021);
+        push_u32(&mut output, crc);
+        push_u32(&mut output, size);
+        push_u32(&mut output, size);
+        push_u16(&mut output, name_len);
+        push_u16(&mut output, 0);
+        output.extend_from_slice(name);
+        output.extend_from_slice(&data);
+
+        push_u32(&mut directory, 0x0201_4b50);
+        push_u16(&mut directory, 20);
+        push_u16(&mut directory, 20);
+        push_u16(&mut directory, 0);
+        push_u16(&mut directory, 0);
+        push_u16(&mut directory, 0);
+        push_u16(&mut directory, 0x0021);
+        push_u32(&mut directory, crc);
+        push_u32(&mut directory, size);
+        push_u32(&mut directory, size);
+        push_u16(&mut directory, name_len);
+        push_u16(&mut directory, 0);
+        push_u16(&mut directory, 0);
+        push_u16(&mut directory, 0);
+        push_u16(&mut directory, 0);
+        push_u32(&mut directory, 0);
+        push_u32(&mut directory, offset);
+        directory.extend_from_slice(name);
+    }
+
+    let directory_offset =
+        u32::try_from(output.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let directory_size =
+        u32::try_from(directory.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let entries = u16::try_from(directory
+        .windows(4)
+        .filter(|signature| *signature == [0x50, 0x4b, 0x01, 0x02])
+        .count())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    output.extend_from_slice(&directory);
+    push_u32(&mut output, 0x0605_4b50);
+    push_u16(&mut output, 0);
+    push_u16(&mut output, 0);
+    push_u16(&mut output, entries);
+    push_u16(&mut output, entries);
+    push_u32(&mut output, directory_size);
+    push_u32(&mut output, directory_offset);
+    push_u16(&mut output, 0);
+    Ok(output)
+}
+
+async fn download_export(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let hash = session_hash(&headers)?;
+    let data = actions::gdpr::export(&Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    })
+    .await
+    .map_err(plugin_failure)?;
+    let json = serde_json::to_vec_pretty(&data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let person = &data.person;
+    let credential_rows = data
+        .credential
+        .iter()
+        .map(|row| vec![row.created_at.clone(), row.password_updated_at.clone()])
+        .collect();
+    let authenticator_rows = data
+        .authenticator
+        .iter()
+        .map(|row| vec![row.enrolled_at.clone(), row.updated_at.clone()])
+        .collect();
+    let files = vec![
+        ("personal-data.json", json),
+        (
+            "person.csv",
+            csv_file(
+                &["id", "name", "email", "status", "locale", "created_at", "updated_at"],
+                vec![vec![
+                    person.id.clone(),
+                    person.name.clone(),
+                    person.email.clone(),
+                    person.status.clone(),
+                    person.locale.clone().unwrap_or_default(),
+                    person.created_at.clone(),
+                    person.updated_at.clone(),
+                ]],
+            ),
+        ),
+        (
+            "company.csv",
+            csv_file(
+                &["id", "name", "country", "locale", "timezone", "currency", "week_start"],
+                vec![vec![
+                    data.company.id.clone(),
+                    data.company.name.clone(),
+                    data.company.country.clone(),
+                    data.company.locale.clone(),
+                    data.company.timezone.clone(),
+                    data.company.currency.clone(),
+                    data.company.week_start.clone(),
+                ]],
+            ),
+        ),
+        (
+            "credentials.csv",
+            csv_file(&["created_at", "password_updated_at"], credential_rows),
+        ),
+        (
+            "authenticator.csv",
+            csv_file(&["enrolled_at", "updated_at"], authenticator_rows),
+        ),
+        (
+            "roles.csv",
+            csv_file(
+                &["role_id", "role_name", "superadmin", "joined_at"],
+                data.roles
+                    .iter()
+                    .map(|row| vec![
+                        row.role_id.clone(),
+                        row.role_name.clone(),
+                        row.superadmin.clone(),
+                        row.joined_at.clone(),
+                    ])
+                    .collect(),
+            ),
+        ),
+        (
+            "teams.csv",
+            csv_file(
+                &["team_id", "team_name", "relationship", "archived", "joined_at"],
+                data.teams
+                    .iter()
+                    .map(|row| vec![
+                        row.team_id.clone(),
+                        row.team_name.clone(),
+                        row.relationship.clone(),
+                        row.archived.clone(),
+                        row.joined_at.clone(),
+                    ])
+                    .collect(),
+            ),
+        ),
+        (
+            "groups.csv",
+            csv_file(
+                &["group_id", "group_name", "joined_at"],
+                data.groups
+                    .iter()
+                    .map(|row| vec![
+                        row.group_id.clone(),
+                        row.group_name.clone(),
+                        row.joined_at.clone(),
+                    ])
+                    .collect(),
+            ),
+        ),
+        (
+            "permissions.csv",
+            csv_file(
+                &["source_kind", "source_name", "capability", "scope", "granted_at"],
+                data.permissions
+                    .iter()
+                    .map(|row| vec![
+                        row.source_kind.clone(),
+                        row.source_name.clone(),
+                        row.capability.clone(),
+                        row.scope.clone(),
+                        row.granted_at.clone(),
+                    ])
+                    .collect(),
+            ),
+        ),
+        (
+            "sessions.csv",
+            csv_file(
+                &["created_at", "expires_at", "active"],
+                data.sessions
+                    .iter()
+                    .map(|row| vec![
+                        row.created_at.clone(),
+                        row.expires_at.clone(),
+                        row.active.clone(),
+                    ])
+                    .collect(),
+            ),
+        ),
+        (
+            "events.csv",
+            csv_file(
+                &["id", "kind", "occurred_at", "processed_at", "attempts", "relationship"],
+                data.events
+                    .iter()
+                    .map(|row| vec![
+                        row.id.clone(),
+                        row.kind.clone(),
+                        row.occurred_at.clone(),
+                        row.processed_at.clone().unwrap_or_default(),
+                        row.attempts.clone(),
+                        row.relationship.clone(),
+                    ])
+                    .collect(),
+            ),
+        ),
+        (
+            "activity.csv",
+            csv_file(
+                &["id", "action", "actor_kind", "occurred_at", "relationship"],
+                data.activity
+                    .iter()
+                    .map(|row| vec![
+                        row.id.clone(),
+                        row.action.clone(),
+                        row.actor_kind.clone(),
+                        row.occurred_at.clone(),
+                        row.relationship.clone(),
+                    ])
+                    .collect(),
+            ),
+        ),
+    ];
+    let archive = zip_store(files)?;
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+        (
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"personal-data-export.zip\""),
+        ),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    Ok((headers, archive).into_response())
 }
