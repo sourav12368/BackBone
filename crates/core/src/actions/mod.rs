@@ -3,6 +3,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 mod deactivate;
+pub mod install;
 pub use deactivate::Deactivate;
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -55,7 +56,7 @@ pub trait Action {
     const NAME: &'static str;
     const CAPABILITY: &'static str;
     const CHANGES_ACCESS: bool;
-    type Input: DeserializeOwned + Validate;
+    type Input: Validate;
     type Output: Serialize;
 
     fn authorize(
@@ -70,7 +71,7 @@ pub trait Action {
     ) -> impl Future<Output = Result<(Self::Output, Vec<Event>), ActionError>> + Send;
 }
 
-async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, ActionError> {
+async fn lock<A: Action>(tx: &mut Tx<'_>) -> Result<(), ActionError> {
     // The next statement must see changes committed while we waited for the lock.
     sqlx::query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut **tx)
@@ -84,6 +85,10 @@ async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, Act
             .fetch_one(&mut **tx)
             .await?;
     }
+    Ok(())
+}
+
+async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, ActionError> {
     let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
     if plugin != "core"
         && !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = $1", plugin)
@@ -122,10 +127,34 @@ async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, Act
     })
 }
 
-pub async fn run<A: Action>(ctx: &Ctx<'_>, input: A::Input) -> Result<A::Output, ActionError> {
-    let mut tx = ctx.pool.begin().await?;
+pub async fn run<A: Action>(ctx: &Ctx<'_>, input: A::Input) -> Result<A::Output, ActionError>
+where
+    A::Input: DeserializeOwned,
+{
+    dispatch::<A>(ctx.pool, Authority::Session(ctx), input).await
+}
+
+enum Authority<'a> {
+    Session(&'a Ctx<'a>),
+    Install(Uuid),
+}
+
+async fn dispatch<A: Action>(
+    pool: &PgPool,
+    authority: Authority<'_>,
+    input: A::Input,
+) -> Result<A::Output, ActionError> {
+    let mut tx = pool.begin().await?;
     input.validate()?;
-    let mut actor = access::<A>(ctx, &mut tx).await?;
+    lock::<A>(&mut tx).await?;
+    let mut actor = match authority {
+        Authority::Session(ctx) => access::<A>(ctx, &mut tx).await?,
+        Authority::Install(actor) if A::NAME == install::NAME => Access {
+            actor,
+            scope: Scope::All,
+        },
+        Authority::Install(_) => return Err(ActionError::Denied),
+    };
     actor.scope = A::authorize(&actor, &input, &mut tx).await?;
     let (output, events) = A::execute(&actor, input, &mut tx).await?;
     let subject = events.first().map_or(actor.actor, |e| e.subject);
