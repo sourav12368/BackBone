@@ -2,16 +2,16 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+pub mod consent;
 mod deactivate;
 pub mod erase;
-pub use erase::Erase;
-pub mod consent;
 pub mod gdpr;
 pub mod install;
 pub mod plugins;
 pub mod reset;
 pub mod sessions;
 pub use deactivate::Deactivate;
+pub use erase::Erase;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
