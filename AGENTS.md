@@ -76,7 +76,7 @@ Never put docs, plans, reports, prompts, agent notes, task lists, audit output o
 | `docs/advisor/LOG.md` | Numbered architecture questions, advice and decisions. No transcripts or sensitive data |
 | `docs/design/` | Design-phase material: prototypes, data model, permission grid, screen specs |
 | `docs/plugins/<plugin>.md` | One deeper spec per plugin, when `PLUGINS.md` is not enough |
-| `docs/assets/` | Images used by docs and the README, such as the Backbone logo (`svg`, `png`, `webp`). Client logos go in `brand/` |
+| `docs/assets/` | Images used by docs and the README, such as the Backbone logo and the intro video (`svg`, `png`, `webp`, `jpg`, `mp4`; keep each file under 5 MB, see [decision 0028](docs/decisions/0028-intro-video-in-repo.md)). Client logos go in `brand/` |
 
 ### Code (planned)
 

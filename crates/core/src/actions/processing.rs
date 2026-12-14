@@ -205,6 +205,7 @@ struct Save;
 impl Action for Save {
     const NAME: &'static str = "core.processing_activity_save";
     const CAPABILITY: &'static str = "admin.settings";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = ProcessingActivityInput;
     type Output = ();
@@ -412,9 +413,11 @@ pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<ProcessingActivity>, ActionError>
                 updated_at::text AS updated_at
          FROM processing_activity
          WHERE company_id=$1
-         ORDER BY data_type",
+         ORDER BY data_type
+         LIMIT $2",
     )
     .bind(company_id)
+    .bind(REGISTER_ROW_CAP as i64 + 1)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -445,10 +448,6 @@ pub async fn history(
     Ok(revisions)
 }
 
-fn csv_field(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
-}
-
 fn csv_for(activities: Vec<ProcessingActivity>) -> String {
     let headers = [
         "data_type",
@@ -476,12 +475,7 @@ fn csv_for(activities: Vec<ProcessingActivity>) -> String {
         "reviewed_at",
         "next_review_at",
     ];
-    let mut output = headers
-        .iter()
-        .map(|field| csv_field(field))
-        .collect::<Vec<_>>()
-        .join(",");
-    output.push_str("\r\n");
+    let mut output = crate::csv::row(headers);
     for item in activities {
         let fields = [
             item.data_type,
@@ -509,14 +503,7 @@ fn csv_for(activities: Vec<ProcessingActivity>) -> String {
             item.reviewed_at.unwrap_or_default(),
             item.next_review_at,
         ];
-        output.push_str(
-            &fields
-                .iter()
-                .map(|field| csv_field(field))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        output.push_str("\r\n");
+        output.push_str(&crate::csv::row(fields));
     }
     output
 }
@@ -540,6 +527,7 @@ struct Export;
 impl Action for Export {
     const NAME: &'static str = "core.processing_activity_export";
     const CAPABILITY: &'static str = "admin.settings";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = ExportInput;
     type Output = ();
@@ -564,8 +552,15 @@ impl Action for Export {
     }
 }
 
+/// The most activities one register export may hold; a larger register is
+/// refused rather than cut, so the file never looks complete when it is not.
+pub const REGISTER_ROW_CAP: usize = 5_000;
+
 pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
     let activities = list(ctx).await?;
+    if activities.len() > REGISTER_ROW_CAP {
+        return Err(ActionError::TooLarge);
+    }
     let row_count = i32::try_from(activities.len()).map_err(|_| ActionError::Invalid)?;
     run::<Export>(ctx, ExportInput { row_count }).await?;
     Ok(csv_for(activities))
