@@ -424,10 +424,15 @@ impl Action for Cleanup {
         tx: &mut Tx<'_>,
     ) -> Result<(bool, Vec<Event>), ActionError> {
         let removed = sqlx::query_scalar::<_, Uuid>(
-            "DELETE FROM password_reset r USING person p
-             WHERE p.id=r.person_id
-               AND (r.expires_at<=clock_timestamp() OR p.status<>'active')
-             RETURNING r.person_id"
+            "DELETE FROM password_reset
+             WHERE id = (
+                 SELECT r.id FROM password_reset r
+                 JOIN person p ON p.id=r.person_id
+                 WHERE r.expires_at<=clock_timestamp() OR p.status<>'active'
+                 ORDER BY r.expires_at
+                 LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+             )
+             RETURNING person_id"
         )
         .fetch_optional(&mut **tx)
         .await?;
