@@ -739,7 +739,7 @@ mod export_tests {
         );
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
-            "\"name\"\r\n'\"=HYPERLINK(\"\"http://example.invalid\"\")\"\r\n"
+            "\"name\"\r\n\"'=HYPERLINK(\"\"http://example.invalid\"\")\"\r\n"
         );
     }
 }
