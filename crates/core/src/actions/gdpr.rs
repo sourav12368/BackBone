@@ -28,7 +28,7 @@ pub struct Person {
     pub updated_at: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct Company {
     pub id: String,
     pub name: String,
@@ -39,19 +39,19 @@ pub struct Company {
     pub week_start: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct CredentialMetadata {
     pub created_at: String,
     pub password_updated_at: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct AuthenticatorMetadata {
     pub enrolled_at: String,
     pub updated_at: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct RoleMembership {
     pub role_id: String,
     pub role_name: String,
@@ -59,7 +59,7 @@ pub struct RoleMembership {
     pub joined_at: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct TeamMembership {
     pub team_id: String,
     pub team_name: String,
@@ -68,14 +68,14 @@ pub struct TeamMembership {
     pub joined_at: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct GroupMembership {
     pub group_id: String,
     pub group_name: String,
     pub joined_at: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct Permission {
     pub source_kind: String,
     pub source_name: String,
@@ -84,14 +84,14 @@ pub struct Permission {
     pub granted_at: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct SessionMetadata {
     pub created_at: String,
     pub expires_at: String,
     pub active: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct EventMetadata {
     pub id: String,
     pub kind: String,
@@ -101,7 +101,7 @@ pub struct EventMetadata {
     pub relationship: String,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct ActivityMetadata {
     pub id: String,
     pub action: String,
