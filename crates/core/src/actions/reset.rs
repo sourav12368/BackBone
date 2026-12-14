@@ -392,7 +392,6 @@ impl Action for Finish {
     }
 }
 
-
 /// Remove one expired or inactive reset request through the audited system action.
 pub async fn cleanup(pool: &PgPool) -> Result<(), ActionError> {
     loop {
@@ -432,12 +431,18 @@ impl Action for Cleanup {
                  ORDER BY r.expires_at
                  LIMIT 1 FOR UPDATE OF r SKIP LOCKED
              )
-             RETURNING person_id"
+             RETURNING person_id",
         )
         .fetch_optional(&mut **tx)
         .await?;
         Ok(match removed {
-            Some(subject) => (true, vec![Event { kind: "reset.cleaned", subject }]),
+            Some(subject) => (
+                true,
+                vec![Event {
+                    kind: "reset.cleaned",
+                    subject,
+                }],
+            ),
             None => (false, Vec::new()),
         })
     }
