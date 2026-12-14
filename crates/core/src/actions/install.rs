@@ -331,4 +331,46 @@ mod tests {
             .fetch_one(&pool).await.unwrap();
         assert_eq!(rows, (0, 0, 0, 0, 0, 0));
     }
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn sign_in_replay_and_sign_out(pool: PgPool) {
+        use crate::actions::sessions::{digest, sign_in, sign_out};
+        let (actor, mut input, password, secret) = prepared();
+        input.step = 0;
+        dispatch::<Install>(&pool, Authority::Install(actor), input)
+            .await
+            .unwrap();
+        let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, secret.to_vec()).unwrap();
+        let email = "owner@example.invalid";
+        let key = [23; 32];
+        let login = |code| sign_in(&pool, &key, email, password.clone(), Zeroizing::new(code));
+        let token = loop {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let code = totp.generate(now);
+            let result = login(code.clone()).await;
+            if result.is_err()
+                && SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    / 30
+                    != now / 30
+            {
+                continue;
+            }
+            assert!(matches!(login(code).await, Err(ActionError::Denied)));
+            break result.unwrap();
+        };
+        let hash: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM session")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(hash == digest(&token).unwrap());
+        sign_out(&pool, &token).await.unwrap();
+        assert_eq!(sign_out(&pool, &token).await, Err(ActionError::Denied));
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM session),(SELECT count(*) FROM event),(SELECT count(*) FROM audit_entry)").fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (0, 3, 3));
+    }
 }

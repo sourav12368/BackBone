@@ -2,20 +2,21 @@
 
 import base64
 import hmac
+import http.client
 import os
 import pty
 import re
 import secrets
 import select
 import time
+from urllib.parse import urlencode
 
 if os.environ.get("GITHUB_ACTIONS") != "true":
     raise SystemExit("Requires the disposable CI database")
 
 pid, terminal = pty.fork()
 if pid == 0:
-    os.environ["FIELD_KEY"] = secrets.token_hex(32)
-    os.execvp("docker", ["docker", "compose", "run", "--rm", "-e", "FIELD_KEY",
+    os.execvp("docker", ["docker", "compose", "run", "--rm",
                          "migrate", "install"])
 
 password = secrets.token_hex(20).encode()
@@ -58,11 +59,53 @@ screen = wait_for(b"six-digit code")
 seed = base64.b32decode(re.search(rb"\b[A-Z2-7]{32}\b", screen)[0])
 if time.time() % 30 > 27:
     time.sleep(3)
+def code(step):
+    digest = hmac.digest(seed, step.to_bytes(8, "big"), "sha1")
+    offset = digest[-1] & 15
+    number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+    return f"{number % 1_000_000:06d}".encode()
+
+
 step = int(time.time()) // 30
-digest = hmac.digest(seed, step.to_bytes(8, "big"), "sha1")
-offset = digest[-1] & 15
-number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
-answer(f"{number % 1_000_000:06d}".encode())
+answer(code(step))
 wait_for(b"owner account is ready")
 if os.waitpid(pid, 0)[1] != 0:
     raise RuntimeError("Setup failed")
+
+
+def post(path, expected, body="", cookie=None, origin="http://localhost:8080"):
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if origin:
+        headers["Origin"] = origin
+    if cookie:
+        headers["Cookie"] = cookie
+    conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
+    conn.request("POST", path, body, headers)
+    response = conn.getresponse()
+    response.read()
+    conn.close()
+    if response.status != expected:
+        raise RuntimeError(f"{path} expected {expected}, got {response.status}")
+    return response.getheader("Set-Cookie", "")
+
+
+def form(counter):
+    return urlencode({"email": "owner@example.invalid", "password": password,
+                      "code": code(counter)})
+
+
+post("/sign-in", 403, form(step), origin=None)
+post("/sign-in", 403, form(step), origin="https://other.invalid")
+post("/sign-in", 401, form(step))
+time.sleep(max(0, (step + 1) * 30 + 1 - time.time()))
+body = form(int(time.time()) // 30)
+header = post("/sign-in", 204, body)
+cookie, *attributes = header.split("; ")
+if not re.fullmatch(r"__Host-session=[0-9a-f]{64}", cookie) or set(attributes) != {
+        "Secure", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=28800"}:
+    raise RuntimeError("Invalid session cookie")
+post("/sign-in", 401, body)
+post("/sign-out", 403, cookie=cookie, origin=None)
+if "Max-Age=0" not in post("/sign-out", 204, cookie=cookie):
+    raise RuntimeError("Session cookie not cleared")
+post("/sign-out", 401, cookie=cookie)

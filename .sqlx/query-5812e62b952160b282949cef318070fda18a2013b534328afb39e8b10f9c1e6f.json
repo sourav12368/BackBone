@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)\n            VALUES ($1,$2,$2,$3,clock_timestamp()+interval '8 hours')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5812e62b952160b282949cef318070fda18a2013b534328afb39e8b10f9c1e6f"
+}

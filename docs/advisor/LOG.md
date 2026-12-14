@@ -23,3 +23,19 @@
 **Gemini** Use an interactive terminal, private capability and non-deserialisable input. Bind encrypted seed data to the owner UUID and field purpose, track the last accepted step and hash recovery codes. Protect terminal history, clear secret buffers and exclude personal data and secrets from audit.
 
 **Decision** Use the terminal and private setup path in [0015](../decisions/0015-owner-enrolment.md). Defer recovery codes until the recovery workflow defines verification and revocation.
+
+## Q4 - 2026-12-14 - M1
+
+**Question** Should sign-in hold locks during password hashing? Should sign-out block all writes?
+
+**Gemini** Bound blocking Argon2id work with a semaphore outside the pool, including dummy verification for unknown users. Recheck the active person, hash and encrypted seed with a person row lock and advance the step atomically. Share the advisory lock and lock the session row for ordinary writes so sign-out can delete just that session. Rate limit attempts, omit IPs and use Secure, HttpOnly, host-only cookies with SameSite=Lax.
+
+**Decision** Adopt the concurrency model and use SameSite=Strict as required by SECURITY.md. See [0016](../decisions/0016-session-locks.md).
+
+## Q5 - 2026-12-14 - M1
+
+**Question** Should the single-process service throttle sign-in using persistent rows or bounded in-memory counters?
+
+**Gemini** Keep counters in memory. Add an ephemeral keyed client address digest to account and global limits, evict expired entries and reject missing origins.
+
+**Decision** Use the direct peer and exact configured Origin. See [0017](../decisions/0017-login-limits.md).

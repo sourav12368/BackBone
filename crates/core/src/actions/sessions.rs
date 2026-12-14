@@ -1,0 +1,205 @@
+use super::*;
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore},
+};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use totp_rs::{Algorithm, TOTP};
+use zeroize::Zeroizing;
+
+static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+
+struct Proof {
+    hash: Zeroizing<String>,
+    seed: Vec<u8>,
+    step: i64,
+    digest: [u8; 32],
+}
+
+pub fn digest(token: &str) -> Result<[u8; 32], ActionError> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(token, bytes.as_mut()).map_err(|_| ActionError::Denied)?;
+    Ok(Sha256::digest(bytes.as_slice()).into())
+}
+
+pub async fn sign_in(
+    pool: &PgPool,
+    key: &[u8; 32],
+    email: &str,
+    password: Zeroizing<String>,
+    code: Zeroizing<String>,
+) -> Result<Zeroizing<String>, ActionError> {
+    if email.len() > 254 || password.len() > 1024 || code.len() != 6 {
+        return Err(ActionError::Denied);
+    }
+    let permit = HASH_SLOTS.try_acquire().map_err(|_| ActionError::Denied)?;
+    let row = sqlx::query!(
+        "SELECT p.id,c.password_hash,t.seed_enc FROM person p
+        JOIN credential c ON c.person_id=p.id JOIN totp t ON t.person_id=p.id
+        WHERE lower(p.email)=lower($1) AND p.status='active'",
+        email.trim()
+    )
+    .fetch_optional(pool)
+    .await?;
+    let (actor, hash, seed) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Some(row) = row else {
+            let _ = Argon2::default()
+                .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng));
+            return Err(ActionError::Denied);
+        };
+        let hash = Zeroizing::new(row.password_hash);
+        let parsed = PasswordHash::new(&hash).map_err(|_| ActionError::Denied)?;
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .map_err(|_| ActionError::Denied)?;
+        Ok((row.id, hash, row.seed_enc))
+    })
+    .await
+    .map_err(|_| ActionError::Storage)??;
+    let (nonce, encrypted) = seed.split_at_checked(24).ok_or(ActionError::Denied)?;
+    let secret = XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: encrypted,
+                aad: format!("totp.seed:{actor}").as_bytes(),
+            },
+        )
+        .map_err(|_| ActionError::Denied)?;
+    let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, secret).map_err(|_| ActionError::Denied)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ActionError::Storage)?
+        .as_secs();
+    if !totp.check(&code, now) {
+        return Err(ActionError::Denied);
+    }
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(bytes.as_mut());
+    let token = Zeroizing::new(hex::encode(bytes.as_slice()));
+    let input = Proof {
+        hash,
+        seed,
+        step: (now / 30) as i64,
+        digest: digest(&token)?,
+    };
+    dispatch::<SignIn>(pool, Authority::Credentials(actor), input).await?;
+    Ok(token)
+}
+
+impl Validate for Proof {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.step <= 0 {
+            return Err(ActionError::Denied);
+        }
+        Ok(())
+    }
+}
+
+struct SignIn;
+impl Action for SignIn {
+    const NAME: &'static str = "core.sign_in";
+    const CAPABILITY: &'static str = "public";
+    const CHANGES_ACCESS: bool = false;
+    type Input = Proof;
+    type Output = ();
+
+    async fn authorize(
+        access: &Access,
+        input: &Proof,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        sqlx::query_scalar!(
+            "SELECT p.id FROM person p JOIN credential c ON p.id=c.person_id
+            JOIN totp t ON t.person_id=p.id WHERE p.id=$1 AND p.status='active'
+            AND c.password_hash=$2 AND t.seed_enc=$3 FOR UPDATE OF p",
+            access.actor,
+            input.hash.as_str(),
+            &input.seed
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: Proof,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let actor = access.actor;
+        let changed=sqlx::query!("UPDATE totp SET last_totp_step=$2,updated_at=now()
+            WHERE person_id=$1 AND last_totp_step<$2 AND $2=floor(extract(epoch FROM clock_timestamp())/30)::bigint",
+            actor,input.step).execute(&mut **tx).await?;
+        if changed.rows_affected() != 1 {
+            return Err(ActionError::Denied);
+        }
+        let id = Uuid::now_v7();
+        sqlx::query!(
+            "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+            VALUES ($1,$2,$2,$3,clock_timestamp()+interval '8 hours')",
+            id,
+            actor,
+            &input.digest[..]
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "session.started",
+                subject: id,
+            }],
+        ))
+    }
+}
+
+struct Revoke([u8; 32]);
+impl Validate for Revoke {
+    fn validate(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
+pub async fn sign_out(pool: &PgPool, token: &str) -> Result<(), ActionError> {
+    let hash = digest(token)?;
+    dispatch::<SignOut>(pool, Authority::Revoke(&hash), Revoke(hash)).await
+}
+
+struct SignOut;
+impl Action for SignOut {
+    const NAME: &'static str = "core.sign_out";
+    const CAPABILITY: &'static str = "self";
+    const CHANGES_ACCESS: bool = false;
+    type Input = Revoke;
+    type Output = ();
+    async fn authorize(access: &Access, _: &Revoke, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        Ok(access.scope)
+    }
+    async fn execute(
+        access: &Access,
+        input: Revoke,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let id = sqlx::query_scalar!(
+            "DELETE FROM session WHERE person_id=$1 AND token_hash=$2 RETURNING id",
+            access.actor,
+            &input.0[..]
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "session.ended",
+                subject: id,
+            }],
+        ))
+    }
+}

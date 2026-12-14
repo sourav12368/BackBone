@@ -9,6 +9,9 @@ GRANT SELECT (id) ON company TO app;
 GRANT SELECT ON person, session, role, person_role, role_grant, plugin_state TO app;
 GRANT UPDATE (status, updated_at) ON person TO app;
 GRANT DELETE ON session TO app;
+GRANT INSERT, UPDATE (updated_at) ON session TO app;
+GRANT SELECT (person_id, password_hash) ON credential TO app;
+GRANT SELECT (person_id, seed_enc, last_totp_step), UPDATE (last_totp_step, updated_at) ON totp TO app;
 GRANT INSERT ON event, audit_entry TO app;
 SQL
 )

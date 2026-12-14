@@ -22,6 +22,7 @@ services:
     command: ["migrate"]
     environment:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db/postgres
+      FIELD_KEY: ${FIELD_KEY:?Provide the original field encryption key}
   grants:
     image: postgres:17-bookworm
     depends_on:
@@ -43,6 +44,8 @@ services:
     environment:
       DATABASE_URL: postgres://app:${APP_DB_PASSWORD}@db/postgres
       LISTEN_ADDR: 0.0.0.0:8080
+      FIELD_KEY: ${FIELD_KEY:?Provide the original field encryption key}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8080}
     ports:
       - "127.0.0.1:8080:8080"
 volumes:

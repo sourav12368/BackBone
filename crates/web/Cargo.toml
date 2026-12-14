@@ -8,6 +8,12 @@ publish.workspace = true
 axum.workspace = true
 backbone-core.workspace = true
 tokio.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+hmac.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
