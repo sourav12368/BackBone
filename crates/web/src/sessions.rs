@@ -684,13 +684,7 @@ async fn download_export(
         (
             "events.csv",
             csv_file(
-                &[
-                    "id",
-                    "kind",
-                    "occurred_at",
-                    "processed_at",
-                    "relationship",
-                ],
+                &["id", "kind", "occurred_at", "processed_at", "relationship"],
                 data.events
                     .iter()
                     .map(|row| {
