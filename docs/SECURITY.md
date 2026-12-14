@@ -17,7 +17,7 @@
 | CSRF | Same-site cookies plus origin checks on every state-changing request |
 | Authorization | Capability + scope checks in every action and read; PostgreSQL RLS on pay and personal tables |
 | Data at rest | Field-level encryption for salary, bank, ID numbers, phone numbers; key outside the database |
-| Secrets | Meta, WhatsApp and SMTP credentials encrypted, decrypted only in the worker that uses them |
+| Secrets | Meta/WhatsApp credentials, when introduced, must be encrypted and decrypted only by their worker. M1 reset mail uses a private implicit-TLS relay (`SMTP_RELAY`) and sender (`SMTP_FROM`) with no SMTP login; only worker code reads these settings. Web and worker currently share one app process/container and DB role, so this is not OS-process or DB-role isolation. |
 | Webhooks | Meta and WhatsApp signatures verified before anything is stored; source tokens for web forms |
 | One-time links | Approval links are single-use, short-lived, scoped to one decision, audited |
 | Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay; deletes only expired or inactive-person requests, one audited row at a time |
