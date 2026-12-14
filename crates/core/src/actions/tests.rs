@@ -126,6 +126,133 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let input = consent::ConsentInput {
+        purpose: "whatsapp_marketing".to_owned(),
+        source: "web_form".to_owned(),
+    };
+    consent::record(&ctx, input).await.unwrap();
+    assert_eq!(
+        consent::record(
+            &ctx,
+            consent::ConsentInput {
+                purpose: "whatsapp_marketing".to_owned(),
+                source: "web_form".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    let exported = gdpr::export(&ctx).await.unwrap();
+    assert_eq!(exported.consents.len(), 1);
+    assert_eq!(exported.consents[0].purpose, "whatsapp_marketing");
+    assert_eq!(exported.consents[0].source, "web_form");
+    assert!(exported.consents[0].withdrawn_at.is_none());
+
+    consent::withdraw(
+        &ctx,
+        consent::WithdrawInput {
+            purpose: "whatsapp_marketing".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        consent::withdraw(
+            &ctx,
+            consent::WithdrawInput {
+                purpose: "whatsapp_marketing".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    let withdrawn: Option<String> = sqlx::query_scalar(
+        "SELECT withdrawn_at::text FROM consent WHERE person_id=$1 AND purpose='whatsapp_marketing'",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(withdrawn.is_some());
+    let (given, withdrawn): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM event WHERE kind='consent.given'),
+            (SELECT count(*) FROM event WHERE kind='consent.withdrawn')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((given, withdrawn), (1, 1));
+    let (record_audits, withdraw_audits): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.consent_record'),
+            (SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.consent_withdraw')",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((record_audits, withdraw_audits), (1, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn consent_rejects_invalid_slugs_and_requires_a_live_session(pool: PgPool) {
+    let _ctx = fixture(&pool).await;
+    let invalid = Ctx {
+        pool: &pool,
+        session_hash: &[9; 32],
+    };
+    assert_eq!(
+        consent::record(
+            &invalid,
+            consent::ConsentInput {
+                purpose: "WhatsApp Marketing".to_owned(),
+                source: "web_form".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        consent::record(
+            &invalid,
+            consent::ConsentInput {
+                purpose: "whatsapp_marketing".to_owned(),
+                source: "web form".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        consent::record(
+            &invalid,
+            consent::ConsentInput {
+                purpose: "whatsapp_marketing".to_owned(),
+                source: "web_form".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM consent")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action IN ('core.consent_record','core.consent_withdraw')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn personal_data_export_requires_a_live_session(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let invalid = Ctx {
