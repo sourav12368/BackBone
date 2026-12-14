@@ -20,7 +20,7 @@ pub struct ProcessingActivityInput {
     pub controller_contact: String,
     pub privacy_contact: String,
     pub processing_role: String,
-    pub subprocessor_categories: Vec<String>,
+    pub subprocessors: Vec<String>,
     pub special_category_data: bool,
     pub special_category_condition: Option<String>,
     pub consent_purpose: Option<String>,
@@ -70,7 +70,7 @@ impl ProcessingActivityInput {
         for value in &mut self.recipient_categories {
             *value = value.trim().to_owned();
         }
-        for value in &mut self.subprocessor_categories {
+        for value in &mut self.subprocessors {
             *value = value.trim().to_owned();
         }
         for value in [
@@ -138,7 +138,7 @@ impl Validate for ProcessingActivityInput {
             || !valid_categories(&self.data_subject_categories)
             || !valid_categories(&self.personal_data_categories)
             || !valid_categories(&self.recipient_categories)
-            || !valid_optional_categories(&self.subprocessor_categories)
+            || !valid_optional_categories(&self.subprocessors)
             || !transfer_pair
             || !special_category_pair
             || !consent_basis
@@ -184,7 +184,7 @@ pub struct ProcessingActivity {
     pub controller_contact: String,
     pub privacy_contact: String,
     pub processing_role: String,
-    pub subprocessor_categories: Vec<String>,
+    pub subprocessors: Vec<String>,
     pub special_category_data: bool,
     pub special_category_condition: Option<String>,
     pub consent_purpose: Option<String>,
@@ -260,7 +260,7 @@ impl Action for Save {
                 data_subject_categories,personal_data_categories,recipient_categories,
                 transfer_details,transfer_safeguards,retention_data_type,
                 retention_criteria,security_measures,enabled,controller_name,
-                controller_contact,privacy_contact,processing_role,subprocessor_categories,
+                controller_contact,privacy_contact,processing_role,subprocessors,
                 special_category_data,special_category_condition,consent_purpose,
                 legitimate_interest_reference,next_review_at,reviewed_at
              ) VALUES (
@@ -285,7 +285,7 @@ impl Action for Save {
                 controller_contact=EXCLUDED.controller_contact,
                 privacy_contact=EXCLUDED.privacy_contact,
                 processing_role=EXCLUDED.processing_role,
-                subprocessor_categories=EXCLUDED.subprocessor_categories,
+                subprocessors=EXCLUDED.subprocessors,
                 special_category_data=EXCLUDED.special_category_data,
                 special_category_condition=EXCLUDED.special_category_condition,
                 consent_purpose=EXCLUDED.consent_purpose,
@@ -316,7 +316,7 @@ impl Action for Save {
         .bind(&input.controller_contact)
         .bind(&input.privacy_contact)
         .bind(&input.processing_role)
-        .bind(&input.subprocessor_categories)
+        .bind(&input.subprocessors)
         .bind(input.special_category_data)
         .bind(&input.special_category_condition)
         .bind(&input.consent_purpose)
@@ -354,7 +354,7 @@ impl Action for Save {
                         'controller_contact',pa.controller_contact,
                         'privacy_contact',pa.privacy_contact,
                         'processing_role',pa.processing_role,
-                        'subprocessor_categories',pa.subprocessor_categories,
+                        'subprocessors',pa.subprocessors,
                         'special_category_data',pa.special_category_data,
                         'special_category_condition',pa.special_category_condition,
                         'consent_purpose',pa.consent_purpose,
@@ -406,7 +406,7 @@ pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<ProcessingActivity>, ActionError>
                 data_subject_categories,personal_data_categories,recipient_categories,
                 transfer_details,transfer_safeguards,retention_data_type,retention_criteria,
                 security_measures,enabled,controller_name,controller_contact,privacy_contact,
-                processing_role,subprocessor_categories,special_category_data,
+                processing_role,subprocessors,special_category_data,
                 special_category_condition,consent_purpose,legitimate_interest_reference,
                 reviewed_at::text AS reviewed_at,next_review_at::text AS next_review_at,
                 updated_at::text AS updated_at
@@ -462,7 +462,7 @@ fn csv_for(activities: Vec<ProcessingActivity>) -> String {
         "data_subject_categories",
         "personal_data_categories",
         "recipient_categories",
-        "subprocessor_categories",
+        "subprocessors",
         "transfer_details",
         "transfer_safeguards",
         "special_category_data",
@@ -495,7 +495,7 @@ fn csv_for(activities: Vec<ProcessingActivity>) -> String {
             item.data_subject_categories.join("; "),
             item.personal_data_categories.join("; "),
             item.recipient_categories.join("; "),
-            item.subprocessor_categories.join("; "),
+            item.subprocessors.join("; "),
             item.transfer_details.unwrap_or_default(),
             item.transfer_safeguards.unwrap_or_default(),
             item.special_category_data.to_string(),
