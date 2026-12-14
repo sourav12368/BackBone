@@ -3,6 +3,7 @@
 import base64
 import hmac
 import http.client
+import io
 import json
 import os
 import pty
@@ -11,6 +12,7 @@ import secrets
 import select
 import subprocess
 import time
+import zipfile
 from urllib.parse import urlencode
 
 if os.environ.get("GITHUB_ACTIONS") != "true":
@@ -109,6 +111,42 @@ if not re.fullmatch(r"__Host-session=[0-9a-f]{64}", cookie) or set(attributes) !
 post("/sign-in", 401, body)
 
 
+def get_export(status):
+    conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
+    conn.request("GET", "/gdpr/export", headers={"Cookie": cookie})
+    response = conn.getresponse()
+    payload = response.read()
+    headers = dict(response.getheaders())
+    conn.close()
+    if response.status != status:
+        raise RuntimeError(f"/gdpr/export expected {status}, got {response.status}")
+    return headers, payload
+
+
+export_headers, export_archive = get_export(200)
+if export_headers.get("Content-Type") != "application/zip" or \
+        "no-store" not in export_headers.get("Cache-Control", "") or \
+        "attachment;" not in export_headers.get("Content-Disposition", ""):
+    raise RuntimeError("Personal data export headers are unsafe")
+with zipfile.ZipFile(io.BytesIO(export_archive)) as archive:
+    if archive.testzip() is not None:
+        raise RuntimeError("Personal data export ZIP failed CRC validation")
+    expected = {
+        "personal-data.json", "person.csv", "company.csv", "credentials.csv",
+        "authenticator.csv", "roles.csv", "teams.csv", "groups.csv",
+        "permissions.csv", "sessions.csv", "events.csv", "activity.csv",
+    }
+    if set(archive.namelist()) != expected:
+        raise RuntimeError("Personal data export is missing a collection")
+    exported = json.loads(archive.read("personal-data.json"))
+    if exported["person"]["email"] != "owner@example.invalid":
+        raise RuntimeError("Personal data export returned the wrong person")
+    serialised = json.dumps(exported)
+    for secret in ("password_hash", "seed_enc", "token_hash", "outbox_enc", "code_digest"):
+        if secret in serialised:
+            raise RuntimeError(f"Personal data export exposed {secret}")
+
+
 def read_plugins(path, status):
     conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
     conn.request("GET", path, headers={"Cookie": cookie})
@@ -164,3 +202,5 @@ post("/sign-out", 403, cookie=cookie, origin=None)
 if "Max-Age=0" not in post("/sign-out", 204, cookie=cookie):
     raise RuntimeError("Session cookie not cleared")
 post("/sign-out", 401, cookie=cookie)
+if get_export(401)[1]:
+    raise RuntimeError("Expired session downloaded a personal data export")
