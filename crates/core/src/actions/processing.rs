@@ -115,10 +115,7 @@ impl Validate for ProcessingActivityInput {
             (true, Some(condition)) => valid_text(condition, 500),
             _ => false,
         };
-        let consent_basis = match (
-            self.lawful_basis.as_str(),
-            self.consent_purpose.as_deref(),
-        ) {
+        let consent_basis = match (self.lawful_basis.as_str(), self.consent_purpose.as_deref()) {
             ("consent", Some(purpose)) => valid_slug(purpose),
             ("consent", None) => false,
             (_, None) => true,
