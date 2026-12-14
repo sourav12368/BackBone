@@ -44,14 +44,21 @@ GRANT SELECT (
     id, company_id, data_type, name, purpose, lawful_basis,
     data_subject_categories, personal_data_categories, recipient_categories,
     transfer_details, transfer_safeguards, retention_data_type, retention_criteria,
-    security_measures, enabled, updated_at
+    security_measures, enabled, controller_name, controller_contact, privacy_contact,
+    processing_role, subprocessor_categories, special_category_data,
+    special_category_condition, consent_purpose, legitimate_interest_reference,
+    reviewed_at, next_review_at, updated_at
 ) ON processing_activity TO app;
 GRANT INSERT ON processing_activity TO app;
 GRANT UPDATE (
     name, purpose, lawful_basis, data_subject_categories, personal_data_categories,
     recipient_categories, transfer_details, transfer_safeguards, retention_data_type,
-    retention_criteria, security_measures, enabled, updated_at
+    retention_criteria, security_measures, enabled, controller_name, controller_contact,
+    privacy_contact, processing_role, subprocessor_categories, special_category_data,
+    special_category_condition, consent_purpose, legitimate_interest_reference,
+    reviewed_at, next_review_at, updated_at
 ) ON processing_activity TO app;
+GRANT SELECT, INSERT ON processing_activity_revision TO app;
 GRANT INSERT ON event, audit_entry TO app;
 SQL
 )
