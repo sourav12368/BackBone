@@ -21,7 +21,7 @@ ALTER TABLE processing_activity
     ADD COLUMN privacy_contact text NOT NULL DEFAULT 'Needs review',
     ADD COLUMN processing_role text NOT NULL DEFAULT 'controller'
         CHECK (processing_role IN ('controller', 'processor', 'joint_controller')),
-    ADD COLUMN subprocessor_categories text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN subprocessors text[] NOT NULL DEFAULT '{}',
     ADD COLUMN special_category_data boolean NOT NULL DEFAULT false,
     ADD COLUMN special_category_condition text,
     ADD COLUMN consent_purpose text,
@@ -53,7 +53,7 @@ ALTER TABLE processing_activity
             processing_text_array_valid(data_subject_categories, 1, 20, 120)
             AND processing_text_array_valid(personal_data_categories, 1, 20, 120)
             AND processing_text_array_valid(recipient_categories, 1, 20, 120)
-            AND processing_text_array_valid(subprocessor_categories, 0, 20, 120)
+            AND processing_text_array_valid(subprocessors, 0, 20, 120)
         ),
     ADD CONSTRAINT processing_activity_transfer_valid
         CHECK (
@@ -134,7 +134,7 @@ ON CONFLICT (data_type) DO NOTHING;
 WITH defaults(
     data_type, name, purpose, lawful_basis, legitimate_interest_reference,
     data_subject_categories, personal_data_categories, recipient_categories,
-    subprocessor_categories, retention_criteria, security_measures
+    subprocessors, retention_criteria, security_measures
 ) AS (
     VALUES
     (
@@ -247,7 +247,7 @@ INSERT INTO processing_activity (
     data_subject_categories,personal_data_categories,recipient_categories,
     retention_data_type,retention_criteria,security_measures,enabled,
     controller_name,controller_contact,privacy_contact,processing_role,
-    subprocessor_categories,special_category_data,legitimate_interest_reference,
+    subprocessors,special_category_data,legitimate_interest_reference,
     next_review_at
 )
 SELECT
@@ -256,7 +256,7 @@ SELECT
     defaults.personal_data_categories, defaults.recipient_categories,
     defaults.data_type, defaults.retention_criteria, defaults.security_measures, true,
     c.name, owner.email, owner.email, 'controller',
-    defaults.subprocessor_categories, false, defaults.legitimate_interest_reference,
+    defaults.subprocessors, false, defaults.legitimate_interest_reference,
     CURRENT_DATE + 90
 FROM company c
 JOIN person owner ON owner.id = c.created_by
