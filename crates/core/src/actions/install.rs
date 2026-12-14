@@ -514,6 +514,53 @@ impl Action for Install {
     }
 }
 
+/// Fixtures for HTTP-level tests in other crates; compiled only with `test-support`.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use super::*;
+
+    /// An installed owner and the means to sign in as them.
+    pub struct Owner {
+        pub email: String,
+        pub password: String,
+        totp: TOTP,
+    }
+
+    impl Owner {
+        /// The current authenticator code. A code is single-use per 30 second step.
+        pub fn code(&self) -> String {
+            self.totp.generate_current().expect("clock")
+        }
+    }
+
+    /// Install the owner directly, bypassing the terminal-only enrolment.
+    pub async fn install_owner(pool: &PgPool, key: [u8; 32]) -> Owner {
+        let setup = Enrolment::new(Zeroizing::new(key)).expect("enrolment");
+        let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, setup.totp.secret.clone()).expect("totp");
+        let password = format!("fixture-{}", Uuid::now_v7());
+        let email = "owner@example.invalid".to_owned();
+        let profile = Profile {
+            company: "Fixture".into(),
+            name: "Owner".into(),
+            email: email.clone(),
+        };
+        let now = 1_700_000_000;
+        let code = setup.totp.generate(now);
+        let (actor, mut input) = setup
+            .prepare(profile, &password, &code, now)
+            .expect("prepare");
+        input.step = 0;
+        dispatch::<Install>(pool, Authority::Install(actor), input)
+            .await
+            .expect("install");
+        Owner {
+            email,
+            password,
+            totp,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
