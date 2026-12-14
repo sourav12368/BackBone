@@ -3,6 +3,58 @@ use super::*;
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
 
+fn erase_input(target: Uuid, confirm_email: &str, reason: &str) -> erase::EraseInput {
+    erase::EraseInput::new(target, confirm_email.to_owned(), reason.to_owned())
+}
+
+const STEP_UP_KEY: [u8; 32] = [7; 32];
+const STEP_UP_SECRET: &[u8] = b"12345678901234567890";
+
+/// Give a person a real encrypted authenticator seed, as sign-in expects.
+async fn seal_seed(pool: &PgPool, person: Uuid, secret: &[u8]) {
+    use chacha20poly1305::{
+        XChaCha20Poly1305,
+        aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    };
+    let cipher = XChaCha20Poly1305::new((&STEP_UP_KEY).into());
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut sealed = nonce.to_vec();
+    sealed.extend(
+        cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: secret,
+                    aad: format!("totp.seed:{person}").as_bytes(),
+                },
+            )
+            .unwrap(),
+    );
+    sqlx::query(
+        "INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
+         VALUES (gen_random_uuid(),$1,$1,$2,0)
+         ON CONFLICT (person_id) DO UPDATE SET seed_enc=$2,last_totp_step=0",
+    )
+    .bind(person)
+    .bind(sealed)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn current_code(secret: &[u8]) -> String {
+    totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, secret.to_vec())
+        .unwrap()
+        .generate_current()
+        .unwrap()
+}
+
+/// Erase as the fixture admin with a fresh, unused authenticator code.
+async fn erase_stepped_up(ctx: &Ctx<'_>, input: erase::EraseInput) -> Result<(), ActionError> {
+    seal_seed(ctx.pool, ACTOR, STEP_UP_SECRET).await;
+    erase::erase(ctx, &STEP_UP_KEY, input, &current_code(STEP_UP_SECRET)).await
+}
+
 async fn fixture(pool: &PgPool) -> Ctx<'_> {
     sqlx::raw_sql(r#"
         INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
@@ -69,12 +121,42 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
                 '00000000-0000-0000-0000-000000000001',decode(repeat('01',40),'hex'),0);
-        INSERT INTO event (id,created_by,kind,subject,payload)
+        INSERT INTO password_reset
+            (id,created_at,updated_at,created_by,person_id,code_digest,expires_at,outbox_enc,attempts,lease)
         VALUES
-            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','lead.created',
+            (gen_random_uuid(),now()+interval '10 seconds',now()+interval '10 seconds',
+             '00000000-0000-7000-8000-000000000001',
+             '00000000-0000-0000-0000-000000000001',decode(repeat('ab',32),'hex'),
+             now()+interval '1 hour',convert_to('OWN_RESET_CIPHERTEXT_SENTINEL','UTF8'),2,
+             'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
+            (gen_random_uuid(),now(),now(),'00000000-0000-7000-8000-000000000001',
+             '00000000-0000-0000-0000-000000000002',decode(repeat('cd',32),'hex'),
+             now()+interval '1 hour',convert_to('OTHER_PERSON_RESET_CIPHERTEXT_SENTINEL','UTF8'),3,
+             'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+        INSERT INTO event (id,created_at,created_by,kind,subject,payload)
+        VALUES
+            (gen_random_uuid(),now(),'00000000-0000-0000-0000-000000000001','lead.created',
              '00000000-0000-0000-0000-000000000002','{"email":"other-person@example.invalid"}'),
-            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','person.updated',
-             '00000000-0000-0000-0000-000000000001','{"secret":"not-for-export"}');
+            (gen_random_uuid(),now(),'00000000-0000-0000-0000-000000000001','person.updated',
+             '00000000-0000-0000-0000-000000000001','{"secret":"not-for-export"}'),
+            (gen_random_uuid(),now()+interval '1 second','00000000-0000-7000-8000-000000000001',
+             'password.requested','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '2 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.claimed','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '3 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.delivered','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '4 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.failed','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '5 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.expired','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '6 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.cleaned','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '7 seconds','00000000-0000-7000-8000-000000000001',
+             'password.changed','00000000-0000-0000-0000-000000000001','{}'),
+            (gen_random_uuid(),now()+interval '8 seconds','00000000-0000-7000-8000-000000000001',
+             'password.requested','00000000-0000-0000-0000-000000000002','{}'),
+            (gen_random_uuid(),now()+interval '9 seconds','00000000-0000-7000-8000-000000000001',
+             'reset.claimed','00000000-0000-0000-0000-000000000002','{}');
         INSERT INTO audit_entry (id,created_by,actor,action,subject,before,after)
         VALUES
             (gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
@@ -101,9 +183,33 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
     assert_eq!(data.sessions.len(), 1);
     assert!(data.credential.is_some());
     assert!(data.authenticator.is_some());
-    assert_eq!(data.events.len(), 2);
+    assert_eq!(data.events.len(), 9);
     assert_eq!(data.activity.len(), 2);
+    assert_eq!(data.password_resets.len(), 1);
+    assert_eq!(data.password_resets[0].request_status, "active");
+    assert_eq!(data.password_resets[0].delivery_status, "pending");
+    assert!(!data.password_resets[0].requested_at.is_empty());
+    assert!(!data.password_resets[0].updated_at.is_empty());
+    assert!(!data.password_resets[0].expires_at.is_empty());
+    assert_eq!(data.password_reset_history.len(), 7);
+    assert_eq!(
+        data.password_reset_history
+            .iter()
+            .map(|row| row.status.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "requested",
+            "delivery_claimed",
+            "delivered",
+            "delivery_failed",
+            "expired",
+            "cleaned",
+            "password_changed",
+        ]
+    );
     let exported = format!("{data:?}");
+    let digest_a = "ab".repeat(32);
+    let digest_b = "cd".repeat(32);
     for secret in [
         "NEVER_EXPORT_PASSWORD_HASH",
         "not-for-export",
@@ -112,6 +218,18 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
         "token_hash",
         "outbox_enc",
         "code_digest",
+        "lease",
+        "attempts",
+        "next_attempt",
+        "OWN_RESET_CIPHERTEXT_SENTINEL",
+        "OTHER_PERSON_RESET_CIPHERTEXT_SENTINEL",
+        "RESET_CIPHERTEXT_SENTINEL",
+        "RESET_CODE_SENTINEL",
+        "RESET_LEASE_SENTINEL",
+        digest_a.as_str(),
+        digest_b.as_str(),
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
     ] {
         assert!(!exported.contains(secret), "export leaked {secret}");
     }
@@ -126,35 +244,100 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
-async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
+async fn consent_record_withdraw_export_and_list_are_self_only(pool: PgPool) {
     let ctx = fixture(&pool).await;
-    let input = consent::ConsentInput {
-        purpose: "whatsapp_marketing".to_owned(),
-        source: "web_form".to_owned(),
+    let input = || consent::ConsentInput {
+        purpose: "payroll_provider".to_owned(),
+        notice_version: "2026-01-v1".to_owned(),
     };
-    consent::record(&ctx, input).await.unwrap();
-    assert_eq!(
-        consent::record(
-            &ctx,
-            consent::ConsentInput {
-                purpose: "whatsapp_marketing".to_owned(),
-                source: "web_form".to_owned(),
-            },
+    consent::record(&ctx, input()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO password_reset
+         (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+         VALUES ($1,$2,$3,decode(repeat('ef',32),'hex'),now()+interval '15 minutes',NULL)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(reset::SYSTEM)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO event (id,created_by,kind,subject)
+         VALUES
+         (gen_random_uuid(),'00000000-0000-7000-8000-000000000001','password.requested',
+          '00000000-0000-0000-0000-000000000001'),
+         (gen_random_uuid(),'00000000-0000-7000-8000-000000000001','reset.delivered',
+          '00000000-0000-0000-0000-000000000001')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The server records the source; a client cannot claim its own provenance.
+    assert!(
+        serde_json::from_str::<consent::ConsentInput>(
+            r#"{"purpose":"payroll_provider","source":"web_form","notice_version":"2026-01-v1"}"#
         )
-        .await,
-        Err(ActionError::Denied)
+        .is_err()
     );
+    let stored: (String, String) = sqlx::query_as(
+        "SELECT source,notice_version FROM consent WHERE person_id=$1 AND purpose='payroll_provider'",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        (consent::SOURCE.to_owned(), "2026-01-v1".to_owned())
+    );
+
+    assert_eq!(
+        consent::record(&ctx, input()).await,
+        Err(ActionError::Conflict)
+    );
+
+    let mine = consent::list(&ctx).await.unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].purpose, "payroll_provider");
+    assert_eq!(mine[0].source, consent::SOURCE);
+    assert_eq!(mine[0].notice_version, "2026-01-v1");
+    assert!(mine[0].withdrawn_at.is_none());
+
+    // Another person's records are never in the caller's list.
+    let other = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    consent::record(
+        &other,
+        consent::ConsentInput {
+            purpose: "wellbeing".to_owned(),
+            notice_version: "2026-02-v1".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(consent::list(&ctx).await.unwrap().len(), 1);
+    let theirs = consent::list(&other).await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].purpose, "wellbeing");
 
     let exported = gdpr::export(&ctx).await.unwrap();
     assert_eq!(exported.consents.len(), 1);
-    assert_eq!(exported.consents[0].purpose, "whatsapp_marketing");
-    assert_eq!(exported.consents[0].source, "web_form");
+    assert_eq!(exported.consents[0].purpose, "payroll_provider");
+    assert_eq!(exported.consents[0].source, consent::SOURCE);
+    assert_eq!(exported.consents[0].notice_version, "2026-01-v1");
     assert!(exported.consents[0].withdrawn_at.is_none());
+    assert_eq!(exported.password_resets.len(), 1);
+    assert_eq!(exported.password_resets[0].delivery_status, "delivered");
+    assert_eq!(exported.password_reset_history.len(), 2);
 
     consent::withdraw(
         &ctx,
         consent::WithdrawInput {
-            purpose: "whatsapp_marketing".to_owned(),
+            purpose: "payroll_provider".to_owned(),
         },
     )
     .await
@@ -163,20 +346,21 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
         consent::withdraw(
             &ctx,
             consent::WithdrawInput {
-                purpose: "whatsapp_marketing".to_owned(),
+                purpose: "payroll_provider".to_owned(),
             },
         )
         .await,
-        Err(ActionError::Denied)
+        Err(ActionError::NotFound)
     );
     let withdrawn: Option<String> = sqlx::query_scalar(
-        "SELECT withdrawn_at::text FROM consent WHERE person_id=$1 AND purpose='whatsapp_marketing'",
+        "SELECT withdrawn_at::text FROM consent WHERE person_id=$1 AND purpose='payroll_provider'",
     )
     .bind(ACTOR)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert!(withdrawn.is_some());
+    assert!(consent::list(&ctx).await.unwrap()[0].withdrawn_at.is_some());
     let (given, withdrawn): (i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM event WHERE kind='consent.given'),
@@ -185,7 +369,7 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((given, withdrawn), (1, 1));
+    assert_eq!((given, withdrawn), (2, 1));
     let (record_audits, withdraw_audits): (i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.consent_record'),
@@ -199,45 +383,41 @@ async fn consent_record_withdraw_and_export_are_audited(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
-async fn consent_rejects_invalid_slugs_and_requires_a_live_session(pool: PgPool) {
+async fn consent_validates_values_and_requires_a_live_session(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let invalid = Ctx {
         pool: &pool,
         session_hash: &[9; 32],
     };
+    for (purpose, notice_version) in [
+        ("WhatsApp Marketing", "2026-01-v1"),
+        ("payroll_provider", "January 2026"),
+        ("payroll_provider", ""),
+    ] {
+        assert_eq!(
+            consent::record(
+                &invalid,
+                consent::ConsentInput {
+                    purpose: purpose.to_owned(),
+                    notice_version: notice_version.to_owned(),
+                },
+            )
+            .await,
+            Err(ActionError::Invalid)
+        );
+    }
     assert_eq!(
         consent::record(
             &invalid,
             consent::ConsentInput {
-                purpose: "WhatsApp Marketing".to_owned(),
-                source: "web_form".to_owned(),
-            },
-        )
-        .await,
-        Err(ActionError::Invalid)
-    );
-    assert_eq!(
-        consent::record(
-            &invalid,
-            consent::ConsentInput {
-                purpose: "whatsapp_marketing".to_owned(),
-                source: "web form".to_owned(),
-            },
-        )
-        .await,
-        Err(ActionError::Invalid)
-    );
-    assert_eq!(
-        consent::record(
-            &invalid,
-            consent::ConsentInput {
-                purpose: "whatsapp_marketing".to_owned(),
-                source: "web_form".to_owned(),
+                purpose: "payroll_provider".to_owned(),
+                notice_version: "2026-01-v1".to_owned(),
             },
         )
         .await,
         Err(ActionError::Denied)
     );
+    assert_eq!(consent::list(&invalid).await, Err(ActionError::Denied));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM consent")
         .fetch_one(&pool)
         .await
@@ -287,11 +467,24 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
                 clock_timestamp()+interval '10 minutes',decode(repeat('04',48),'hex'));
         INSERT INTO consent (id,created_by,person_id,purpose,source)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
-                '00000000-0000-0000-0000-000000000002','whatsapp_marketing','web_form');
+                '00000000-0000-0000-0000-000000000002','payroll_provider','web_form');
+        INSERT INTO processing_activity (
+            id,created_by,company_id,data_type,name,purpose,lawful_basis,
+            data_subject_categories,personal_data_categories,recipient_categories,
+            retention_criteria,security_measures,subprocessors)
+        SELECT gen_random_uuid(),created_by,id,'staff_records','Staff records',
+            'Manage payroll','contract',ARRAY['employees'],ARRAY['contact details'],
+            ARRAY['payroll provider'],'Six years','Encrypted at rest',
+            ARRAY['Payroll Bureau Ltd',' HMRC ']
+        FROM company;
         INSERT INTO event (id,created_by,kind,subject,payload,error)
-        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','lead.created',
-                '00000000-0000-0000-0000-000000000002',
-                '{"email":"target@example.invalid"}','target@example.invalid');
+        VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','lead.created',
+             '00000000-0000-0000-0000-000000000002',
+             '{"email":"target@example.invalid"}','target@example.invalid'),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000002','password.requested',
+             '00000000-0000-0000-0000-000000000002',
+             '{"reset_code":"NEVER_EXPORT_RESET_CODE"}','NEVER_EXPORT_RESET_ERROR');
         INSERT INTO audit_entry (id,created_by,actor,action,subject)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000002',
                 '00000000-0000-0000-0000-000000000002','core.test',
@@ -302,7 +495,12 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .await
     .unwrap();
 
-    erase::erase(&ctx, TARGET).await.unwrap();
+    erase_stepped_up(
+        &ctx,
+        erase_input(TARGET, "2@example.invalid", "Employee left the company"),
+    )
+    .await
+    .unwrap();
     let (name, email, status, locale, created_by, anonymized_at): (
         String,
         String,
@@ -376,7 +574,7 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
         Option<String>,
     ) = sqlx::query_as(
         "SELECT person_id,withdrawn_at::text,anonymized_at::text
-         FROM consent WHERE purpose='whatsapp_marketing'",
+         FROM consent WHERE purpose='payroll_provider'",
     )
     .fetch_one(&pool)
     .await
@@ -385,6 +583,8 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     assert!(consent_withdrawn.is_some());
     assert!(consent_anonymized.is_some());
 
+    // Event history is never rewritten: the person stays an opaque UUID and the
+    // payload is untouched, because the app role cannot update event at all.
     let (event_creator, event_subject, payload, error): (Uuid, Uuid, String, Option<String>) =
         sqlx::query_as(
             "SELECT created_by,subject,payload::text,error FROM event WHERE kind='lead.created'",
@@ -392,12 +592,40 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        (event_creator, event_subject),
-        (reset::SYSTEM, reset::SYSTEM)
-    );
-    assert_eq!(payload, "{}");
-    assert!(error.is_none());
+    assert_eq!((event_creator, event_subject), (TARGET, TARGET));
+    assert!(payload.contains("target@example.invalid"));
+    assert_eq!(error.as_deref(), Some("target@example.invalid"));
+
+    let (erasure_reason, erasure_actor): (String, Uuid) =
+        sqlx::query_as("SELECT reason,actor FROM person_erasure WHERE person_id=$1")
+            .bind(TARGET)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(erasure_reason, "Employee left the company");
+    assert_eq!(erasure_actor, ACTOR);
+    let notified: Vec<String> =
+        sqlx::query_scalar("SELECT processor FROM person_erasure_notification ORDER BY processor")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(notified, vec!["HMRC", "Payroll Bureau Ltd"]);
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM person_erasure_notification WHERE status='pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 2);
+
+    // Event history is not rewritten by erasure, so reset events keep the
+    // opaque person reference as well.
+    let (reset_creator, reset_subject): (Uuid, Uuid) =
+        sqlx::query_as("SELECT created_by,subject FROM event WHERE kind='password.requested'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((reset_creator, reset_subject), (TARGET, TARGET));
 
     let preserved_actor: Uuid =
         sqlx::query_scalar("SELECT actor FROM audit_entry WHERE action='core.test'")
@@ -415,7 +643,14 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .unwrap();
     assert_eq!((audit_count, erased_events), (1, 1));
 
-    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left the company")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
     let repeated: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
             .fetch_one(&pool)
@@ -427,9 +662,16 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations/core")]
 async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgPool) {
     let ctx = fixture(&pool).await;
-    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    let target = || erase_input(TARGET, "2@example.invalid", "Employee left the company");
+    assert_eq!(
+        erase_stepped_up(&ctx, target()).await,
+        Err(ActionError::Denied)
+    );
     grant(&pool).await;
-    assert_eq!(erase::erase(&ctx, ACTOR).await, Err(ActionError::Denied));
+    assert_eq!(
+        erase_stepped_up(&ctx, erase_input(ACTOR, "1@example.invalid", "Self")).await,
+        Err(ActionError::Denied)
+    );
     sqlx::raw_sql(
         r#"
         INSERT INTO role (id,created_by,name,superadmin)
@@ -442,7 +684,10 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(erase::erase(&ctx, TARGET).await, Err(ActionError::Denied));
+    assert_eq!(
+        erase_stepped_up(&ctx, target()).await,
+        Err(ActionError::Denied)
+    );
     let audits: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
             .fetch_one(&pool)
@@ -665,7 +910,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
         &ctx,
         processing::ProcessingActivityInput {
             data_type: "staff_records".to_owned(),
-            name: "Staff and payroll records".to_owned(),
+            name: "=Staff and payroll records".to_owned(),
             purpose: "Manage employment, payroll and statutory reporting".to_owned(),
             lawful_basis: "legal_obligation".to_owned(),
             data_subject_categories: vec!["employees".to_owned(), "former employees".to_owned()],
@@ -698,15 +943,15 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     let updated = processing::list(&ctx).await.unwrap();
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].id, original_id);
-    assert_eq!(updated[0].name, "Staff and payroll records");
+    assert_eq!(updated[0].name, "=Staff and payroll records");
     assert_eq!(updated[0].lawful_basis, "legal_obligation");
     assert!(updated[0].reviewed_at.is_some());
     assert_eq!(updated[0].controller_name, "Test Company");
     let revisions = processing::history(&ctx, "staff_records").await.unwrap();
     assert_eq!(revisions.len(), 2);
-    assert!(revisions[0].snapshot.contains("Staff and payroll records"));
+    assert!(revisions[0].snapshot.contains("=Staff and payroll records"));
     let csv = processing::export_csv(&ctx).await.unwrap();
-    assert!(csv.contains("\"Staff and payroll records\""));
+    assert!(csv.contains("\"'=Staff and payroll records\""));
     let exports: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_export'",
     )
@@ -1274,6 +1519,7 @@ struct PluginAction;
 impl Action for PluginAction {
     const NAME: &'static str = "leads.test";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = ();
@@ -1386,6 +1632,7 @@ struct Widen;
 impl Action for Widen {
     const NAME: &'static str = "core.test";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = ();
@@ -1521,4 +1768,333 @@ async fn regional_settings_require_full_access_and_audit_once(pool: PgPool) {
             .await
             .is_err()
     );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn person_erasure_needs_the_current_email_and_a_reason(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(TARGET, "1@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Confirmation)
+    );
+    assert_eq!(
+        erase_stepped_up(&ctx, erase_input(TARGET, "", "Employee left")).await,
+        Err(ActionError::Confirmation)
+    );
+    for reason in ["", "  ", "no"] {
+        assert_eq!(
+            erase_stepped_up(&ctx, erase_input(TARGET, "2@example.invalid", reason)).await,
+            Err(ActionError::Reason)
+        );
+    }
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(Uuid::nil(), "2@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let (email, erased, erasures, audits): (String, Option<String>, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT email FROM person WHERE id=$1),
+                (SELECT anonymized_at::text FROM person WHERE id=$1),
+                (SELECT count(*) FROM person_erasure),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_erase')",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(email, "2@example.invalid");
+    assert!(erased.is_none());
+    assert_eq!((erasures, audits), (0, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn legal_hold_and_legal_retention_block_erasure(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: true,
+            reason: "Litigation hold".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Held)
+    );
+
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: false,
+            reason: "Hold released by legal".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled,legal_obligation)
+         VALUES (gen_random_uuid(),$1,'payroll',2190,true,true)",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left")
+        )
+        .await,
+        Err(ActionError::Retention("payroll".to_owned()))
+    );
+
+    // An administrator resolves the rule, then the erasure may run.
+    sqlx::query("UPDATE retention_rule SET enabled=false WHERE data_type='payroll'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase_stepped_up(
+        &ctx,
+        erase_input(TARGET, "2@example.invalid", "Employee left"),
+    )
+    .await
+    .unwrap();
+
+    let holds: Vec<(bool, String)> =
+        sqlx::query_as("SELECT held,reason FROM person_hold WHERE person_id=$1 ORDER BY id")
+            .bind(TARGET)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(holds.len(), 2);
+    assert!(holds[0].0);
+    assert!(!holds[1].0);
+    assert_eq!(holds[1].1, "Hold released by legal");
+    let (hold_audits, erase_audits): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM audit_entry WHERE action='core.person_hold_set'),
+            (SELECT count(*) FROM audit_entry WHERE action='core.person_erase')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((hold_audits, erase_audits), (2, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn hold_action_requires_all_scope_records_a_reason_and_audits(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let input = |hold| erase::HoldInput {
+        target: TARGET,
+        hold,
+        reason: "Complaint under investigation".to_owned(),
+    };
+    assert_eq!(
+        erase::set_hold(&ctx, input(true)).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool).await;
+    assert_eq!(
+        erase::set_hold(
+            &ctx,
+            erase::HoldInput {
+                target: ACTOR,
+                hold: true,
+                reason: "Own record".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        erase::set_hold(
+            &ctx,
+            erase::HoldInput {
+                target: TARGET,
+                hold: true,
+                reason: " x ".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::Reason)
+    );
+    erase::set_hold(&ctx, input(true)).await.unwrap();
+    erase::set_hold(&ctx, input(false)).await.unwrap();
+
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_hold WHERE person_id=$1 AND created_by=$2")
+            .bind(TARGET)
+            .bind(ACTOR)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 2);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action='core.person_hold_set' AND actor=$1",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 2);
+}
+
+#[test]
+fn app_role_cannot_rewrite_event_history() {
+    let script = include_str!("../../../../deploy/init-app.sh");
+    assert!(!script.contains("GRANT UPDATE (created_by, subject, payload"));
+    assert!(script.contains("REVOKE UPDATE, DELETE, TRUNCATE ON event FROM app;"));
+    assert!(script.contains("GRANT INSERT (id, created_by, kind, subject) ON event TO app;"));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn erasure_needs_a_fresh_authenticator_code_from_the_caller(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    seal_seed(&pool, ACTOR, STEP_UP_SECRET).await;
+    let input = || erase_input(TARGET, "2@example.invalid", "Employee left");
+    let code = current_code(STEP_UP_SECRET);
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    for bad in [wrong, "12345", "abcdef", ""] {
+        assert_eq!(
+            erase::erase(&ctx, &STEP_UP_KEY, input(), bad).await,
+            Err(ActionError::StepUp),
+            "{bad:?}"
+        );
+    }
+    // A code for someone else's seed is not the caller's proof.
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            &STEP_UP_KEY,
+            input(),
+            &current_code(b"another-secret-0000000")
+        )
+        .await,
+        Err(ActionError::StepUp)
+    );
+    let erased: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person WHERE anonymized_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(erased, 0);
+
+    // A failed confirmation gives the code back; the next attempt can use it.
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            &STEP_UP_KEY,
+            erase_input(TARGET, "nobody@example.invalid", "Employee left"),
+            &code
+        )
+        .await,
+        Err(ActionError::Confirmation)
+    );
+    // A code already used in this 30 second window cannot be replayed.
+    sqlx::query("UPDATE totp SET last_totp_step=floor(extract(epoch FROM clock_timestamp())/30)::bigint WHERE person_id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        erase::erase(&ctx, &STEP_UP_KEY, input(), &code).await,
+        Err(ActionError::StepUp)
+    );
+
+    sqlx::query("UPDATE totp SET last_totp_step=0 WHERE person_id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase::erase(&ctx, &STEP_UP_KEY, input(), &code)
+        .await
+        .unwrap();
+    let step: i64 = sqlx::query_scalar("SELECT last_totp_step FROM totp WHERE person_id=$1")
+        .bind(ACTOR)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(step > 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn action_audit_rows_store_references_only(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    run::<Deactivate>(&ctx, TARGET).await.unwrap();
+
+    let (rows, leaked): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),
+                count(*) FILTER (WHERE before IS NOT NULL OR after IS NOT NULL)
+         FROM audit_entry WHERE action='core.person_deactivate'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((rows, leaked), (1, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn dispatch_rejects_an_authority_the_action_does_not_declare(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let before = counts(&pool).await;
+
+    // Erase declares a session; these entry points must not reach it even though
+    // the caller holds admin.people.
+    assert_eq!(
+        dispatch::<Erase>(
+            &pool,
+            Authority::Install(ACTOR),
+            erase_input(TARGET, "2@example.invalid", "Employee left"),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(
+            &pool,
+            Authority::ResetSystem,
+            erase_input(TARGET, "2@example.invalid", "Employee left"),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(
+            &pool,
+            Authority::Credentials(ACTOR),
+            erase_input(TARGET, "2@example.invalid", "Employee left"),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(
+            &pool,
+            Authority::Revoke(&[7; 32]),
+            erase_input(TARGET, "2@example.invalid", "Employee left"),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
 }

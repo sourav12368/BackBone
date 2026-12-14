@@ -18,6 +18,8 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Plugin` | Feature | A switchable part of Backbone, such as Leads or Payroll |
 | `Action` | (not shown) | One server-side operation with validation, permission, audit |
 | `Event` | (not shown) | A row recording that something happened; workers react to it |
+| `LegalHold` | Legal hold | A recorded instruction to keep one person's records; blocks erasure until it is released with a reason |
+| `Erasure` | Erasure | Irreversibly anonymising one person's account after a second confirmation and a recorded reason |
 | `AuditEntry` | Activity | A permanent record of who did what, when |
 | `BrandKit` | Branding | The `brand/` folder: name, logos, tokens, wording |
 
@@ -42,7 +44,11 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Source` | Source | Where a lead came from: Meta form, website, CSV, manual |
 | `Radar` | Radar | The list of leads and work going cold or overdue |
 | `OptIn` | WhatsApp consent | Recorded permission to send a person WhatsApp messages |
-| `Consent` | Consent | Recorded permission for a named purpose, with its source and given/withdrawn times; separate from role access |
+| `Consent` | Consent | Recorded permission from a staff member for a named purpose, with the notice version shown, the server-recorded capture method and given/withdrawn times; separate from role access and never used for marketing |
+| `MarketingPermission` | Marketing permission | Per-channel permission for a lead, customer or WhatsApp contact to receive marketing, with its basis and notice version |
+| `MarketingSuppression` | Do not contact | Permanent per-company, per-channel record that an address or number must not be marketed to |
+| `SoleTrader` | Sole trader | One person trading under a name; treated as an individual for marketing |
+| `NoticeVersion` | Notice version | The published version of the privacy notice a person was shown, such as `2026-01-v1`; `unrecorded` marks a record created before it was captured |
 | `RetentionRule` | Retention rule | One data type's retention period and switch; saving it never deletes anything |
 | `InForce` | In force | The retention switch: the rule applies, but enforcement is a separate step |
 | `RetentionRevision` | Retention change | An append-only record of one saved change to a rule, with its justification |

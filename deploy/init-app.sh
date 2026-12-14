@@ -19,6 +19,9 @@ GRANT SELECT (person_id, password_hash, created_at, updated_at) ON credential TO
 GRANT SELECT (person_id, seed_enc, last_totp_step, created_at, updated_at), UPDATE (last_totp_step, updated_at) ON totp TO app;
 
 GRANT SELECT (id, created_at, created_by, kind, subject, processed_at, attempts) ON event TO app;
+-- Event history is append-only. The app may add references but cannot rewrite
+-- a row or store a payload; erasure never edits history. See decision 0025.
+REVOKE UPDATE, DELETE, TRUNCATE ON event FROM app;
 GRANT SELECT (id, created_at, created_by, actor, action, subject, at) ON audit_entry TO app;
 GRANT SELECT (id, name, manager_id, archived, created_at) ON team TO app;
 GRANT SELECT (team_id, person_id, created_at) ON team_member TO app;
@@ -28,18 +31,17 @@ GRANT SELECT (role_id, capability, created_at) ON role_deny TO app;
 GRANT SELECT (group_id, capability, scope, created_at) ON group_grant TO app;
 GRANT SELECT (person_id, capability, scope, created_at) ON person_grant TO app;
 
-GRANT SELECT (id, person_id, purpose, source, given_at, withdrawn_at, anonymized_at) ON consent TO app;
+GRANT SELECT (id, person_id, purpose, source, notice_version, given_at, withdrawn_at, anonymized_at) ON consent TO app;
 GRANT INSERT ON consent TO app;
 GRANT UPDATE (withdrawn_at, updated_at) ON consent TO app;
 
 GRANT UPDATE (name, email, locale, created_by, anonymized_at) ON person TO app;
 GRANT UPDATE (manager_id, updated_at) ON team TO app;
-GRANT UPDATE (created_by, subject, payload, error, updated_at) ON event TO app;
 GRANT UPDATE (person_id, anonymized_at) ON consent TO app;
 GRANT DELETE ON credential, totp, person_role, team_member, group_member, person_grant TO app;
-GRANT SELECT (id, data_type, retention_days, enabled, in_force, updated_at) ON retention_rule TO app;
+GRANT SELECT (id, data_type, retention_days, enabled, in_force, legal_obligation, updated_at) ON retention_rule TO app;
 GRANT INSERT ON retention_rule TO app;
-GRANT UPDATE (retention_days, enabled, in_force, updated_at) ON retention_rule TO app;
+GRANT UPDATE (retention_days, enabled, in_force, legal_obligation, updated_at) ON retention_rule TO app;
 GRANT SELECT, INSERT ON retention_rule_revision TO app;
 GRANT SELECT (
     id, company_id, data_type, name, purpose, lawful_basis,
@@ -60,6 +62,16 @@ GRANT UPDATE (
     reviewed_at, next_review_at, updated_at
 ) ON processing_activity TO app;
 GRANT SELECT, INSERT ON processing_activity_revision TO app;
-GRANT INSERT ON event, audit_entry TO app;
+GRANT INSERT (id, created_by, kind, subject) ON event TO app;
+-- Audit rows carry references only. The app role can insert the reference
+-- columns and nothing else: `before` and `after` stay out of reach, and rows
+-- cannot be changed or removed. See decision 0027.
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON audit_entry FROM app;
+GRANT INSERT (id, created_by, actor_kind, actor, action, subject) ON audit_entry TO app;
+
+-- Hold and erasure records are append-only: insert and read, never rewrite.
+GRANT SELECT, INSERT ON person_hold TO app;
+GRANT SELECT, INSERT ON person_erasure TO app;
+GRANT SELECT, INSERT ON person_erasure_notification TO app;
 SQL
 )
