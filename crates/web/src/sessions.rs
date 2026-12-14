@@ -333,22 +333,11 @@ mod tests {
 }
 
 fn csv_row(fields: &[String]) -> String {
-    let mut row = fields
-        .iter()
-        .map(|field| format!("\"{}\"", field.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(",");
-    row.push_str("\r\n");
-    row
+    backbone_core::csv::row(fields)
 }
 
 fn csv_file(headers: &[&str], rows: Vec<Vec<String>>) -> Vec<u8> {
-    let mut output = csv_row(
-        &headers
-            .iter()
-            .map(|value| (*value).to_owned())
-            .collect::<Vec<_>>(),
-    );
+    let mut output = backbone_core::csv::row(headers);
     for row in rows {
         output.push_str(&csv_row(&row));
     }
@@ -897,5 +886,17 @@ mod export_tests {
         ] {
             assert!(!contains(secret), "ZIP contains internal value {secret}");
         }
+    }
+
+    #[test]
+    fn csv_cells_cannot_start_a_formula() {
+        let bytes = csv_file(
+            &["name"],
+            vec![vec!["=HYPERLINK(\"http://example.invalid\")".to_owned()]],
+        );
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "\"name\"\r\n\"'=HYPERLINK(\"\"http://example.invalid\"\")\"\r\n"
+        );
     }
 }

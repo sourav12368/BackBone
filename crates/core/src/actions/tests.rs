@@ -753,7 +753,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
         &ctx,
         processing::ProcessingActivityInput {
             data_type: "staff_records".to_owned(),
-            name: "Staff and payroll records".to_owned(),
+            name: "=Staff and payroll records".to_owned(),
             purpose: "Manage employment, payroll and statutory reporting".to_owned(),
             lawful_basis: "legal_obligation".to_owned(),
             data_subject_categories: vec!["employees".to_owned(), "former employees".to_owned()],
@@ -786,15 +786,15 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     let updated = processing::list(&ctx).await.unwrap();
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].id, original_id);
-    assert_eq!(updated[0].name, "Staff and payroll records");
+    assert_eq!(updated[0].name, "=Staff and payroll records");
     assert_eq!(updated[0].lawful_basis, "legal_obligation");
     assert!(updated[0].reviewed_at.is_some());
     assert_eq!(updated[0].controller_name, "Test Company");
     let revisions = processing::history(&ctx, "staff_records").await.unwrap();
     assert_eq!(revisions.len(), 2);
-    assert!(revisions[0].snapshot.contains("Staff and payroll records"));
+    assert!(revisions[0].snapshot.contains("=Staff and payroll records"));
     let csv = processing::export_csv(&ctx).await.unwrap();
-    assert!(csv.contains("\"Staff and payroll records\""));
+    assert!(csv.contains("\"'=Staff and payroll records\""));
     let exports: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_export'",
     )
@@ -1362,6 +1362,7 @@ struct PluginAction;
 impl Action for PluginAction {
     const NAME: &'static str = "leads.test";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = ();
@@ -1474,6 +1475,7 @@ struct Widen;
 impl Action for Widen {
     const NAME: &'static str = "core.test";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = ();
@@ -1609,4 +1611,31 @@ async fn regional_settings_require_full_access_and_audit_once(pool: PgPool) {
             .await
             .is_err()
     );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn dispatch_rejects_an_authority_the_action_does_not_declare(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let before = counts(&pool).await;
+
+    // Erase declares a session; these entry points must not reach it even though
+    // the caller holds admin.people.
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::Install(ACTOR), TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::ResetSystem, TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::Credentials(ACTOR), TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        dispatch::<Erase>(&pool, Authority::Revoke(&[7; 32]), TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
 }
