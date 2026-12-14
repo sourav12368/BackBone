@@ -1,0 +1,67 @@
+name: private-install
+x-runtime: &runtime
+  restart: unless-stopped
+  logging: {driver: "none"}
+services:
+  db:
+    <<: *runtime
+    image: postgres:17-bookworm
+    user: "999:999"
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/db-pass
+    volumes:
+      - /var/lib/install/pg:/var/lib/postgresql/data
+      - /etc/install/mounts/db:/run/db-pass:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+  blue:
+    <<: *runtime
+    image: ${APP_IMAGE:?}
+    user: "65532:65532"
+    entrypoint: ["/bin/sh", "/start", "web"]
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8080
+      PUBLIC_ORIGIN: https://${DOMAIN:?}
+      BRAND_KIT: ${BRAND_KIT:?}
+    volumes:
+      - ./start.sh:/start:ro
+      - /etc/install/mounts/field:/run/field:ro
+      - /etc/install/mounts/app:/run/app:ro
+      - /var/lib/install/brand:/srv/brand:ro
+  setup:
+    image: ${APP_IMAGE:?}
+    user: "65532:65532"
+    logging: {driver: "none"}
+    entrypoint: ["/bin/sh", "/start"]
+    volumes:
+      - ./start.sh:/start:ro
+      - /etc/install/mounts/admin:/run/admin:ro
+    profiles: [ops]
+  edge:
+    <<: *runtime
+    image: install-edge:local
+    user: "65532:65532"
+    environment:
+      DOMAIN: ${DOMAIN:?}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - proxy_config:/config
+  recovery:
+    image: install-recovery:local
+    profiles: [ops]
+    environment:
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:?}
+      RESTIC_PASSWORD_FILE: /run/repository
+      INSTALL_DATA: /client
+    volumes:
+      - /etc/install/mounts/repository:/run/repository:ro
+      - /etc/install/ssh:/var/lib/postgresql/.ssh:ro
+      - ./backup.sh:/ops/backup.sh:ro
+volumes:
+  certificates:
+  proxy_config:
