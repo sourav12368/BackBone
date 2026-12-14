@@ -366,15 +366,15 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     assert!(consent_withdrawn.is_some());
     assert!(consent_anonymized.is_some());
 
-    let (event_creator, event_subject, payload, error): (Uuid, Uuid, serde_json::Value, Option<String>) =
+    let (event_creator, event_subject, payload, error): (Uuid, Uuid, String, Option<String>) =
         sqlx::query_as(
-            "SELECT created_by,subject,payload,error FROM event WHERE kind='lead.created'",
+            "SELECT created_by,subject,payload::text,error FROM event WHERE kind='lead.created'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!((event_creator, event_subject), (reset::SYSTEM, reset::SYSTEM));
-    assert_eq!(payload, serde_json::json!({}));
+    assert_eq!(payload, "{}");
     assert!(error.is_none());
 
     let preserved_actor: Uuid = sqlx::query_scalar(
