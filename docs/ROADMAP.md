@@ -1,5 +1,7 @@
 # Roadmap
 
+> For v1 the build runs from [BUILD.md](BUILD.md) milestones M0 to M10, written by one coding agent and audited afterwards ([decision 0010](decisions/0010-agent-builds-first-release.md)). The gates below still apply to pilots and go-live.
+
 Each milestone ends at a gate the owner signs off. Dates follow once feature lists are agreed.
 
 | # | Milestone | Gate |

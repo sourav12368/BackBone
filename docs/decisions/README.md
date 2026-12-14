@@ -15,5 +15,7 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0007](0007-one-install-per-client.md) | One private install per client | Accepted |
 | [0008](0008-whatsapp-and-invoicing.md) | WhatsApp (official API) and invoicing plugins | Accepted |
 | [0009](0009-tailwind-daisyui-themes.md) | Tailwind and daisyUI 5, one theme per brand | Proposed |
+| [0010](0010-agent-builds-first-release.md) | One coding agent builds v1 end to end, audit afterwards | Accepted |
+| [0011](0011-uk-eu-market.md) | Sell to UK and EU companies | Accepted |
 
-The product name, Backbone, was chosen by the owner on 2026-12-14.
+The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.
