@@ -432,6 +432,7 @@ struct Install;
 impl Action for Install {
     const NAME: &'static str = NAME;
     const CAPABILITY: &'static str = "core.install";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Install;
     const CHANGES_ACCESS: bool = true;
     type Input = Input;
     type Output = ();

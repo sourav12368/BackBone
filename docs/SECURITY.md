@@ -23,6 +23,7 @@
 | Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay; deletes only expired or inactive-person requests, one audited row at a time |
 | Logs | Structured, with secrets and personal data redacted |
 | Dependencies | `cargo audit` and `cargo deny` in CI; license allowlist excludes AGPL/GPL/SSPL |
+| Exports | CSV cells are escaped so a stored value cannot run as a spreadsheet formula (`core::csv`) |
 | Server | SSH keys only, firewall (80, 443, SSH), automatic security updates, non-root containers |
 | Backups | Encrypted, offsite, restore-tested weekly |
 
@@ -33,8 +34,8 @@
 - Marketing permission is separate from staff consent and is per channel (email, SMS, WhatsApp, phone). A permission names its basis: consent, soft opt-in (existing customers only, and only for individuals and sole traders) or legitimate interests (corporate subscribers only). Withdrawal, complaint, hard bounce or a manual decision writes a permanent suppression row, and every marketing send checks it before sending.
 - Marketing identifiers are not stored in clear: a keyed hash for matching and suppression checks, plus ciphertext for the screen that shows what was agreed. The suppression list is hash-only and cannot be enumerated.
 - Consent purposes and sources are bounded machine-readable slugs; active consent is unique per person and purpose, and withdrawal is timestamped.
-- Personal-data exports are generated in memory, audited and returned with no-store headers. They omit password hashes, authenticator seeds, session token hashes, reset-code material, event payloads and raw audit snapshots.
-- Erasure replaces direct person identifiers with a non-identifying tombstone, removes authentication and membership data, clears event payloads, and detaches consent history. Immutable audit rows retain only opaque person UUID references for accountability; the action layer does not write raw before/after snapshots.
+- Personal-data exports are generated in memory, audited and returned with no-store headers. They include only the caller's current password-reset request timestamps and allowlisted status history; they omit reset codes, code digests, leases, ciphertext/outbox payloads, retry and worker counters, password hashes, authenticator seeds, session token hashes, event payloads and raw audit snapshots. Reset status history is queried only by the authenticated person's subject UUID.
+- Erasure replaces direct person identifiers with a non-identifying tombstone, removes authentication and membership data, clears event payloads, and detaches consent history. Immutable audit rows retain only opaque person UUID references for accountability; the action layer does not write raw before/after snapshots. Free text (a reason, error or note) counts as personal data by default and is never written to audit metadata; the app role may insert only the reference columns and cannot update or delete audit rows.
 - Retention rules are declarative per data type. Saving a rule does not run deletion; scheduled enforcement is a separate milestone, and append-only audit is never deleted by retention jobs.
 - Retention rule changes require All-scope `admin.settings`; data-type slugs are validated and are never interpolated into SQL identifiers.
 - The processing register contains company-level categories and purposes plus controller/privacy contact details and administrator identifiers in revision history; it is not a store of individual subject records. Reads and writes are company-scoped and require All-scope `admin.settings`.
