@@ -32,7 +32,7 @@ pub struct Ctx<'a> {
     pub session_hash: &'a [u8; 32],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     Own,
     Team,
@@ -72,12 +72,12 @@ pub trait Action {
     ) -> impl Future<Output = Result<(Self::Output, Vec<Event>), ActionError>> + Send;
 }
 
-async fn lock<A: Action>(tx: &mut Tx<'_>) -> Result<(), ActionError> {
+async fn lock(exclusive: bool, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     // The next statement must see changes committed while we waited for the lock.
     sqlx::query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut **tx)
         .await?;
-    if A::CHANGES_ACCESS {
+    if exclusive {
         sqlx::query!("SELECT 1 AS locked FROM pg_advisory_xact_lock(1)")
             .fetch_one(&mut **tx)
             .await?;
@@ -89,8 +89,12 @@ async fn lock<A: Action>(tx: &mut Tx<'_>) -> Result<(), ActionError> {
     Ok(())
 }
 
-async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, ActionError> {
-    let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
+async fn access(
+    plugin: &str,
+    capability: &str,
+    ctx: &Ctx<'_>,
+    tx: &mut Tx<'_>,
+) -> Result<Access, ActionError> {
     if plugin != "core"
         && !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = $1", plugin)
             .fetch_optional(&mut **tx)
@@ -102,16 +106,26 @@ async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, Act
 
     let row = sqlx::query!(
         r#"
-        SELECT p.id, CASE WHEN r.superadmin THEN 'all' ELSE g.scope END AS "scope!"
-        FROM session s JOIN person p ON p.id = s.person_id
-        JOIN person_role pr ON pr.person_id = p.id JOIN role r ON r.id = pr.role_id
-        LEFT JOIN role_grant g ON g.role_id = r.id AND g.capability = $2
-        WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp() AND p.status = 'active'
-          AND (r.superadmin OR g.scope IS NOT NULL)
-        ORDER BY r.superadmin DESC, CASE g.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END
-        LIMIT 1 FOR SHARE OF s"#,
+        SELECT p.id,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id
+                WHERE pr.person_id=p.id AND r.superadmin
+            ) THEN 'all'
+            WHEN EXISTS (
+                SELECT 1 FROM person_capability c WHERE c.person_id=p.id AND c.scope='off'
+                AND (c.capability=$2 OR ($3 <> 'core' AND c.capability=$3 || '.view'))
+            ) THEN 'off'
+            ELSE COALESCE((
+                SELECT c.scope FROM person_capability c
+                WHERE c.person_id=p.id AND c.capability=$2 AND $2 <> 'superadmin'
+                ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END LIMIT 1
+            ),'off') END AS "scope!"
+        FROM session s JOIN person p ON p.id=s.person_id
+        WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
+        FOR SHARE OF s"#,
         &ctx.session_hash[..],
-        A::CAPABILITY
+        capability,
+        plugin
     )
     .fetch_optional(&mut **tx)
     .await?
@@ -126,6 +140,38 @@ async fn access<A: Action>(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Access, Act
         actor: row.id,
         scope,
     })
+}
+
+impl Access {
+    pub async fn covers(&self, owner: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
+        if self.actor == owner || self.scope == Scope::All {
+            return Ok(true);
+        }
+        if self.scope == Scope::Own {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar!(
+            r#"SELECT EXISTS(
+            SELECT 1 FROM active_team_member a JOIN active_team_member b USING(team_id)
+            WHERE a.person_id=$1 AND b.person_id=$2
+        ) AS "shared!""#,
+            self.actor,
+            owner
+        )
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+}
+
+/// Resolve permissions inside the caller's query transaction, before fetching any records.
+pub async fn authorize_read(
+    ctx: &Ctx<'_>,
+    plugin: &str,
+    capability: &str,
+    tx: &mut Tx<'_>,
+) -> Result<Access, ActionError> {
+    lock(false, tx).await?;
+    access(plugin, capability, ctx, tx).await
 }
 
 pub async fn run<A: Action>(ctx: &Ctx<'_>, input: A::Input) -> Result<A::Output, ActionError>
@@ -149,9 +195,12 @@ async fn dispatch<A: Action>(
 ) -> Result<A::Output, ActionError> {
     let mut tx = pool.begin().await?;
     input.validate()?;
-    lock::<A>(&mut tx).await?;
+    lock(A::CHANGES_ACCESS, &mut tx).await?;
     let mut actor = match authority {
-        Authority::Session(ctx) => access::<A>(ctx, &mut tx).await?,
+        Authority::Session(ctx) => {
+            let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
+            access(plugin, A::CAPABILITY, ctx, &mut tx).await?
+        }
         Authority::Install(actor) if A::NAME == install::NAME => Access {
             actor,
             scope: Scope::All,
@@ -170,7 +219,11 @@ async fn dispatch<A: Action>(
         }
         _ => return Err(ActionError::Denied),
     };
-    actor.scope = A::authorize(&actor, &input, &mut tx).await?;
+    let requested = A::authorize(&actor, &input, &mut tx).await?;
+    if requested > actor.scope {
+        return Err(ActionError::Denied);
+    }
+    actor.scope = requested;
     let (output, events) = A::execute(&actor, input, &mut tx).await?;
     let subject = events.first().map_or(actor.actor, |e| e.subject);
     for event in events {

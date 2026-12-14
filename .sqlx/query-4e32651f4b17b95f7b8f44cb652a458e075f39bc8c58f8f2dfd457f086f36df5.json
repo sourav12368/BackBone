@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(\n            SELECT 1 FROM active_team_member a JOIN active_team_member b USING(team_id)\n            WHERE a.person_id=$1 AND b.person_id=$2\n        ) AS \"shared!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "shared!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4e32651f4b17b95f7b8f44cb652a458e075f39bc8c58f8f2dfd457f086f36df5"
+}
