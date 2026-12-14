@@ -198,7 +198,9 @@ async fn seed_processing_register(
                 "session creation and expiry timestamps",
             ],
             recipient_categories: &["authorised security administrators", "hosting provider"],
-            subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
+            subprocessor_categories: &[
+                "cloud hosting provider (identify legal entity and location)",
+            ],
             retention_criteria: "Sessions expire at their recorded expiry time; review the cleanup period. The linked placeholder rule is disabled and no scheduled deletion is active.",
             security_measures: "Opaque token hashes, secure HTTP-only cookies, expiry checks and restricted database access.",
         },
@@ -295,7 +297,10 @@ async fn seed_processing_register(
                 "erasure action metadata",
                 "completion timestamp",
             ],
-            recipient_categories: &["authorised privacy contact", "authorised company administrators"],
+            recipient_categories: &[
+                "authorised privacy contact",
+                "authorised company administrators",
+            ],
             subprocessor_categories: &[],
             retention_criteria: "Retain only the minimum evidence needed to demonstrate completion; the linked placeholder rule is disabled.",
             security_measures: "Permission-checked erasure, removal of credentials and memberships, anonymisation and append-only audit references.",
