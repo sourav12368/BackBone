@@ -23,6 +23,3 @@ unicode-segmentation.workspace = true
 fluent-bundle.workspace = true
 unic-langid.workspace = true
 subtle.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true
