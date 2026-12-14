@@ -31,8 +31,7 @@ fn valid_text(value: &str, max: usize) -> bool {
 }
 
 fn valid_categories(values: &[String]) -> bool {
-    (1..=20).contains(&values.len())
-        && values.iter().all(|value| valid_text(value, 120))
+    (1..=20).contains(&values.len()) && values.iter().all(|value| valid_text(value, 120))
 }
 
 impl Validate for ProcessingActivityInput {
@@ -187,10 +186,7 @@ impl Action for Save {
     }
 }
 
-pub async fn save(
-    ctx: &Ctx<'_>,
-    input: ProcessingActivityInput,
-) -> Result<(), ActionError> {
+pub async fn save(ctx: &Ctx<'_>, input: ProcessingActivityInput) -> Result<(), ActionError> {
     run::<Save>(ctx, input).await
 }
 
