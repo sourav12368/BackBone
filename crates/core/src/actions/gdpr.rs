@@ -110,6 +110,7 @@ pub struct ActivityMetadata {
     pub relationship: String,
 }
 
+#[derive(serde::Deserialize)]
 struct ExportInput;
 impl Validate for ExportInput {
     fn validate(&self) -> Result<(), ActionError> {
