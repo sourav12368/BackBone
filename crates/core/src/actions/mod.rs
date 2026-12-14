@@ -8,6 +8,7 @@ pub mod erase;
 pub mod gdpr;
 pub mod install;
 pub mod plugins;
+pub mod processing;
 pub mod reset;
 pub mod retention;
 pub mod sessions;
