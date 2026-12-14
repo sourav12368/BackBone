@@ -36,6 +36,20 @@ Projects, daily work, HR and payroll, leads, WhatsApp, invoices and automation i
 > [!IMPORTANT]
 > **Coding agent, start here:** [AGENTS.md](AGENTS.md) for the rules, then [docs/BUILD.md](docs/BUILD.md) for milestones M0 to M10 and their definition of done, then [docs/CODING.md](docs/CODING.md) for the workspace layout, action layer, data model and conventions. Build the milestones in order, one pull request each.
 
+## Run locally
+
+From a fresh checkout with Docker Compose v2, Bash and OpenSSL, run these commands at the repository root. On Windows use Git Bash.
+
+```bash
+bash scripts/local-env.sh
+docker compose up --build -d --wait
+curl --retry 10 --retry-connrefused -fsS -i http://localhost:8080/healthz
+```
+
+Expect HTTP 200 and an empty body. Compose waits for Postgres 17 before starting the app. The probe checks HTTP liveness only. The first command creates a private `.env` and refuses to overwrite it. Keep it with the local database volume. Use `docker compose down` to stop both services and keep the volume.
+
+To build CSS separately, run `npm ci` then `npm run build:css`. For native development use `cargo run -p backbone`. The binary reads `LISTEN_ADDR` from the process environment and defaults to loopback.
+
 ## Why Backbone
 
 | | |

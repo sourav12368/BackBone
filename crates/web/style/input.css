@@ -1,0 +1,6 @@
+@import "tailwindcss" source(none);
+@source "../src";
+@source "../../plugins";
+@plugin "daisyui" {
+  themes: false;
+}

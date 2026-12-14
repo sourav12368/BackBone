@@ -17,5 +17,7 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0009](0009-tailwind-daisyui-themes.md) | Tailwind and daisyUI 5, one theme per brand | Proposed |
 | [0010](0010-agent-builds-first-release.md) | One coding agent builds v1 end to end, audit afterwards | Accepted |
 | [0011](0011-uk-eu-market.md) | Sell to UK and EU companies | Accepted |
+| [0012](0012-advisor-log.md) | Record architecture consultations | Proposed |
+| [0013](0013-health-probes.md) | Separate liveness and database readiness | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.

@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!package.json
+!package-lock.json
+!crates/
+!crates/**
+crates/web/assets/dist/
