@@ -1,0 +1,95 @@
+# Function map
+
+Every action Backbone offers, by plugin. This is the contract agents build against and auditors check. Status: **planned** (design phase). Update this file in the same PR that adds or changes an action.
+
+Format: `plugin.action` — who can call it (capability, scope) — what it does — events published.
+
+## core
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `core.sign_in` | public | Password check, TOTP if required, new session | `session.started` |
+| `core.sign_out` | self | Ends session | `session.ended` |
+| `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
+| `core.person_deactivate` | `admin.people` | Ends all sessions at once, keeps history | `person.deactivated` |
+| `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
+| `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
+| `core.plugin_toggle` | `superadmin` | Switches a plugin on or off, checks dependencies | `plugin.toggled` |
+| `core.brand_update` | `superadmin` | Changes run-time brand overrides | `brand.changed` |
+
+## my_work
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `my_work.list` | self | Today, week, month, overdue for the caller | — |
+| `my_work.team_list` | `my_work.team` (Team/All) | Done, due and overdue counts per person | — |
+| `my_work.duty_save` | `my_work.duties` | Creates or edits a recurring duty | `duty.changed` |
+| `my_work.task_complete` | owner of task | Marks done | `task.completed` |
+
+## projects
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `projects.project_save` | `projects.edit` | Create or edit project | `project.created` |
+| `projects.task_save` | `projects.edit` | Create or edit task, assign, due date | `task.created` |
+| `projects.time_log` | assignee | Log time on a task | `time.logged` |
+
+## leads
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `leads.ingest_meta` | system (webhook, signature verified) | Fetch lead from Meta by id, dedupe, assign | `lead.created` |
+| `leads.ingest_form` | system (signed source token) | Web form or CSV import, dedupe, assign | `lead.created` |
+| `leads.stage_move` | `leads.edit` (Own/Team/All) | Moves stage; requires next follow-up unless closed | `lead.stage_changed` |
+| `leads.followup_set` | `leads.edit` | Sets next follow-up date and type | `followup.due` (when due) |
+| `leads.log_contact` | `leads.edit` | Call, message or meeting note | `lead.contacted` |
+| `leads.radar` | `leads.view` | Leads and follow-ups going cold, by owner | — |
+
+## people
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `people.check_in` / `people.check_out` | self | Web attendance | `attendance.marked` |
+| `people.leave_request` | self | Request leave | `leave.requested` |
+| `people.leave_decide` | `people.approve` (Team/All), or signed one-time link | Approve or reject | `leave.decided` |
+
+## payroll
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `payroll.pay_item_save` | `payroll.setup` | Named formula, e.g. `base * days_present / working_days` | `pay_item.changed` |
+| `payroll.run_draft` | `payroll.run` | Calculates all payslips for a month with workings | `payroll.drafted` |
+| `payroll.run_approve` | `payroll.approve` | Approves draft | `payroll.approved` |
+| `payroll.run_lock` | `payroll.approve` | Locks month; changes need a correction run | `payroll.locked` |
+| `payroll.payslip_view` | self, or `payroll.view` | Payslip with line-by-line workings, PDF | — |
+
+## whatsapp
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `whatsapp.webhook_receive` | system (signature verified) | Inbound message or status | `whatsapp.message_received` |
+| `whatsapp.send_template` | `whatsapp.send` | Approved template to an opted-in number | `whatsapp.message_sent` |
+| `whatsapp.reply` | `whatsapp.send` | Free-form reply inside the 24-hour window | `whatsapp.message_sent` |
+| `whatsapp.optin_record` | `whatsapp.send` or system | Records consent with source and time | `whatsapp.optin` |
+
+## finance
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `finance.estimate_save` | `finance.edit` | Create or edit estimate | — |
+| `finance.invoice_issue` | `finance.edit` | Numbered invoice, tax lines, PDF | `invoice.issued` |
+| `finance.payment_record` | `finance.edit` | Payment against invoice | `payment.received` |
+
+## automation
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `automation.rule_save` | `automation.edit` | WHEN / IF / THEN rule from dropdowns | `rule.changed` |
+| `automation.rule_test` | `automation.edit` | Dry run against a sample record | — |
+
+## reports
+
+| Action | Capability | Does | Events |
+| --- | --- | --- | --- |
+| `reports.digest_schedule` | `reports.edit` | Daily, weekly, monthly owner summary by email or WhatsApp | — |
+| `reports.dashboard` | `reports.view` | Role dashboard | — |

@@ -1,0 +1,42 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Frontend (CSS build only)
+node_modules/
+/crates/web/assets/dist/
+*.css.map
+npm-debug.log*
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+
+# Local data
+/backups/
+/data/
+*.sql.gz
+*.dump
+*.sqlite
+*.db
+
+# Agent and editor scratch (status goes in issues and PRs, not files)
+.claude/settings.local.json
+.codex/
+.antigravity/
+.cursor/
+.idea/
+.vscode/
+*.swp
+*.log
+tmp/
+
+# OS
+.DS_Store
+Thumbs.db

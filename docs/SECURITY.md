@@ -1,0 +1,36 @@
+# Security
+
+## Principles
+
+1. Deny by default. Every read and action checks permission and scope on the server.
+2. One action layer, so there is one place to audit.
+3. Least data: collect what a feature needs, encrypt what is sensitive, delete or anonymise on request.
+4. Every security-relevant change is in the audit log.
+
+## Controls
+
+| Area | Control |
+| --- | --- |
+| Transport | HTTPS only, HSTS, strict CSP, secure headers |
+| Sign-in | Argon2id; rate limit and lockout; TOTP required for owner, admins and anyone who sees pay; passkeys later |
+| Sessions | Server-side, HTTP-only, SameSite=Strict cookies; expiry; revocable from Admin; all ended on deactivation |
+| CSRF | Same-site cookies plus origin checks on every state-changing request |
+| Authorization | Capability + scope checks in every action and read; PostgreSQL RLS on pay and personal tables |
+| Data at rest | Field-level encryption for salary, bank, ID numbers, phone numbers; key outside the database |
+| Secrets | Meta, WhatsApp and SMTP credentials encrypted, decrypted only in the worker that uses them |
+| Webhooks | Meta and WhatsApp signatures verified before anything is stored; source tokens for web forms |
+| One-time links | Approval links are single-use, short-lived, scoped to one decision, audited |
+| Logs | Structured, with secrets and personal data redacted |
+| Dependencies | `cargo audit` and `cargo deny` in CI; license allowlist excludes AGPL/GPL/SSPL |
+| Server | SSH keys only, firewall (80, 443, SSH), automatic security updates, non-root containers |
+| Backups | Encrypted, offsite, restore-tested weekly |
+
+## Privacy
+
+- India's DPDP Act applies to staff and lead data; GDPR for clients abroad.
+- Consent recorded for leads and WhatsApp opt-in, with source and time.
+- Telemetry from client installs only as disclosed in the client contract; usage counts, never personal data.
+
+## Audit process
+
+Codex reviews every PR for security. Before go-live: full Codex audit, an independent security review and penetration test, a load test and a restore drill. No open high or critical findings at go-live.
