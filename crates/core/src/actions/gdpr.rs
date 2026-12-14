@@ -105,7 +105,6 @@ pub struct EventMetadata {
 pub struct ActivityMetadata {
     pub id: String,
     pub action: String,
-    pub actor_kind: String,
     pub occurred_at: String,
     pub relationship: String,
 }
@@ -247,7 +246,7 @@ impl Action for Export {
         .fetch_all(&mut **tx)
         .await?;
         let activity = sqlx::query_as::<_, ActivityMetadata>(
-            "SELECT id::text AS id,action,actor_kind,at::text AS occurred_at,
+            "SELECT id::text AS id,action,at::text AS occurred_at,
                     CASE WHEN actor=$1 AND subject=$1 AND created_by=$1 THEN 'created_performed_and_about_person'
                          WHEN actor=$1 AND subject=$1 THEN 'performed_and_about_person'
                          WHEN subject=$1 THEN 'about_person'
