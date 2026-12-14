@@ -112,4 +112,5 @@ Exact columns are decided in each milestone's migration; keep this table in step
 - **Tests**: unit tests beside the code; integration tests per crate in `tests/` against a real Postgres (testcontainers or the CI service). Each action has allowed, refused and audit tests.
 - **Config**: environment variables only, documented in `.env.example`. Secrets never in `setting` rows unless encrypted.
 - **Logging**: structured `tracing` events; never log tokens, passwords, pay or personal fields.
+- **Exports**: every CSV cell goes through `core::csv`. A cell starting with `=`, `+`, `-`, `@`, tab or carriage return is prefixed with `'` unless it is a plain number or phone number, so a stored value cannot run as a spreadsheet formula. JSON exports are not escaped; they must round-trip exactly.
 - **Comments**: explain why, not what. No commented-out code.

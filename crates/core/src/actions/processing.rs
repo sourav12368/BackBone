@@ -446,10 +446,6 @@ pub async fn history(
     Ok(revisions)
 }
 
-fn csv_field(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
-}
-
 fn csv_for(activities: Vec<ProcessingActivity>) -> String {
     let headers = [
         "data_type",
@@ -477,12 +473,7 @@ fn csv_for(activities: Vec<ProcessingActivity>) -> String {
         "reviewed_at",
         "next_review_at",
     ];
-    let mut output = headers
-        .iter()
-        .map(|field| csv_field(field))
-        .collect::<Vec<_>>()
-        .join(",");
-    output.push_str("\r\n");
+    let mut output = crate::csv::row(headers);
     for item in activities {
         let fields = [
             item.data_type,
@@ -510,14 +501,7 @@ fn csv_for(activities: Vec<ProcessingActivity>) -> String {
             item.reviewed_at.unwrap_or_default(),
             item.next_review_at,
         ];
-        output.push_str(
-            &fields
-                .iter()
-                .map(|field| csv_field(field))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        output.push_str("\r\n");
+        output.push_str(&crate::csv::row(fields));
     }
     output
 }

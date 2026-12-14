@@ -640,7 +640,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
         &ctx,
         processing::ProcessingActivityInput {
             data_type: "staff_records".to_owned(),
-            name: "Staff and payroll records".to_owned(),
+            name: "=Staff and payroll records".to_owned(),
             purpose: "Manage employment, payroll and statutory reporting".to_owned(),
             lawful_basis: "legal_obligation".to_owned(),
             data_subject_categories: vec!["employees".to_owned(), "former employees".to_owned()],
@@ -673,15 +673,15 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
     let updated = processing::list(&ctx).await.unwrap();
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].id, original_id);
-    assert_eq!(updated[0].name, "Staff and payroll records");
+    assert_eq!(updated[0].name, "=Staff and payroll records");
     assert_eq!(updated[0].lawful_basis, "legal_obligation");
     assert!(updated[0].reviewed_at.is_some());
     assert_eq!(updated[0].controller_name, "Test Company");
     let revisions = processing::history(&ctx, "staff_records").await.unwrap();
     assert_eq!(revisions.len(), 2);
-    assert!(revisions[0].snapshot.contains("Staff and payroll records"));
+    assert!(revisions[0].snapshot.contains("=Staff and payroll records"));
     let csv = processing::export_csv(&ctx).await.unwrap();
-    assert!(csv.contains("\"Staff and payroll records\""));
+    assert!(csv.contains("\"'=Staff and payroll records\""));
     let exports: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_entry WHERE action='core.processing_activity_export'",
     )
