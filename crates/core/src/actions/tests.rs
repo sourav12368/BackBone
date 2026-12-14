@@ -151,17 +151,17 @@ async fn reset_cleanup_removes_expired_and_inactive_but_preserves_active_queue(p
         (TARGET, "1 hour", vec![0xB2; 64]),
         (third, "-1 minute", vec![0xC3; 64]),
     ] {
-        let sql = format!(
+        sqlx::query(
             "INSERT INTO password_reset
                 (id,created_by,person_id,code_digest,expires_at,outbox_enc)
              VALUES ($1,$2,$3,decode(repeat('11',32),'hex'),
-                     clock_timestamp()+interval '{interval}',$4)"
-        );
-        sqlx::query(&sql)
+                     clock_timestamp()+$5::interval,$4)",
+        )
             .bind(Uuid::now_v7())
             .bind(reset::SYSTEM)
             .bind(person_id)
             .bind(payload)
+            .bind(interval)
             .execute(&pool)
             .await
             .unwrap();
