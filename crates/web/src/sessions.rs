@@ -437,7 +437,11 @@ async fn download_export(
         session_hash: &hash,
     })
     .await
-    .map_err(plugin_failure)?;
+    .map_err(|error| match error {
+        ActionError::Denied => StatusCode::UNAUTHORIZED,
+        ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    })?;
     let json = serde_json::to_vec_pretty(&data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let person = &data.person;
