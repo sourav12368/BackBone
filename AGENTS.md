@@ -72,6 +72,7 @@ Never put docs, plans, reports, prompts, agent notes, task lists, audit output o
 | --- | --- |
 | `docs/PRODUCT.md`, `ARCHITECTURE.md`, `PLUGINS.md`, `FUNCTIONS.md`, `SECURITY.md`, `DEPLOYMENT.md`, `ROADMAP.md`, `REFERENCES.md`, `REPOSITORY.md`, `BUILD.md`, `CODING.md` | The living docs. Update them; do not create parallel versions (`ARCHITECTURE_v2.md`, `NEW_PLAN.md`) |
 | `docs/decisions/NNNN-slug.md` | Decision records (copy `0000-template.md`) |
+| `docs/advisor/LOG.md` | Numbered architecture questions, advice and decisions. No transcripts or sensitive data |
 | `docs/design/` | Design-phase material: prototypes, data model, permission grid, screen specs |
 | `docs/plugins/<plugin>.md` | One deeper spec per plugin, when `PLUGINS.md` is not enough |
 | `docs/assets/` | Images used by docs and the README, such as the Backbone logo (`svg`, `png`, `webp`). Client logos go in `brand/` |

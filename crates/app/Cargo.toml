@@ -1,0 +1,10 @@
+[package]
+name = "backbone"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+backbone-web.workspace = true
+tokio.workspace = true
