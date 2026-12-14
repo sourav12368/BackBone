@@ -27,6 +27,9 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.retention_list` | `admin.settings` (All) | Lists configured retention periods | read only |
 | `core.processing_activity_save` | `admin.settings` (All) | Creates or updates the company's GDPR processing register | `processing.activity_changed` |
 | `core.processing_activity_list` | `admin.settings` (All) | Lists the company's processing activities | read only |
+| `core.processing_activity_history` | `admin.settings` (All) | Lists append-only snapshots for one processing activity | read only |
+
+The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`.
 | `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
