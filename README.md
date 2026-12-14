@@ -14,7 +14,7 @@
 Projects, daily work, HR and payroll, leads, WhatsApp, invoices and automation in one fast, private, white-label app.
 
 [![CI](https://github.com/sourav12368/BackBone/actions/workflows/ci.yml/badge.svg)](https://github.com/sourav12368/BackBone/actions/workflows/ci.yml)
-![Status](https://img.shields.io/badge/status-design%20phase-orange?style=flat-square)
+![Status](https://img.shields.io/badge/status-build%20phase-orange?style=flat-square)
 ![License](https://img.shields.io/badge/license-proprietary-lightgrey?style=flat-square)
 ![For](https://img.shields.io/badge/for-50%E2%80%93200%20staff-blue?style=flat-square)
 
@@ -31,7 +31,10 @@ Projects, daily work, HR and payroll, leads, WhatsApp, invoices and automation i
 </div>
 
 > [!NOTE]
-> **Design phase.** No application code yet. This repo holds the plan, the architecture and the rules every contributor, human or AI agent, follows. Code starts after the design gate in the [roadmap](docs/ROADMAP.md).
+> **Build phase.** v1 is being built by a coding agent from [docs/BUILD.md](docs/BUILD.md). The working name "Backbone" and the payroll scope are still open decisions.
+
+> [!IMPORTANT]
+> **Coding agent, start here:** [AGENTS.md](AGENTS.md) for the rules, then [docs/BUILD.md](docs/BUILD.md) for milestones M0 to M10 and their definition of done, then [docs/CODING.md](docs/CODING.md) for the workspace layout, action layer, data model and conventions. Build the milestones in order, one pull request each.
 
 ## Why Backbone
 
@@ -131,6 +134,7 @@ crates/ brand/ migrations/ deploy/    planned, see AGENTS.md
 
 | If you are... | Read |
 | --- | --- |
+| The coding agent building v1 | [docs/BUILD.md](docs/BUILD.md), then [docs/CODING.md](docs/CODING.md) |
 | An AI agent or new developer | [AGENTS.md](AGENTS.md), then [UBIQUITOUS_LANGUAGE.md](UBIQUITOUS_LANGUAGE.md) |
 | Reviewing the product | [docs/PRODUCT.md](docs/PRODUCT.md) |
 | Reviewing the design | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PLUGINS.md](docs/PLUGINS.md) |
