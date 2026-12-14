@@ -2410,3 +2410,59 @@ async fn export_ledger_covers_every_table_that_references_a_person(pool: PgPool)
         }
     }
 }
+
+/// `dispatch` is the only code that may write an audit entry, so an action cannot skip
+/// or duplicate one: it either goes through `dispatch` (one entry, same transaction) or
+/// it cannot write one at all. This fails when new code calls the audit writer, or
+/// inserts into `audit_entry`, from anywhere else.
+#[test]
+fn only_dispatch_writes_audit_entries() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for crate_dir in [
+        "src",
+        "../web/src",
+        "../worker/src",
+        "../cli/src",
+        "../app/src",
+    ] {
+        sources(&root.join(crate_dir), &mut files);
+    }
+    let mut offenders = Vec::new();
+    for file in files {
+        let name = file.to_string_lossy().replace('\\', "/");
+        let allowed = name.ends_with("core/src/audit.rs")
+            || name.ends_with("src/actions/mod.rs")
+            || name.ends_with("src/actions/tests.rs");
+        if allowed {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        // Test modules may inspect or break the table on purpose; only look at code
+        // that is not inside a `#[cfg(test)]` module at the end of a file.
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        for needle in [
+            "record_person(",
+            "record_system(",
+            "INSERT INTO audit_entry",
+        ] {
+            if code.contains(needle) {
+                offenders.push(format!("{name}: {needle}"));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "audit entries must only be written by dispatch: {offenders:?}"
+    );
+}
