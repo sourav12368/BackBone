@@ -5,6 +5,7 @@ pub struct Erase;
 impl Action for Erase {
     const NAME: &'static str = "core.person_erase";
     const CAPABILITY: &'static str = "admin.people";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = true;
     type Input = Uuid;
     type Output = ();

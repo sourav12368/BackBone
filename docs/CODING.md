@@ -67,6 +67,7 @@ Every change goes through one runner:
 pub trait Action {
     const NAME: &'static str;            // "leads.stage_move"
     const CAPABILITY: Capability;        // leads.edit
+    const AUTHORITY: AuthorityKind;      // session, self session, install, reset, ...
     type Input: DeserializeOwned + Validate;
     type Output: Serialize;
 
@@ -74,6 +75,8 @@ pub trait Action {
     async fn execute(ctx: &Ctx, input: Self::Input, tx: &mut Tx) -> Result<(Self::Output, Vec<Event>), ActionError>;
 }
 ```
+
+The runner establishes the caller from the authority the action declares. It never matches the action name: a renamed action cannot change who may run it, and a declared authority that the entry point does not provide is refused before validation and before any write.
 
 `core::actions::run::<A>(ctx, input)` opens a transaction, validates, authorizes, executes, writes the events and one audit entry, then commits. Screens, JSON endpoints, automation rules, the worker and the CLI all call `run`. Nothing else writes to the database. A plugin that switched off makes `run` return `PluginDisabled`.
 

@@ -132,6 +132,7 @@ struct Export;
 impl Action for Export {
     const NAME: &'static str = "core.person_export";
     const CAPABILITY: &'static str = "self";
+    const AUTHORITY: AuthorityKind = AuthorityKind::SelfSession;
     const CHANGES_ACCESS: bool = false;
     type Input = ExportInput;
     type Output = PersonExport;
