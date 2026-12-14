@@ -1,6 +1,7 @@
 """Exercise the real install command only in the disposable Compose CI job."""
 
 import base64
+import csv
 import hmac
 import http.client
 import io
@@ -141,6 +142,9 @@ with zipfile.ZipFile(io.BytesIO(export_archive)) as archive:
     exported = json.loads(archive.read("personal-data.json"))
     if exported["person"]["email"] != "owner@example.invalid":
         raise RuntimeError("Personal data export returned the wrong person")
+    person_rows = list(csv.DictReader(io.StringIO(archive.read("person.csv").decode())))
+    if len(person_rows) != 1 or person_rows[0]["email"] != "owner@example.invalid":
+        raise RuntimeError("Personal data CSV does not match the JSON export")
     serialised = json.dumps(exported)
     for secret in ("password_hash", "seed_enc", "token_hash", "outbox_enc", "code_digest"):
         if secret in serialised:
