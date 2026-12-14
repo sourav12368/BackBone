@@ -9,6 +9,21 @@ pub struct EraseInput {
     pub target: Uuid,
     pub confirm_email: String,
     pub reason: String,
+    /// The TOTP step the caller proved with a fresh code. Only [`erase`] sets it,
+    /// after checking the code, so a client can never send it.
+    #[serde(skip)]
+    step: Option<i64>,
+}
+
+impl EraseInput {
+    pub fn new(target: Uuid, confirm_email: String, reason: String) -> Self {
+        Self {
+            target,
+            confirm_email,
+            reason,
+            step: None,
+        }
+    }
 }
 
 impl Validate for EraseInput {
@@ -125,6 +140,12 @@ impl Action for Erase {
         tx: &mut Tx<'_>,
     ) -> Result<((), Vec<Event>), ActionError> {
         let target = input.target;
+        // A code is good for one use: a replayed or stale step is refused, and a
+        // later failure in this transaction gives the code back.
+        let step = input.step.ok_or(ActionError::StepUp)?;
+        sessions::consume_step(tx, access.actor, step)
+            .await
+            .map_err(|_| ActionError::StepUp)?;
         let email = sqlx::query_scalar::<_, String>(
             "SELECT email FROM person WHERE id=$1 AND anonymized_at IS NULL FOR UPDATE",
         )
@@ -297,7 +318,29 @@ impl Action for SetHold {
     }
 }
 
-pub async fn erase(ctx: &Ctx<'_>, input: EraseInput) -> Result<(), ActionError> {
+/// Erase a person after the signed-in admin proves who they are again with a
+/// fresh authenticator code. Retyping the email confirms the target; the code
+/// is the step-up that confirms the caller.
+pub async fn erase(
+    ctx: &Ctx<'_>,
+    key: &[u8; 32],
+    mut input: EraseInput,
+    code: &str,
+) -> Result<(), ActionError> {
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ActionError::StepUp);
+    }
+    let (actor, seed) = sqlx::query_as::<_, (Uuid, Vec<u8>)>(
+        "SELECT p.id,t.seed_enc FROM session s
+         JOIN person p ON p.id=s.person_id JOIN totp t ON t.person_id=p.id
+         WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'",
+    )
+    .bind(&ctx.session_hash[..])
+    .fetch_optional(ctx.pool)
+    .await?
+    .ok_or(ActionError::Denied)?;
+    input.step =
+        Some(sessions::verify_step(key, actor, &seed, code).map_err(|_| ActionError::StepUp)?);
     run::<Erase>(ctx, input).await
 }
 

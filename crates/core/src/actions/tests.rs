@@ -4,11 +4,55 @@ const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
 
 fn erase_input(target: Uuid, confirm_email: &str, reason: &str) -> erase::EraseInput {
-    erase::EraseInput {
-        target,
-        confirm_email: confirm_email.to_owned(),
-        reason: reason.to_owned(),
-    }
+    erase::EraseInput::new(target, confirm_email.to_owned(), reason.to_owned())
+}
+
+const STEP_UP_KEY: [u8; 32] = [7; 32];
+const STEP_UP_SECRET: &[u8] = b"12345678901234567890";
+
+/// Give a person a real encrypted authenticator seed, as sign-in expects.
+async fn seal_seed(pool: &PgPool, person: Uuid, secret: &[u8]) {
+    use chacha20poly1305::{
+        XChaCha20Poly1305,
+        aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    };
+    let cipher = XChaCha20Poly1305::new((&STEP_UP_KEY).into());
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut sealed = nonce.to_vec();
+    sealed.extend(
+        cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: secret,
+                    aad: format!("totp.seed:{person}").as_bytes(),
+                },
+            )
+            .unwrap(),
+    );
+    sqlx::query(
+        "INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
+         VALUES (gen_random_uuid(),$1,$1,$2,0)
+         ON CONFLICT (person_id) DO UPDATE SET seed_enc=$2,last_totp_step=0",
+    )
+    .bind(person)
+    .bind(sealed)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn current_code(secret: &[u8]) -> String {
+    totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, secret.to_vec())
+        .unwrap()
+        .generate_current()
+        .unwrap()
+}
+
+/// Erase as the fixture admin with a fresh, unused authenticator code.
+async fn erase_stepped_up(ctx: &Ctx<'_>, input: erase::EraseInput) -> Result<(), ActionError> {
+    seal_seed(ctx.pool, ACTOR, STEP_UP_SECRET).await;
+    erase::erase(ctx, &STEP_UP_KEY, input, &current_code(STEP_UP_SECRET)).await
 }
 
 async fn fixture(pool: &PgPool) -> Ctx<'_> {
@@ -319,7 +363,7 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     .await
     .unwrap();
 
-    erase::erase(
+    erase_stepped_up(
         &ctx,
         erase_input(TARGET, "2@example.invalid", "Employee left the company"),
     )
@@ -459,7 +503,7 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
     assert_eq!((audit_count, erased_events), (1, 1));
 
     assert_eq!(
-        erase::erase(
+        erase_stepped_up(
             &ctx,
             erase_input(TARGET, "2@example.invalid", "Employee left the company")
         )
@@ -478,10 +522,13 @@ async fn person_erasure_anonymises_account_and_preserves_audit(pool: PgPool) {
 async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgPool) {
     let ctx = fixture(&pool).await;
     let target = || erase_input(TARGET, "2@example.invalid", "Employee left the company");
-    assert_eq!(erase::erase(&ctx, target()).await, Err(ActionError::Denied));
+    assert_eq!(
+        erase_stepped_up(&ctx, target()).await,
+        Err(ActionError::Denied)
+    );
     grant(&pool).await;
     assert_eq!(
-        erase::erase(&ctx, erase_input(ACTOR, "1@example.invalid", "Self")).await,
+        erase_stepped_up(&ctx, erase_input(ACTOR, "1@example.invalid", "Self")).await,
         Err(ActionError::Denied)
     );
     sqlx::raw_sql(
@@ -496,7 +543,10 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(erase::erase(&ctx, target()).await, Err(ActionError::Denied));
+    assert_eq!(
+        erase_stepped_up(&ctx, target()).await,
+        Err(ActionError::Denied)
+    );
     let audits: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.person_erase'")
             .fetch_one(&pool)
@@ -1557,7 +1607,7 @@ async fn person_erasure_needs_the_current_email_and_a_reason(pool: PgPool) {
     let ctx = fixture(&pool).await;
     grant(&pool).await;
     assert_eq!(
-        erase::erase(
+        erase_stepped_up(
             &ctx,
             erase_input(TARGET, "1@example.invalid", "Employee left")
         )
@@ -1565,17 +1615,17 @@ async fn person_erasure_needs_the_current_email_and_a_reason(pool: PgPool) {
         Err(ActionError::Confirmation)
     );
     assert_eq!(
-        erase::erase(&ctx, erase_input(TARGET, "", "Employee left")).await,
+        erase_stepped_up(&ctx, erase_input(TARGET, "", "Employee left")).await,
         Err(ActionError::Confirmation)
     );
     for reason in ["", "  ", "no"] {
         assert_eq!(
-            erase::erase(&ctx, erase_input(TARGET, "2@example.invalid", reason)).await,
+            erase_stepped_up(&ctx, erase_input(TARGET, "2@example.invalid", reason)).await,
             Err(ActionError::Reason)
         );
     }
     assert_eq!(
-        erase::erase(
+        erase_stepped_up(
             &ctx,
             erase_input(Uuid::nil(), "2@example.invalid", "Employee left")
         )
@@ -1612,7 +1662,7 @@ async fn legal_hold_and_legal_retention_block_erasure(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(
-        erase::erase(
+        erase_stepped_up(
             &ctx,
             erase_input(TARGET, "2@example.invalid", "Employee left")
         )
@@ -1639,7 +1689,7 @@ async fn legal_hold_and_legal_retention_block_erasure(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(
-        erase::erase(
+        erase_stepped_up(
             &ctx,
             erase_input(TARGET, "2@example.invalid", "Employee left")
         )
@@ -1652,7 +1702,7 @@ async fn legal_hold_and_legal_retention_block_erasure(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    erase::erase(
+    erase_stepped_up(
         &ctx,
         erase_input(TARGET, "2@example.invalid", "Employee left"),
     )
@@ -1744,4 +1794,75 @@ fn app_role_cannot_rewrite_event_history() {
     assert!(!script.contains("GRANT UPDATE (created_by, subject, payload"));
     assert!(script.contains("REVOKE UPDATE, DELETE, TRUNCATE ON event FROM app;"));
     assert!(script.contains("GRANT INSERT (id, created_by, kind, subject) ON event TO app;"));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn erasure_needs_a_fresh_authenticator_code_from_the_caller(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    seal_seed(&pool, ACTOR, STEP_UP_SECRET).await;
+    let input = || erase_input(TARGET, "2@example.invalid", "Employee left");
+    let code = current_code(STEP_UP_SECRET);
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    for bad in [wrong, "12345", "abcdef", ""] {
+        assert_eq!(
+            erase::erase(&ctx, &STEP_UP_KEY, input(), bad).await,
+            Err(ActionError::StepUp),
+            "{bad:?}"
+        );
+    }
+    // A code for someone else's seed is not the caller's proof.
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            &STEP_UP_KEY,
+            input(),
+            &current_code(b"another-secret-0000000")
+        )
+        .await,
+        Err(ActionError::StepUp)
+    );
+    let erased: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person WHERE anonymized_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(erased, 0);
+
+    // A failed confirmation gives the code back; the next attempt can use it.
+    assert_eq!(
+        erase::erase(
+            &ctx,
+            &STEP_UP_KEY,
+            erase_input(TARGET, "nobody@example.invalid", "Employee left"),
+            &code
+        )
+        .await,
+        Err(ActionError::Confirmation)
+    );
+    // A code already used in this 30 second window cannot be replayed.
+    sqlx::query("UPDATE totp SET last_totp_step=floor(extract(epoch FROM clock_timestamp())/30)::bigint WHERE person_id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        erase::erase(&ctx, &STEP_UP_KEY, input(), &code).await,
+        Err(ActionError::StepUp)
+    );
+
+    sqlx::query("UPDATE totp SET last_totp_step=0 WHERE person_id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase::erase(&ctx, &STEP_UP_KEY, input(), &code)
+        .await
+        .unwrap();
+    let step: i64 = sqlx::query_scalar("SELECT last_totp_step FROM totp WHERE person_id=$1")
+        .bind(ACTOR)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(step > 0);
 }

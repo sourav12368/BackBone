@@ -31,6 +31,8 @@ pub enum ActionError {
     Confirmation,
     #[error("action.reason")]
     Reason,
+    #[error("action.step_up")]
+    StepUp,
     #[error("action.held")]
     Held,
     #[error("action.retention")]
