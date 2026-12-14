@@ -16,9 +16,11 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 uuid = { version = "1", features = ["v7", "serde"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 backbone-cli = { path = "crates/cli" }
 argon2 = { version = "0.5", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
+crc32fast = "1.5"
 totp-rs = { version = "5", features = ["zeroize"] }
 zeroize = "1"
 rpassword = "7"
