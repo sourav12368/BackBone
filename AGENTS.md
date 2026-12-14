@@ -71,6 +71,7 @@ Never put docs, plans, reports, prompts, agent notes, task lists, audit output o
 | `docs/decisions/NNNN-slug.md` | Decision records (copy `0000-template.md`) |
 | `docs/design/` | Design-phase material: prototypes, data model, permission grid, screen specs |
 | `docs/plugins/<plugin>.md` | One deeper spec per plugin, when `PLUGINS.md` is not enough |
+| `docs/assets/` | Images used by docs and the README, such as the Backbone logo (`svg`, `png`, `webp`). Client logos go in `brand/` |
 
 ### Code (planned)
 

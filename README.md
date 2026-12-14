@@ -1,38 +1,135 @@
+<div align="center">
+
+<!-- Logo slot: add docs/assets/logo.svg (and logo-dark.svg) from the brand identity work, then replace this comment with:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+  <img src="docs/assets/logo.svg" alt="Backbone" height="72">
+</picture>
+-->
+
 # Backbone
 
-**The business OS a company runs on.** Backbone is a private, white-label operating system for companies with 50 to 200 staff. It brings projects, daily work, HR and payroll, leads and follow-ups, WhatsApp messaging, invoicing and automation into one fast web app that works on any phone, tablet or computer.
+**The business OS a company runs on.**
 
-> Status: **design phase.** No application code exists yet. This repo holds the plan, the architecture and the rules every contributor (human or AI agent) follows. Code starts after the design gate (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+Projects, daily work, HR and payroll, leads, WhatsApp, invoices and automation in one fast, private, white-label app.
 
-## What Backbone is
+[![CI](https://github.com/sourav12368/BackBone/actions/workflows/ci.yml/badge.svg)](https://github.com/sourav12368/BackBone/actions/workflows/ci.yml)
+![Status](https://img.shields.io/badge/status-design%20phase-orange?style=flat-square)
+![License](https://img.shields.io/badge/license-proprietary-lightgrey?style=flat-square)
+![For](https://img.shields.io/badge/for-50%E2%80%93200%20staff-blue?style=flat-square)
 
-- **One core, many plugins.** The core is the database, sign-in, people, permissions, audit log and the app shell (the "workstation"). Every feature, from Leads to Payroll, is a plugin that a super admin switches on or off per company, role or person from a GUI.
-- **White-label.** Each client gets Backbone in its own brand: name, logo, colours, fonts and wording, all from one brand kit folder.
-- **One private install per client.** Each client runs on its own server and database, so data never mixes and an update can be rolled out and rolled back one client at a time.
-- **Built for non-technical staff.** One main action per screen, plain words, big touch targets, works one-handed on a 360 px phone.
-- **Fast and safe.** Rust on the server, PostgreSQL for data, server-rendered pages under 200 KB, encrypted sensitive fields, an append-only audit log, tested backups and one-step rollback.
+![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)
+![Postgres](https://img.shields.io/badge/postgres-%23316192.svg?style=for-the-badge&logo=postgresql&logoColor=white)
+![TailwindCSS](https://img.shields.io/badge/tailwindcss-%2338B2AC.svg?style=for-the-badge&logo=tailwind-css&logoColor=white)
+![DaisyUI](https://img.shields.io/badge/daisyui-%235A0EF8.svg?style=for-the-badge&logo=daisyui&logoColor=white)
+![Docker](https://img.shields.io/badge/docker-%230db7ed.svg?style=for-the-badge&logo=docker&logoColor=white)
+![WhatsApp](https://img.shields.io/badge/WhatsApp-%2325D366.svg?style=for-the-badge&logo=whatsapp&logoColor=white)
+![Meta](https://img.shields.io/badge/Meta-%230467DF.svg?style=for-the-badge&logo=Meta&logoColor=white)
+
+[Product](docs/PRODUCT.md) · [Architecture](docs/ARCHITECTURE.md) · [Plugins](docs/PLUGINS.md) · [Roadmap](docs/ROADMAP.md) · [Decisions](docs/decisions/README.md) · [Agent rules](AGENTS.md)
+
+</div>
+
+> [!NOTE]
+> **Design phase.** No application code yet. This repo holds the plan, the architecture and the rules every contributor, human or AI agent, follows. Code starts after the design gate in the [roadmap](docs/ROADMAP.md).
+
+## Why Backbone
+
+| | |
+| --- | --- |
+| 🧩 **One core, many plugins** | The core is the database, sign-in, people, permissions, audit log and app shell. Every feature is a plugin the super admin switches on or off per company, role or person. |
+| 🎨 **White-label** | Each client gets Backbone in its own name, logo, colours and wording, from one brand kit folder. |
+| 🔒 **One private install per client** | Own server, own database. Data never mixes, and updates roll out and roll back one client at a time. |
+| 📱 **Built for non-technical staff** | One main action per screen, plain words, big touch targets, works one-handed on a 360 px phone. |
+| ⚡ **Fast and safe** | Rust server, PostgreSQL, server-rendered pages under 200 KB, encrypted sensitive fields, append-only audit log, tested backups. |
 
 ## Plugins planned for v1
 
 | Plugin | What it does |
 | --- | --- |
-| My Work | Each person's Today, This week, This month and Overdue, merged from tasks, recurring duties and follow-ups |
-| Projects | Projects, tasks, checklists, comments, files, list, board and calendar views, time logging |
-| Leads (CRM) | Lead intake from Meta Lead Ads, web forms and CSV, pipelines with your own stage names, required next follow-up, Radar of leads going cold |
-| People (HRM) | Profiles, attendance, leave, salary items as readable formulas, monthly payroll run, payslip PDFs, work scorecard |
-| WhatsApp | Official WhatsApp Business API: owner summaries (daily, weekly, monthly), opted-in CRM messaging, shared inbox |
-| Finance | Invoice and estimate generator, recurring invoices, payment tracking |
-| Automation | WHEN / IF / THEN rules from dropdowns, templates, schedules, run history |
-| Reports | Role dashboards, scheduled email and WhatsApp digests |
-| Admin | Super-admin console: plugins, users, roles, permission grid, "view as", brand kit, audit log |
+| ✅ **My Work** | Each person's Today, This week, This month and Overdue, merged from tasks, recurring duties and follow-ups |
+| 📋 **Projects** | Projects, tasks, checklists, files; list, board and calendar views; time logging |
+| 🎯 **Leads (CRM)** | Meta Lead Ads, web forms and CSV intake; pipelines with your own stages; required next follow-up; Radar of leads going cold |
+| 👥 **People (HRM)** | Profiles, attendance, leave, salary items as readable formulas, monthly payroll, payslip PDFs, scorecard |
+| 💬 **WhatsApp** | Official Business API: owner summaries, opted-in CRM messaging, shared inbox |
+| 🧾 **Finance** | Invoices and estimates, recurring invoices, payment tracking |
+| ⚙️ **Automation** | WHEN / IF / THEN rules from dropdowns, templates, schedules, run history |
+| 📊 **Reports** | Role dashboards, scheduled email and WhatsApp digests |
+| 🛡️ **Admin** | Plugins, users, roles, permission grid, "view as", brand kit, audit log |
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    U["Staff on phone, tablet, PC"] --> P["Caddy (HTTPS)"]
+    M["Meta Lead Ads"] --> P
+    W["WhatsApp Cloud API"] --> P
+    P --> B
+    subgraph B["Backbone (one Rust binary)"]
+        direction TB
+        C["Core: auth, people, roles, permissions, actions, events, audit"]
+        PL["Plugins: My Work, Projects, Leads, People, Payroll, WhatsApp, Finance, Automation, Reports"]
+        WK["Workers: events, schedules, outbound messages"]
+        PL --> C
+        WK --> C
+    end
+    B --> DB[("PostgreSQL")]
+    DB --> BK["Nightly encrypted backup"]
+```
+
+Details and reasons: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## How the work flows
+
+```mermaid
+flowchart LR
+    O(["Owner"]) -->|goal| C["Claude: plans, writes the issue"]
+    C -->|issue with acceptance criteria| A["Antigravity: writes code on issue-n-slug"]
+    A -->|pull request| CI{"CI: layout, fmt, clippy, tests, deny"}
+    CI -->|green| X["Codex: reviews and audits"]
+    X -->|findings fixed| V["Claude: checks acceptance criteria"]
+    V --> G(["Owner: approves and merges"])
+    G -->|milestone gate| S["Staging, then clients in waves"]
+```
+
+| Role | Who | Responsible for |
+| --- | --- | --- |
+| Orchestrator | Claude | Issues, docs, verification, reporting |
+| Writer | Antigravity | Code and tests, one issue per PR |
+| Auditor | Codex | Review of every PR and the pre-launch audit |
+| Gatekeeper | Owner | Milestone sign-off and merges |
+
+GitHub issues and pull requests are the only record of work. Rules: [AGENTS.md](AGENTS.md).
 
 ## Stack
 
-Rust (Axum on Tokio) · Leptos server-rendered screens · Tailwind CSS with daisyUI 5 themes · PostgreSQL with SQLx · event table and in-process workers · Typst for PDFs · Caddy · Docker Compose. Details and reasons: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+| Layer | Choice |
+| --- | --- |
+| Server | Rust, Axum on Tokio |
+| Screens | Leptos, server-rendered |
+| Styling | Tailwind CSS + daisyUI 5, one theme per brand |
+| Data | PostgreSQL with SQLx |
+| Jobs | Event table and in-process workers |
+| PDFs | Typst |
+| Packaging | Docker Compose behind Caddy |
 
-## Read this first
+Rust, Axum, Leptos and PostgreSQL are accepted ([decision 0003](docs/decisions/0003-rust-axum-leptos-postgres.md)). The rest are design-phase proposals.
 
-| If you are... | Start with |
+## Repository map
+
+```
+AGENTS.md                 rules for every agent and human (read first)
+UBIQUITOUS_LANGUAGE.md    one meaning per word, in code and on screen
+docs/                     product, architecture, plugins, functions, security, deployment, roadmap
+docs/decisions/           decision records
+.github/                  CI, PR and issue templates, CODEOWNERS (nothing else)
+scripts/check-layout.sh   CI guard that keeps files in their place
+crates/ brand/ migrations/ deploy/    planned, see AGENTS.md
+```
+
+## Start here
+
+| If you are... | Read |
 | --- | --- |
 | An AI agent or new developer | [AGENTS.md](AGENTS.md), then [UBIQUITOUS_LANGUAGE.md](UBIQUITOUS_LANGUAGE.md) |
 | Reviewing the product | [docs/PRODUCT.md](docs/PRODUCT.md) |
@@ -44,10 +141,8 @@ Rust (Axum on Tokio) · Leptos server-rendered screens · Tailwind CSS with dais
 | Asking "why was this chosen?" | [docs/decisions/](docs/decisions/README.md) |
 | Looking at what inspired it | [docs/REFERENCES.md](docs/REFERENCES.md) |
 
-## How the work is done
-
-Claude plans and orchestrates, Antigravity writes code, Codex reviews and audits, and the owner signs off at each milestone gate. GitHub issues and pull requests are the single shared record. See [AGENTS.md](AGENTS.md#workflow).
-
 ## License
 
-Proprietary and confidential. All rights reserved. See [LICENSE](LICENSE). Do not copy code from AGPL or GPL projects into this repo, and do not add dependencies under those licenses.
+Proprietary and confidential. All rights reserved. See [LICENSE](LICENSE).
+
+<div align="center"><sub>Badges from <a href="https://github.com/Ileriayo/markdown-badges">markdown-badges</a>, icons from <a href="https://github.com/simple-icons/simple-icons">Simple Icons</a>.</sub></div>
