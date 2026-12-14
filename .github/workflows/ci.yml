@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  layout:
+    name: Layout and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Files are where AGENTS.md says
+        run: scripts/check-layout.sh
+      - name: Relative links in docs resolve
+        run: |
+          fail=0
+          while IFS= read -r f; do
+            dir=$(dirname "$f")
+            while IFS= read -r link; do
+              target="${link%%#*}"
+              [ -z "$target" ] && continue
+              [ -e "$dir/$target" ] || { echo "$f: broken link $link"; fail=1; }
+            done < <(grep -oE '\]\([^)#][^)]*\)' "$f" | sed -E 's/^\]\((.*)\)$/\1/' | grep -vE '^(https?:|mailto:)' || true)
+          done < <(git ls-files '*.md')
+          exit $fail
+
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: has
+        name: Skip until Rust code exists
+        run: echo "rust=$([ -f Cargo.toml ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+      - if: steps.has.outputs.rust == 'yes'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - if: steps.has.outputs.rust == 'yes'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.has.outputs.rust == 'yes'
+        run: cargo fmt --all --check
+      - if: steps.has.outputs.rust == 'yes'
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - if: steps.has.outputs.rust == 'yes'
+        run: cargo test --all-features
+      - if: steps.has.outputs.rust == 'yes'
+        uses: EmbarkStudios/cargo-deny-action@v2

@@ -1,0 +1,19 @@
+# Decision records
+
+One file per decision that changes direction. Never edit an accepted record to change its meaning: write a new one that supersedes it and update the old one's status line.
+
+To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-short-slug.md`, and add a row below in the same PR. Only the owner can mark a record Accepted.
+
+| # | Decision | Status |
+| --- | --- | --- |
+| [0001](0001-build-from-scratch.md) | Build from scratch, nothing from Ever Gauzy | Accepted |
+| [0002](0002-fixed-modules-not-no-code.md) | Fixed modules, not a no-code builder | Accepted |
+| [0003](0003-rust-axum-leptos-postgres.md) | Rust with Axum, Leptos and PostgreSQL | Accepted |
+| [0004](0004-agent-workflow.md) | Claude orchestrates, Antigravity writes, Codex audits | Accepted |
+| [0005](0005-closed-source-white-label.md) | Closed source, white-label product | Accepted |
+| [0006](0006-core-plus-plugins.md) | Core plus plugins, switched per company, role, person | Accepted |
+| [0007](0007-one-install-per-client.md) | One private install per client | Accepted |
+| [0008](0008-whatsapp-and-invoicing.md) | WhatsApp (official API) and invoicing plugins | Accepted |
+| [0009](0009-tailwind-daisyui-themes.md) | Tailwind and daisyUI 5, one theme per brand | Proposed |
+
+The product name, Backbone, was chosen by the owner on 2026-12-14.

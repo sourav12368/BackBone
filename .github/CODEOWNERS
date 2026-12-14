@@ -1,0 +1,9 @@
+# Every change needs the owner's review. Rules and layout files are listed
+# separately so they stay owner-reviewed even if the default line changes.
+*                       @sourav12368
+/AGENTS.md              @sourav12368
+/CLAUDE.md              @sourav12368
+/LICENSE                @sourav12368
+/.github/               @sourav12368
+/scripts/check-layout.sh @sourav12368
+/docs/decisions/        @sourav12368

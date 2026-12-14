@@ -1,0 +1,36 @@
+name: Task
+description: One piece of work for one pull request
+labels: ["task"]
+body:
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin or area
+      description: core, my_work, projects, leads, people, payroll, whatsapp, finance, automation, reports, docs, deploy
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: What and why
+      description: The outcome in plain words, and who it is for.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Checkable statements. The PR copies these.
+      value: |
+        - [ ]
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Where the change goes
+      description: Paths from AGENTS.md "Where files go". Ask before adding a new folder.
+  - type: textarea
+    id: out
+    attributes:
+      label: Out of scope
