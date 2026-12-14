@@ -136,17 +136,35 @@ with zipfile.ZipFile(io.BytesIO(export_archive)) as archive:
         "personal-data.json", "person.csv", "company.csv", "credentials.csv",
         "authenticator.csv", "roles.csv", "teams.csv", "groups.csv",
         "permissions.csv", "sessions.csv", "events.csv", "activity.csv", "consents.csv",
+        "password_resets.csv", "password_reset_history.csv",
     }
     if set(archive.namelist()) != expected:
         raise RuntimeError("Personal data export is missing a collection")
     exported = json.loads(archive.read("personal-data.json"))
     if exported["person"]["email"] != "owner@example.invalid":
         raise RuntimeError("Personal data export returned the wrong person")
+    if exported.get("password_resets") != [] or exported.get("password_reset_history") != []:
+        raise RuntimeError("Fresh install unexpectedly contains password-reset metadata")
+    reset_rows = csv.DictReader(io.StringIO(archive.read("password_resets.csv").decode()))
+    if reset_rows.fieldnames != [
+            "requested_at", "updated_at", "expires_at", "request_status", "delivery_status"
+    ] or list(reset_rows):
+        raise RuntimeError("Password-reset CSV does not match the JSON export")
+    reset_history = csv.DictReader(
+        io.StringIO(archive.read("password_reset_history.csv").decode()))
+    if reset_history.fieldnames != ["occurred_at", "status"] or list(reset_history):
+        raise RuntimeError("Password-reset history CSV does not match the JSON export")
+    event_headers = next(csv.reader(io.StringIO(archive.read("events.csv").decode())))
+    if "attempts" in event_headers:
+        raise RuntimeError("Personal data export exposed event worker counters")
     person_rows = list(csv.DictReader(io.StringIO(archive.read("person.csv").decode())))
     if len(person_rows) != 1 or person_rows[0]["email"] != "owner@example.invalid":
         raise RuntimeError("Personal data CSV does not match the JSON export")
     serialised = json.dumps(exported)
-    for secret in ("password_hash", "seed_enc", "token_hash", "outbox_enc", "code_digest"):
+    for secret in (
+            "password_hash", "seed_enc", "token_hash", "outbox_enc", "code_digest",
+            "lease", "attempts", "next_attempt", "reset_code", "ciphertext",
+    ):
         if secret in serialised:
             raise RuntimeError(f"Personal data export exposed {secret}")
 
