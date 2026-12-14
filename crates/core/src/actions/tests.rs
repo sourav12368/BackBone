@@ -600,7 +600,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
         recipient_categories: vec!["authorised staff".to_owned(), "payroll provider".to_owned()],
         transfer_details: None,
         transfer_safeguards: None,
-        retention_data_type: Some("sessions".to_owned()),
+        retention_data_type: Some("staff_records".to_owned()),
         retention_criteria: "Retain for the configured employment-record period".to_owned(),
         security_measures: "Role-based access, encryption and audit logging".to_owned(),
         enabled: true,
@@ -639,7 +639,7 @@ async fn processing_activity_save_update_list_and_scope(pool: PgPool) {
             ],
             transfer_details: Some("Processing in the EEA".to_owned()),
             transfer_safeguards: Some("EEA adequacy and processor contract".to_owned()),
-            retention_data_type: Some("sessions".to_owned()),
+            retention_data_type: Some("staff_records".to_owned()),
             retention_criteria: "Retain for statutory employment-record periods".to_owned(),
             security_measures: "Role-based access, encryption and audit logging".to_owned(),
             enabled: true,
@@ -842,6 +842,39 @@ async fn processing_activity_rejects_invalid_data_and_requires_all_scope(pool: P
     .await
     .unwrap();
     assert_eq!((activities, events, audits), (0, 0, 0));
+    assert_eq!(
+        processing::save(
+            &ctx,
+            processing::ProcessingActivityInput {
+                data_type: "staff_records".to_owned(),
+                name: "Staff records".to_owned(),
+                purpose: "Manage employment records".to_owned(),
+                lawful_basis: "contract".to_owned(),
+                data_subject_categories: vec!["employees".to_owned()],
+                personal_data_categories: vec!["contact details".to_owned()],
+                recipient_categories: vec!["authorised staff".to_owned()],
+                transfer_details: None,
+                transfer_safeguards: None,
+                retention_data_type: Some("unknown_retention".to_owned()),
+                retention_criteria: "As required by law".to_owned(),
+                security_measures: "Restricted access".to_owned(),
+                enabled: true,
+                controller_name: "Test Company".to_owned(),
+                controller_contact: "owner@example.invalid".to_owned(),
+                privacy_contact: "privacy@example.invalid".to_owned(),
+                processing_role: "controller".to_owned(),
+                subprocessor_categories: vec![],
+                special_category_data: false,
+                special_category_condition: None,
+                consent_purpose: None,
+                legitimate_interest_reference: None,
+                review_interval_days: 90,
+                mark_reviewed: false,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
