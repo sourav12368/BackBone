@@ -166,11 +166,21 @@ async fn seed_processing_register(
             name: "Staff accounts and authentication",
             purpose: "Create and administer staff accounts and authenticate authorised users.",
             lawful_basis: "legitimate_interests",
-            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: secure account administration and access control."),
+            legitimate_interest_reference: Some(
+                "Initial legitimate-interests assessment required: secure account administration and access control.",
+            ),
             data_subject_categories: &["employees", "administrators"],
-            personal_data_categories: &["name", "work email", "role assignments", "password hashes", "authenticator seed"],
+            personal_data_categories: &[
+                "name",
+                "work email",
+                "role assignments",
+                "password hashes",
+                "authenticator seed",
+            ],
             recipient_categories: &["authorised company administrators", "hosting provider"],
-            subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
+            subprocessor_categories: &[
+                "cloud hosting provider (identify legal entity and location)",
+            ],
             retention_criteria: "Retain while the account is active; review deactivation and any post-employment period. The linked placeholder rule is disabled and must be configured.",
             security_measures: "Argon2id password hashing, encrypted TOTP seeds, secure session cookies, role-based access and append-only audit.",
         },
@@ -179,9 +189,14 @@ async fn seed_processing_register(
             name: "Authenticated sessions",
             purpose: "Maintain authenticated sessions and protect access to the company workspace.",
             lawful_basis: "legitimate_interests",
-            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: maintain secure authenticated access."),
+            legitimate_interest_reference: Some(
+                "Initial legitimate-interests assessment required: maintain secure authenticated access.",
+            ),
             data_subject_categories: &["employees", "administrators"],
-            personal_data_categories: &["session token hashes", "session creation and expiry timestamps"],
+            personal_data_categories: &[
+                "session token hashes",
+                "session creation and expiry timestamps",
+            ],
             recipient_categories: &["authorised security administrators", "hosting provider"],
             subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
             retention_criteria: "Sessions expire at their recorded expiry time; review the cleanup period. The linked placeholder rule is disabled and no scheduled deletion is active.",
@@ -192,11 +207,24 @@ async fn seed_processing_register(
             name: "Password reset requests",
             purpose: "Issue and validate one-time password reset requests for account recovery.",
             lawful_basis: "legitimate_interests",
-            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: secure account recovery and prevention of account compromise."),
+            legitimate_interest_reference: Some(
+                "Initial legitimate-interests assessment required: secure account recovery and prevention of account compromise.",
+            ),
             data_subject_categories: &["employees", "administrators"],
-            personal_data_categories: &["work email", "one-time reset code hashes", "request and expiry timestamps"],
-            recipient_categories: &["account holder", "authorised administrators", "email delivery provider when configured"],
-            subprocessor_categories: &["email delivery provider when configured", "cloud hosting provider"],
+            personal_data_categories: &[
+                "work email",
+                "one-time reset code hashes",
+                "request and expiry timestamps",
+            ],
+            recipient_categories: &[
+                "account holder",
+                "authorised administrators",
+                "email delivery provider when configured",
+            ],
+            subprocessor_categories: &[
+                "email delivery provider when configured",
+                "cloud hosting provider",
+            ],
             retention_criteria: "Reset material is short-lived and should be purged after expiry; review cleanup behaviour. The linked placeholder rule is disabled.",
             security_measures: "Hashed one-time codes, expiry checks, rate limits and no plaintext reset-code storage.",
         },
@@ -205,9 +233,16 @@ async fn seed_processing_register(
             name: "Security and accountability audit log",
             purpose: "Record administrative and security-relevant actions for accountability and incident investigation.",
             lawful_basis: "legitimate_interests",
-            legitimate_interest_reference: Some("Initial legitimate-interests assessment required: security monitoring, accountability and investigation."),
+            legitimate_interest_reference: Some(
+                "Initial legitimate-interests assessment required: security monitoring, accountability and investigation.",
+            ),
             data_subject_categories: &["employees", "administrators", "customers", "leads"],
-            personal_data_categories: &["actor identifiers", "action names", "timestamps", "limited action metadata"],
+            personal_data_categories: &[
+                "actor identifiers",
+                "action names",
+                "timestamps",
+                "limited action metadata",
+            ],
             recipient_categories: &["authorised company administrators", "hosting provider"],
             subprocessor_categories: &["cloud hosting provider (identify legal entity and location)"],
             retention_criteria: "Set a documented security and legal retention period. Audit is append-only and is not deleted by retention jobs.",
@@ -220,7 +255,9 @@ async fn seed_processing_register(
             lawful_basis: "legal_obligation",
             legitimate_interest_reference: None,
             data_subject_categories: &["employees", "customers", "leads"],
-            personal_data_categories: &["personal data already held by the enabled Backbone features"],
+            personal_data_categories: &[
+                "personal data already held by the enabled Backbone features",
+            ],
             recipient_categories: &["verified data subject", "authorised privacy contact"],
             subprocessor_categories: &[],
             retention_criteria: "Export archives are generated in memory and are not retained by the application; document any separate request evidence retention.",
@@ -233,8 +270,15 @@ async fn seed_processing_register(
             lawful_basis: "legal_obligation",
             legitimate_interest_reference: None,
             data_subject_categories: &["employees", "customers", "leads"],
-            personal_data_categories: &["consent purpose", "consent source", "given and withdrawn timestamps"],
-            recipient_categories: &["authorised privacy contact", "authorised company administrators"],
+            personal_data_categories: &[
+                "consent purpose",
+                "consent source",
+                "given and withdrawn timestamps",
+            ],
+            recipient_categories: &[
+                "authorised privacy contact",
+                "authorised company administrators",
+            ],
             subprocessor_categories: &[],
             retention_criteria: "Retain evidence for the approved accountability period; apply the documented erasure and anonymisation process where appropriate.",
             security_measures: "Purpose and source validation, timestamped withdrawal, unique active consent per person and purpose, and restricted access.",
@@ -246,7 +290,11 @@ async fn seed_processing_register(
             lawful_basis: "legal_obligation",
             legitimate_interest_reference: None,
             data_subject_categories: &["employees", "customers", "leads"],
-            personal_data_categories: &["requesting person's identifier", "erasure action metadata", "completion timestamp"],
+            personal_data_categories: &[
+                "requesting person's identifier",
+                "erasure action metadata",
+                "completion timestamp",
+            ],
             recipient_categories: &["authorised privacy contact", "authorised company administrators"],
             subprocessor_categories: &[],
             retention_criteria: "Retain only the minimum evidence needed to demonstrate completion; the linked placeholder rule is disabled.",
@@ -259,8 +307,14 @@ async fn seed_processing_register(
             lawful_basis: "legal_obligation",
             legitimate_interest_reference: None,
             data_subject_categories: &["employees", "administrators"],
-            personal_data_categories: &["privacy contact details", "administrator identifiers in revision history"],
-            recipient_categories: &["authorised company administrators", "supervisory authority on request"],
+            personal_data_categories: &[
+                "privacy contact details",
+                "administrator identifiers in revision history",
+            ],
+            recipient_categories: &[
+                "authorised company administrators",
+                "supervisory authority on request",
+            ],
             subprocessor_categories: &[],
             retention_criteria: "Keep current and historical register revisions for the documented accountability period.",
             security_measures: "All-scope administrative access, append-only revision snapshots, audit events and CSV export.",
@@ -300,14 +354,34 @@ async fn seed_processing_register(
         .bind(seed.name)
         .bind(seed.purpose)
         .bind(seed.lawful_basis)
-        .bind(seed.data_subject_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
-        .bind(seed.personal_data_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
-        .bind(seed.recipient_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
+        .bind(
+            seed.data_subject_categories
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            seed.personal_data_categories
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            seed.recipient_categories
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>(),
+        )
         .bind(seed.retention_criteria)
         .bind(seed.security_measures)
         .bind(company_name)
         .bind(owner_email)
-        .bind(seed.subprocessor_categories.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>())
+        .bind(
+            seed.subprocessor_categories
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>(),
+        )
         .bind(seed.legitimate_interest_reference)
         .fetch_one(&mut **tx)
         .await?;
