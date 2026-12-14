@@ -31,6 +31,7 @@
 - Consent recorded for leads and WhatsApp opt-in, with source and time.
 - Consent purposes and sources are bounded machine-readable slugs; active consent is unique per person and purpose, and withdrawal is timestamped.
 - Personal-data exports are generated in memory, audited and returned with no-store headers. They omit password hashes, authenticator seeds, session token hashes, reset-code material, event payloads and raw audit snapshots.
+- Erasure replaces direct person identifiers with a non-identifying tombstone, removes authentication and membership data, clears event payloads, and detaches consent history. Immutable audit rows retain only opaque person UUID references for accountability; the action layer does not write raw before/after snapshots.
 - Telemetry from client installs only as disclosed in the client contract; usage counts, never personal data.
 
 ## Audit process
