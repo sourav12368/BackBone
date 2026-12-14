@@ -16,15 +16,11 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Assemble reviewed deployment components from the independent PRs
+      - name: Build the installer and its dependencies from this checkout
         run: |
-          for item in bd904b1abc493989aecad36bf8972b0e7edaebd0:{backup.sh,recovery.Dockerfile} \
-                      a8f16653161e9067ae0a66f11592c0b897d639e5:{Caddyfile,proxy.Dockerfile} \
-                      d35f267ba2cb3a32a3b71dcd7b44ffba652e7180:credentials.py; do
-            file=deploy/${item#*:}
-            if [ ! -f "$file" ]; then git show "${item%:*}:$file" > "$file"; fi
+          set -eu
+          for file in backup.sh recovery.Dockerfile Caddyfile proxy.Dockerfile credentials.py; do
+            test -s "deploy/$file"
           done
           sudo apt-get update -qq
           sudo apt-get install -y age cron
