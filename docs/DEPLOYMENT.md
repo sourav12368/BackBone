@@ -2,6 +2,41 @@
 
 One private install per client: its own VPS (or VM), its own database, its own domain (for example `work.client.com`), its own brand kit.
 
+## TLS and trusted proxy runbook
+
+Use one direct Internet edge per EU VPS. No other load balancer, CDN or
+trusted forwarding range is configured. Build the non-root proxy with
+`docker build -t edge - < deploy/proxy.Dockerfile`. It pins Caddy and the
+Apache-2.0 rate-limit module. Run the isolated test in
+`.github/workflows/proxy.yml` before installing it.
+
+1. Confirm both DNS address families point only at this host. Restrict SSH
+   to operators with keys, enable security updates and allow inbound TCP
+   80 and 443. Do not publish the database, app or Caddy admin port. Use
+   a private app network shared only with the proxy. Disable any Docker
+   address translation that hides original client IPs or refuse rollout.
+2. Mount `deploy/Caddyfile` at `/etc/caddy/Caddyfile` read-only and persist
+   private volumes at `/data` and `/config`, writable by UID 65532. Set
+   `DOMAIN` to a validated DNS name and `UPSTREAM` to the private app
+   address (default `blue:8080`). Set the app's `PUBLIC_ORIGIN` to the
+   exact HTTPS origin without a trailing slash. Leave port overrides unset.
+3. Check `caddy validate --config /etc/caddy/Caddyfile` inside the proxy.
+   Caddy obtains and renews the certificate. Verify the HTTP redirect,
+   public certificate chain, HSTS, CSP, `/healthz` and `/readyz` from
+   outside. Monitor expiry and rehearse renewal against a staging CA.
+   On failure keep the app private and return to the last validated config.
+4. Use two external test addresses to repeat the container test. Prove the
+   upstream sees a single client address and unchanged Origin. Confirm
+   private ports are inaccessible and proxy failures leak no request data.
+
+Each peer gets 60 attempts per minute across authentication routes and a
+separate export budget. Restart clears these in-memory limits. Raw proxy
+logs are disabled. Use independent probes for failures. **Go-live remains
+blocked** until the app trusts the single forwarded address exclusively
+from this proxy. Today its own limits count the proxy socket for all users
+([decision 0017](decisions/0017-login-limits.md)). Verify both layers on
+sign-in, recovery and exports before approval.
+
 ## Environments
 
 | Environment | Purpose |
