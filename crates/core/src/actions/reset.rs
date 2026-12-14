@@ -351,7 +351,7 @@ impl Action for CleanupOne {
         if access.actor != SYSTEM {
             return Err(ActionError::Denied);
         }
-        sqlx::query_scalar(
+        sqlx::query_scalar::<_, Uuid>(
             "SELECT r.id
              FROM password_reset r
              JOIN person p ON p.id=r.person_id
