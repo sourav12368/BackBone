@@ -360,6 +360,7 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
     if files.len() > u16::MAX as usize {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
+    let entry_count = files.len() as u16;
     let mut output = Vec::new();
     let mut directory = Vec::new();
     for (name, data) in files {
@@ -410,17 +411,12 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
         u32::try_from(output.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let directory_size =
         u32::try_from(directory.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let entries = u16::try_from(directory
-        .windows(4)
-        .filter(|signature| *signature == [0x50, 0x4b, 0x01, 0x02])
-        .count())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     output.extend_from_slice(&directory);
     push_u32(&mut output, 0x0605_4b50);
     push_u16(&mut output, 0);
     push_u16(&mut output, 0);
-    push_u16(&mut output, entries);
-    push_u16(&mut output, entries);
+    push_u16(&mut output, entry_count);
+    push_u16(&mut output, entry_count);
     push_u32(&mut output, directory_size);
     push_u32(&mut output, directory_offset);
     push_u16(&mut output, 0);
