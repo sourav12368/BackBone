@@ -100,7 +100,6 @@ pub struct EventMetadata {
     pub kind: String,
     pub occurred_at: String,
     pub processed_at: Option<String>,
-    pub attempts: String,
     pub relationship: String,
 }
 
@@ -267,7 +266,7 @@ impl Action for Export {
         .await?;
         let events = sqlx::query_as::<_, EventMetadata>(
             "SELECT id::text AS id,kind,created_at::text AS occurred_at,
-                    processed_at::text AS processed_at,attempts::text AS attempts,
+                    processed_at::text AS processed_at,
                     CASE WHEN subject=$1 AND created_by=$1 THEN 'created_and_about_person'
                          WHEN subject=$1 THEN 'about_person'
                          ELSE 'created_by_person' END AS relationship
