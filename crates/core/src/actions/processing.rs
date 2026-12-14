@@ -123,6 +123,17 @@ impl Action for Save {
         .bind(access.actor)
         .fetch_one(&mut **tx)
         .await?;
+        if let Some(data_type) = input.retention_data_type.as_deref() {
+            let configured = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM retention_rule WHERE data_type=$1)",
+            )
+            .bind(data_type)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !configured {
+                return Err(ActionError::Invalid);
+            }
+        }
         let id = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO processing_activity (
                 id,created_by,company_id,data_type,name,purpose,lawful_basis,
