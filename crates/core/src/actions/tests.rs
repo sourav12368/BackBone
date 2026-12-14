@@ -103,6 +103,18 @@ async fn personal_data_export_contains_core_rows_and_audits_once(pool: PgPool) {
     assert!(data.authenticator.is_some());
     assert_eq!(data.events.len(), 2);
     assert_eq!(data.activity.len(), 2);
+    let exported = format!("{data:?}");
+    for secret in [
+        "NEVER_EXPORT_PASSWORD_HASH",
+        "not-for-export",
+        "other-person@example.invalid",
+        "seed_enc",
+        "token_hash",
+        "outbox_enc",
+        "code_digest",
+    ] {
+        assert!(!exported.contains(secret), "export leaked {secret}");
+    }
     let audits: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.person_export'",
     )
