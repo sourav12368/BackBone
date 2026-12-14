@@ -79,6 +79,7 @@ pub struct Save;
 impl Action for Save {
     const NAME: &'static str = "core.regional_save";
     const CAPABILITY: &'static str = "admin.settings";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
     const CHANGES_ACCESS: bool = false;
     type Input = Regional;
     type Output = ();

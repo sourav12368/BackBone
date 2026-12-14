@@ -13,9 +13,9 @@ pub mod reset;
 pub mod retention;
 pub mod sessions;
 pub use deactivate::Deactivate;
-pub use erase::Erase;
+pub use erase::{Erase, SetHold};
 
-type Tx<'a> = Transaction<'a, Postgres>;
+pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ActionError {
@@ -31,8 +31,39 @@ pub enum ActionError {
     NotFound,
     #[error("action.too_large")]
     TooLarge,
+    #[error("action.conflict")]
+    Conflict,
+    #[error("action.confirmation")]
+    Confirmation,
+    #[error("action.reason")]
+    Reason,
+    #[error("action.step_up")]
+    StepUp,
+    #[error("action.held")]
+    Held,
+    #[error("action.retention")]
+    Retention(String),
     #[error("action.storage")]
     Storage,
+}
+
+/// Which entry point may run an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityKind {
+    /// A live session; `CAPABILITY` and its scope decide access.
+    Session,
+    /// A live session limited to the caller's own records; `CAPABILITY` is `self`.
+    SelfSession,
+    /// The password-reset system actor.
+    ResetSystem,
+    /// A person proved by a reset code and a fresh authenticator code.
+    ResetVerified,
+    /// First-run install for an empty company.
+    Install,
+    /// A person proved by password and authenticator code, before a session exists.
+    Credentials,
+    /// The session being ended, resolved from its own token.
+    Revoke,
 }
 
 impl From<sqlx::Error> for ActionError {
@@ -70,6 +101,8 @@ pub trait Validate {
 pub trait Action {
     const NAME: &'static str;
     const CAPABILITY: &'static str;
+    /// How the runner establishes who is calling. Declared, never inferred from the name.
+    const AUTHORITY: AuthorityKind;
     const CHANGES_ACCESS: bool;
     type Input: Validate;
     type Output: Serialize;
@@ -188,6 +221,19 @@ pub async fn authorize_read(
     access(plugin, capability, ctx, tx).await
 }
 
+/// Resolve the caller from a live session, for reads limited to their own records.
+pub(crate) async fn self_actor(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id
+         WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
+         FOR SHARE OF s",
+    )
+    .bind(&ctx.session_hash[..])
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::Denied)
+}
+
 pub async fn run<A: Action>(ctx: &Ctx<'_>, input: A::Input) -> Result<A::Output, ActionError>
 where
     A::Input: DeserializeOwned,
@@ -195,6 +241,7 @@ where
     dispatch::<A>(ctx.pool, Authority::Session(ctx), input).await
 }
 
+#[derive(Clone, Copy)]
 enum Authority<'a> {
     ResetSystem,
     ResetVerified(Uuid),
@@ -212,59 +259,33 @@ async fn dispatch<A: Action>(
     let mut tx = pool.begin().await?;
     input.validate()?;
     lock(A::CHANGES_ACCESS, &mut tx).await?;
-    let system = matches!(&authority, Authority::ResetSystem);
-    let mut actor = match authority {
-        Authority::ResetSystem
-            if matches!(
-                A::NAME,
-                "core.reset_request"
-                    | "core.reset_claim"
-                    | "core.reset_delivery"
-                    | "core.reset_cleanup"
-            ) =>
-        {
-            Access {
-                actor: reset::SYSTEM,
-                scope: Scope::Own,
-            }
-        }
-        Authority::ResetVerified(actor) if A::NAME == "core.password_reset" => Access {
+    let system = matches!(authority, Authority::ResetSystem);
+    let mut actor = match (authority, A::AUTHORITY) {
+        (Authority::ResetSystem, AuthorityKind::ResetSystem) => Access {
+            actor: reset::SYSTEM,
+            scope: Scope::Own,
+        },
+        (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
             scope: Scope::Own,
         },
-        Authority::Session(ctx)
-            if matches!(
-                A::NAME,
-                "core.person_export" | "core.consent_record" | "core.consent_withdraw"
-            ) =>
-        {
-            let actor = sqlx::query_scalar::<_, Uuid>(
-                "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id
-                 WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
-                 FOR SHARE OF s",
-            )
-            .bind(&ctx.session_hash[..])
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(ActionError::Denied)?;
-            Access {
-                actor,
-                scope: Scope::Own,
-            }
-        }
-        Authority::Session(ctx) => {
+        (Authority::Session(ctx), AuthorityKind::SelfSession) => Access {
+            actor: self_actor(ctx, &mut tx).await?,
+            scope: Scope::Own,
+        },
+        (Authority::Session(ctx), AuthorityKind::Session) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
             access(plugin, A::CAPABILITY, ctx, &mut tx).await?
         }
-        Authority::Install(actor) if A::NAME == install::NAME => Access {
+        (Authority::Install(actor), AuthorityKind::Install) => Access {
             actor,
             scope: Scope::All,
         },
-        Authority::Credentials(actor) if A::NAME == "core.sign_in" => Access {
+        (Authority::Credentials(actor), AuthorityKind::Credentials) => Access {
             actor,
             scope: Scope::Own,
         },
-        Authority::Revoke(hash) if A::NAME == "core.sign_out" => {
+        (Authority::Revoke(hash), AuthorityKind::Revoke) => {
             let actor = sqlx::query_scalar!("SELECT person_id FROM session WHERE token_hash=$1 AND expires_at > clock_timestamp() FOR UPDATE", &hash[..])
                 .fetch_optional(&mut *tx).await?.ok_or(ActionError::Denied)?;
             Access {
@@ -292,19 +313,11 @@ async fn dispatch<A: Action>(
         .execute(&mut *tx)
         .await?;
     }
+    let metadata = crate::audit::Metadata::references([subject]);
     if system {
-        sqlx::query!("INSERT INTO audit_entry (id,created_by,actor_kind,actor,action,subject) VALUES ($1,$2,'system',NULL,$3,$4)",
-            Uuid::now_v7(),actor.actor,A::NAME,subject).execute(&mut *tx).await?;
+        crate::audit::record_system(&mut tx, actor.actor, A::NAME, &metadata).await?;
     } else {
-        sqlx::query!(
-        "INSERT INTO audit_entry (id, created_by, actor, action, subject) VALUES ($1,$2,$2,$3,$4)",
-        Uuid::now_v7(),
-        actor.actor,
-        A::NAME,
-        subject
-    )
-    .execute(&mut *tx)
-    .await?;
+        crate::audit::record_person(&mut tx, actor.actor, A::NAME, &metadata).await?;
     }
     tx.commit().await?;
     Ok(output)
