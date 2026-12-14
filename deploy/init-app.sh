@@ -31,6 +31,12 @@ GRANT SELECT (person_id, capability, scope, created_at) ON person_grant TO app;
 GRANT SELECT (id, person_id, purpose, source, given_at, withdrawn_at, anonymized_at) ON consent TO app;
 GRANT INSERT ON consent TO app;
 GRANT UPDATE (withdrawn_at, updated_at) ON consent TO app;
+
+GRANT UPDATE (name, email, locale, created_by, anonymized_at) ON person TO app;
+GRANT UPDATE (manager_id, updated_at) ON team TO app;
+GRANT UPDATE (created_by, subject, payload, error, updated_at) ON event TO app;
+GRANT UPDATE (person_id, anonymized_at) ON consent TO app;
+GRANT DELETE ON credential, totp, person_role, team_member, group_member, person_grant TO app;
 GRANT INSERT ON event, audit_entry TO app;
 SQL
 )
