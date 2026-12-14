@@ -157,23 +157,22 @@ async fn reset_cleanup_removes_expired_and_inactive_but_preserves_active_queue(p
              VALUES ($1,$2,$3,decode(repeat('11',32),'hex'),
                      clock_timestamp()+$5::interval,$4)",
         )
-            .bind(Uuid::now_v7())
-            .bind(reset::SYSTEM)
-            .bind(person_id)
-            .bind(payload)
-            .bind(interval)
-            .execute(&pool)
-            .await
-            .unwrap();
+        .bind(Uuid::now_v7())
+        .bind(reset::SYSTEM)
+        .bind(person_id)
+        .bind(payload)
+        .bind(interval)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 
     assert_eq!(reset::cleanup(&pool).await.unwrap(), 2);
-    let remaining: (Uuid, Vec<u8>) = sqlx::query_as(
-        "SELECT person_id,outbox_enc FROM password_reset",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let remaining: (Uuid, Vec<u8>) =
+        sqlx::query_as("SELECT person_id,outbox_enc FROM password_reset")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(remaining.0, ACTOR);
     assert_eq!(remaining.1, vec![0xA1; 64]);
 
