@@ -9,4 +9,8 @@
 !.sqlx/**
 !migrations/
 !migrations/**
+!brand/
+!brand/vendor.toml
+!brand/default/
+!brand/default/**
 crates/web/assets/dist/

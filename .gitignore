@@ -10,6 +10,9 @@ node_modules/
 npm-debug.log*
 
 # Secrets and local config
+/brand/*
+!/brand/default/
+!/brand/vendor.toml
 .env
 .env.*
 !.env.example

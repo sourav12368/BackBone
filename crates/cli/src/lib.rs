@@ -30,7 +30,7 @@ fn hidden(label: &str) -> io::Result<Zeroizing<String>> {
     rpassword::read_password().map(Zeroizing::new)
 }
 
-pub async fn install(pool: &PgPool) -> io::Result<()> {
+fn dictionary() -> io::Result<FluentBundle<FluentResource>> {
     let mut messages = FluentBundle::new(vec![
         "en-GB"
             .parse::<unic_langid::LanguageIdentifier>()
@@ -41,17 +41,34 @@ pub async fn install(pool: &PgPool) -> io::Result<()> {
     messages
         .add_resource(resource)
         .map_err(|_| io::Error::other("locale.invalid"))?;
-    let label = |key: &str| {
-        messages
-            .get_message(key)
-            .and_then(|m| m.value())
-            .map(|pattern| {
-                messages
-                    .format_pattern(pattern, None, &mut vec![])
-                    .into_owned()
-            })
-            .unwrap_or_else(|| key.to_owned())
-    };
+    Ok(messages)
+}
+
+pub fn brand_check(kit: Result<backbone_core::brand::Kit, &str>) -> io::Result<()> {
+    let messages = dictionary()?;
+    let text = message(&messages, kit.as_ref().err().copied().unwrap_or("brand-ok"));
+    if kit.is_err() {
+        return Err(io::Error::other(text));
+    }
+    println!("{text}");
+    Ok(())
+}
+
+fn message(messages: &FluentBundle<FluentResource>, key: &str) -> String {
+    messages
+        .get_message(key)
+        .and_then(|m| m.value())
+        .map(|pattern| {
+            messages
+                .format_pattern(pattern, None, &mut vec![])
+                .into_owned()
+        })
+        .unwrap_or_else(|| key.to_owned())
+}
+
+pub async fn install(pool: &PgPool) -> io::Result<()> {
+    let messages = dictionary()?;
+    let label = |key: &str| message(&messages, key);
     let failed = |key: &str| io::Error::other(label(key));
     let setup = Enrolment::begin().map_err(|e| {
         failed(match e {

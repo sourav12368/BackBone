@@ -15,6 +15,8 @@ RUN cargo build --locked --release -p backbone
 
 FROM debian:bookworm-slim
 WORKDIR /srv
+COPY brand/vendor.toml brand/vendor.toml
+COPY brand/default brand/default
 COPY --from=css /src/crates/web/assets/dist/app.css assets/app.css
 COPY --from=build /src/target/release/backbone /usr/local/bin/
 USER 65532:65532
