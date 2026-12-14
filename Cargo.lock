@@ -274,6 +274,7 @@ dependencies = [
  "fluent-bundle",
  "hex",
  "lettre",
+ "sqlx",
  "tokio",
  "unic-langid",
  "zeroize",
