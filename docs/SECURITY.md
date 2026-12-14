@@ -29,7 +29,9 @@
 ## Privacy
 
 - India's DPDP Act applies to staff and lead data; GDPR for clients abroad.
-- Consent recorded for leads and WhatsApp opt-in, with source and time.
+- Consent recorded for a staff member's named purpose, with a server-recorded source, notice version and time. Staff consent is never used for marketing to leads or WhatsApp contacts.
+- Marketing permission is separate from staff consent and is per channel (email, SMS, WhatsApp, phone). A permission names its basis: consent, soft opt-in (existing customers only, and only for individuals and sole traders) or legitimate interests (corporate subscribers only). Withdrawal, complaint, hard bounce or a manual decision writes a permanent suppression row, and every marketing send checks it before sending.
+- Marketing identifiers are not stored in clear: a keyed hash for matching and suppression checks, plus ciphertext for the screen that shows what was agreed. The suppression list is hash-only and cannot be enumerated.
 - Consent purposes and sources are bounded machine-readable slugs; active consent is unique per person and purpose, and withdrawal is timestamped.
 - Personal-data exports are generated in memory, audited and returned with no-store headers. They omit password hashes, authenticator seeds, session token hashes, reset-code material, event payloads and raw audit snapshots.
 - Erasure replaces direct person identifiers with a non-identifying tombstone, removes authentication and membership data, clears event payloads, and detaches consent history. Immutable audit rows retain only opaque person UUID references for accountability; the action layer does not write raw before/after snapshots.
