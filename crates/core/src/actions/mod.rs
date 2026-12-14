@@ -250,6 +250,7 @@ async fn dispatch<A: Action>(
     }
     actor.scope = requested;
     let (output, events) = A::execute(&actor, input, &mut tx).await?;
+    let has_events = !events.is_empty();
     let subject = events.first().map_or(actor.actor, |e| e.subject);
     for event in events {
         sqlx::query!(
@@ -263,8 +264,10 @@ async fn dispatch<A: Action>(
         .await?;
     }
     if system {
-        sqlx::query!("INSERT INTO audit_entry (id,created_by,actor_kind,actor,action,subject) VALUES ($1,$2,'system',NULL,$3,$4)",
-            Uuid::now_v7(),actor.actor,A::NAME,subject).execute(&mut *tx).await?;
+        if has_events {
+            sqlx::query!("INSERT INTO audit_entry (id,created_by,actor_kind,actor,action,subject) VALUES ($1,$2,'system',NULL,$3,$4)",
+                Uuid::now_v7(),actor.actor,A::NAME,subject).execute(&mut *tx).await?;
+        }
     } else {
         sqlx::query!(
         "INSERT INTO audit_entry (id, created_by, actor, action, subject) VALUES ($1,$2,$2,$3,$4)",
