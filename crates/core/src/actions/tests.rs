@@ -1070,6 +1070,89 @@ async fn processing_activity_consent_basis_and_special_category_are_linked(pool:
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn admin_can_export_an_inactive_person_and_the_audit_names_both(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
+        .bind(TARGET)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Without All-scope `admin.people` the route refuses, even for a colleague.
+    assert!(matches!(
+        gdpr::export_admin(&ctx, TARGET).await,
+        Err(ActionError::Denied)
+    ));
+    grant(&pool).await;
+
+    let data = gdpr::export_admin(&ctx, TARGET).await.unwrap();
+    assert_eq!(data.person.id, TARGET.to_string());
+    assert_eq!(data.person.status, "inactive");
+    assert_eq!(data.company.name, "Test");
+
+    let (actor, subject): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT actor,subject FROM audit_entry WHERE action='core.person_export_admin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((actor, subject), (ACTOR, TARGET));
+    // The audit row names people, not their values.
+    let values: String = sqlx::query_scalar(
+        "SELECT coalesce(before::text,'')||coalesce(after::text,'')
+         FROM audit_entry WHERE action='core.person_export_admin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!values.contains('@'));
+
+    let event: (Uuid, String) =
+        sqlx::query_as("SELECT subject,kind FROM event WHERE kind='person.exported'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(event, (TARGET, "person.exported".to_owned()));
+
+    // The self export is unchanged: it still exports the caller only.
+    let own = gdpr::export(&ctx).await.unwrap();
+    assert_eq!(own.person.id, ACTOR.to_string());
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn admin_export_reports_unknown_and_erased_people_as_not_found(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    assert!(matches!(
+        gdpr::export_admin(&ctx, Uuid::now_v7()).await,
+        Err(ActionError::NotFound)
+    ));
+    assert!(matches!(
+        gdpr::export_admin(&ctx, Uuid::nil()).await,
+        Err(ActionError::Invalid)
+    ));
+
+    // An erased person has no data to export and must not be re-identifiable
+    // through an empty record.
+    sqlx::query("UPDATE person SET status='inactive',anonymized_at=clock_timestamp() WHERE id=$1")
+        .bind(TARGET)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        gdpr::export_admin(&ctx, TARGET).await,
+        Err(ActionError::NotFound)
+    ));
+    let exports: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action='core.person_export_admin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(exports, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn personal_data_export_requires_a_live_session(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let invalid = Ctx {

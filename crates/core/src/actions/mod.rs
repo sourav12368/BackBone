@@ -27,6 +27,8 @@ pub enum ActionError {
     PluginDisabled,
     #[error("action.dependencies")]
     Dependencies(Vec<String>),
+    #[error("action.not_found")]
+    NotFound,
     #[error("action.storage")]
     Storage,
 }
