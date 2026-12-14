@@ -1,0 +1,24 @@
+name: Private monitoring
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/monitor.py'
+      - 'scripts/check-monitor.py'
+      - '.github/workflows/monitor.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$RUNNER_TEMP/key" -out "$RUNNER_TEMP/cert" 2>/dev/null
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/ops:ro" -v "$RUNNER_TEMP/key:/key:ro" -v "$RUNNER_TEMP/cert:/cert:ro" \
+            python:3.13-slim python -B /ops/scripts/check-monitor.py /cert /key
