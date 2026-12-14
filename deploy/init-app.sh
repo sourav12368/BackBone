@@ -5,7 +5,7 @@
 \getenv app_password APP_DB_PASSWORD
 SELECT 'CREATE ROLE app LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname='app') \gexec
 ALTER ROLE app PASSWORD :'app_password';
-GRANT SELECT (id, locale, timezone, currency, week_start) ON company TO app;
+GRANT SELECT (id, name, country, locale, timezone, currency, week_start) ON company TO app;
 GRANT UPDATE (locale, timezone, currency, week_start, updated_at) ON company TO app;
 GRANT SELECT ON person, session, role, person_role, role_grant, plugin_state TO app;
 GRANT SELECT ON person_capability, active_team_member TO app;
@@ -17,6 +17,23 @@ GRANT DELETE ON session TO app;
 GRANT INSERT, UPDATE (updated_at) ON session TO app;
 GRANT SELECT (person_id, password_hash) ON credential TO app;
 GRANT SELECT (person_id, seed_enc, last_totp_step), UPDATE (last_totp_step, updated_at) ON totp TO app;
+
+GRANT SELECT (id, created_at, created_by, kind, subject, processed_at, attempts) ON event TO app;
+GRANT SELECT (id, created_at, created_by, actor, action, subject, at) ON audit_entry TO app;
+GRANT SELECT (id, name, manager_id, archived, created_at) ON team TO app;
+GRANT SELECT (team_id, person_id, created_at) ON team_member TO app;
+GRANT SELECT (id, name) ON "group" TO app;
+GRANT SELECT (group_id, person_id, created_at) ON group_member TO app;
+GRANT SELECT (role_id, capability, created_at) ON role_deny TO app;
+GRANT SELECT (group_id, capability, scope, created_at) ON group_grant TO app;
+GRANT SELECT (person_id, capability, scope, created_at) ON person_grant TO app;
+GRANT SELECT (id, person_id, purpose, source, given_at, withdrawn_at, anonymized_at) ON consent TO app;
+GRANT INSERT ON consent TO app;
+GRANT UPDATE (withdrawn_at, updated_at, person_id, anonymized_at) ON consent TO app;
+GRANT UPDATE (name, email, locale, created_by, anonymized_at) ON person TO app;
+GRANT UPDATE (manager_id) ON team TO app;
+GRANT UPDATE (created_by, subject, payload, error) ON event TO app;
+GRANT DELETE ON credential, totp, person_role, team_member, group_member, person_grant TO app;
 GRANT INSERT ON event, audit_entry TO app;
 SQL
 )
