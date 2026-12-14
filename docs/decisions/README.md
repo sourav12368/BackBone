@@ -33,3 +33,4 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0027](0027-audit-references-only.md) | Audit log stores references, never personal values | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.
+| [0028](0028-intro-video-in-repo.md) | Keep the intro video in docs/assets | Proposed |
