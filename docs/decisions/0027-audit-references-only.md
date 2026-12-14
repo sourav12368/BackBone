@@ -1,4 +1,4 @@
-# 0023: The audit log stores references, never personal values
+# 0027: The audit log stores references, never personal values
 
 - Status: Proposed
 - Date: 2026-12-14

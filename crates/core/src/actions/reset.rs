@@ -67,6 +67,7 @@ struct Issue;
 impl Action for Issue {
     const NAME: &'static str = "core.reset_request";
     const CAPABILITY: &'static str = "public";
+    const AUTHORITY: AuthorityKind = AuthorityKind::ResetSystem;
     const CHANGES_ACCESS: bool = false;
     type Input = Request;
     type Output = ();
@@ -181,6 +182,7 @@ struct Complete;
 impl Action for Complete {
     const NAME: &'static str = "core.password_reset";
     const CAPABILITY: &'static str = "self";
+    const AUTHORITY: AuthorityKind = AuthorityKind::ResetVerified;
     const CHANGES_ACCESS: bool = true;
     type Input = Verified;
     type Output = ();
@@ -280,6 +282,7 @@ struct Claim;
 impl Action for Claim {
     const NAME: &'static str = "core.reset_claim";
     const CAPABILITY: &'static str = "system";
+    const AUTHORITY: AuthorityKind = AuthorityKind::ResetSystem;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = Option<Claimed>;
@@ -339,6 +342,7 @@ struct CleanupOne;
 impl Action for CleanupOne {
     const NAME: &'static str = "core.reset_cleanup";
     const CAPABILITY: &'static str = "system";
+    const AUTHORITY: AuthorityKind = AuthorityKind::ResetSystem;
     const CHANGES_ACCESS: bool = false;
     type Input = Uuid;
     type Output = ();
@@ -430,6 +434,7 @@ struct Finish;
 impl Action for Finish {
     const NAME: &'static str = "core.reset_delivery";
     const CAPABILITY: &'static str = "system";
+    const AUTHORITY: AuthorityKind = AuthorityKind::ResetSystem;
     const CHANGES_ACCESS: bool = false;
     type Input = Outcome;
     type Output = ();

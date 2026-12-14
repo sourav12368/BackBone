@@ -31,6 +31,25 @@ pub enum ActionError {
     Storage,
 }
 
+/// Which entry point may run an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityKind {
+    /// A live session; `CAPABILITY` and its scope decide access.
+    Session,
+    /// A live session limited to the caller's own records; `CAPABILITY` is `self`.
+    SelfSession,
+    /// The password-reset system actor.
+    ResetSystem,
+    /// A person proved by a reset code and a fresh authenticator code.
+    ResetVerified,
+    /// First-run install for an empty company.
+    Install,
+    /// A person proved by password and authenticator code, before a session exists.
+    Credentials,
+    /// The session being ended, resolved from its own token.
+    Revoke,
+}
+
 impl From<sqlx::Error> for ActionError {
     fn from(_: sqlx::Error) -> Self {
         Self::Storage
@@ -66,6 +85,8 @@ pub trait Validate {
 pub trait Action {
     const NAME: &'static str;
     const CAPABILITY: &'static str;
+    /// How the runner establishes who is calling. Declared, never inferred from the name.
+    const AUTHORITY: AuthorityKind;
     const CHANGES_ACCESS: bool;
     type Input: Validate;
     type Output: Serialize;
@@ -191,6 +212,7 @@ where
     dispatch::<A>(ctx.pool, Authority::Session(ctx), input).await
 }
 
+#[derive(Clone, Copy)]
 enum Authority<'a> {
     ResetSystem,
     ResetVerified(Uuid),
@@ -208,32 +230,17 @@ async fn dispatch<A: Action>(
     let mut tx = pool.begin().await?;
     input.validate()?;
     lock(A::CHANGES_ACCESS, &mut tx).await?;
-    let system = matches!(&authority, Authority::ResetSystem);
-    let mut actor = match authority {
-        Authority::ResetSystem
-            if matches!(
-                A::NAME,
-                "core.reset_request"
-                    | "core.reset_claim"
-                    | "core.reset_delivery"
-                    | "core.reset_cleanup"
-            ) =>
-        {
-            Access {
-                actor: reset::SYSTEM,
-                scope: Scope::Own,
-            }
-        }
-        Authority::ResetVerified(actor) if A::NAME == "core.password_reset" => Access {
+    let system = matches!(authority, Authority::ResetSystem);
+    let mut actor = match (authority, A::AUTHORITY) {
+        (Authority::ResetSystem, AuthorityKind::ResetSystem) => Access {
+            actor: reset::SYSTEM,
+            scope: Scope::Own,
+        },
+        (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
             scope: Scope::Own,
         },
-        Authority::Session(ctx)
-            if matches!(
-                A::NAME,
-                "core.person_export" | "core.consent_record" | "core.consent_withdraw"
-            ) =>
-        {
+        (Authority::Session(ctx), AuthorityKind::SelfSession) => {
             let actor = sqlx::query_scalar::<_, Uuid>(
                 "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id
                  WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
@@ -248,19 +255,19 @@ async fn dispatch<A: Action>(
                 scope: Scope::Own,
             }
         }
-        Authority::Session(ctx) => {
+        (Authority::Session(ctx), AuthorityKind::Session) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
             access(plugin, A::CAPABILITY, ctx, &mut tx).await?
         }
-        Authority::Install(actor) if A::NAME == install::NAME => Access {
+        (Authority::Install(actor), AuthorityKind::Install) => Access {
             actor,
             scope: Scope::All,
         },
-        Authority::Credentials(actor) if A::NAME == "core.sign_in" => Access {
+        (Authority::Credentials(actor), AuthorityKind::Credentials) => Access {
             actor,
             scope: Scope::Own,
         },
-        Authority::Revoke(hash) if A::NAME == "core.sign_out" => {
+        (Authority::Revoke(hash), AuthorityKind::Revoke) => {
             let actor = sqlx::query_scalar!("SELECT person_id FROM session WHERE token_hash=$1 AND expires_at > clock_timestamp() FOR UPDATE", &hash[..])
                 .fetch_optional(&mut *tx).await?.ok_or(ActionError::Denied)?;
             Access {

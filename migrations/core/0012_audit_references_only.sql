@@ -1,6 +1,6 @@
 -- The audit log is accountability evidence, not a second copy of personal data.
 -- Rows carry references (actor, action, subject); free text is personal data by
--- default and is never written here. See decision 0023.
+-- default and is never written here. See decision 0027.
 --
 -- `before` and `after` stay in place for the previous release (expand then
 -- contract) but are never written: the application role may insert only the

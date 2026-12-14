@@ -67,6 +67,7 @@ Every change goes through one runner:
 pub trait Action {
     const NAME: &'static str;            // "leads.stage_move"
     const CAPABILITY: Capability;        // leads.edit
+    const AUTHORITY: AuthorityKind;      // session, self session, install, reset, ...
     type Input: DeserializeOwned + Validate;
     type Output: Serialize;
 
@@ -74,6 +75,8 @@ pub trait Action {
     async fn execute(ctx: &Ctx, input: Self::Input, tx: &mut Tx) -> Result<(Self::Output, Vec<Event>), ActionError>;
 }
 ```
+
+The runner establishes the caller from the authority the action declares. It never matches the action name: a renamed action cannot change who may run it, and a declared authority that the entry point does not provide is refused before validation and before any write.
 
 `core::actions::run::<A>(ctx, input)` opens a transaction, validates, authorizes, executes, writes the events and one audit entry, then commits. Screens, JSON endpoints, automation rules, the worker and the CLI all call `run`. Nothing else writes to the database. A plugin that switched off makes `run` return `PluginDisabled`.
 
@@ -110,4 +113,5 @@ Exact columns are decided in each milestone's migration; keep this table in step
 - **Config**: environment variables only, documented in `.env.example`. Secrets never in `setting` rows unless encrypted.
 - **Logging**: structured `tracing` events; never log tokens, passwords, pay or personal fields.
 - **Audit**: `core::audit` writes references only (actor, action, subject). Free text is personal data by default; `before`/`after` stay unused.
+- **Exports**: every CSV cell goes through `core::csv`. A cell starting with `=`, `+`, `-`, `@`, tab or carriage return is prefixed with `'` unless it is a plain number or phone number, so a stored value cannot run as a spreadsheet formula. JSON exports are not escaped; they must round-trip exactly.
 - **Comments**: explain why, not what. No commented-out code.

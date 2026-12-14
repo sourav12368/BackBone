@@ -62,7 +62,7 @@ GRANT SELECT, INSERT ON processing_activity_revision TO app;
 GRANT INSERT ON event TO app;
 -- Audit rows carry references only. The app role can insert the reference
 -- columns and nothing else: `before` and `after` stay out of reach, and rows
--- cannot be changed or removed. See decision 0023.
+-- cannot be changed or removed. See decision 0027.
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON audit_entry FROM app;
 GRANT INSERT (id, created_by, actor_kind, actor, action, subject) ON audit_entry TO app;
 SQL
