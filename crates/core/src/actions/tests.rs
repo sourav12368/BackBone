@@ -380,7 +380,6 @@ async fn regional_settings_require_full_access_and_audit_once(pool: PgPool) {
     );
 }
 
-
 #[sqlx::test(migrations = "../../migrations/core")]
 async fn reset_cleanup_removes_expired_and_preserves_live_requests(pool: PgPool) {
     let _ctx = fixture(&pool).await;
@@ -396,38 +395,58 @@ async fn reset_cleanup_removes_expired_and_preserves_live_requests(pool: PgPool)
     .bind([7u8;32].as_slice())
     .bind(live)
     .bind(TARGET)
-    .execute(&pool).await.unwrap();
+    .execute(&pool)
+    .await
+    .unwrap();
 
     reset::cleanup(&pool).await.unwrap();
     let rows: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM password_reset ORDER BY id")
-        .fetch_all(&pool).await.unwrap();
+        .fetch_all(&pool)
+        .await
+        .unwrap();
     assert_eq!(rows, vec![live]);
-    let (events, audits): (i64,i64) = sqlx::query_as(
+    let (events, audits): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM event WHERE kind='reset.cleaned'),
-                (SELECT count(*) FROM audit_entry WHERE action='core.reset_cleanup')"
-    ).fetch_one(&pool).await.unwrap();
-    assert_eq!((events,audits),(1,1));
+                (SELECT count(*) FROM audit_entry WHERE action='core.reset_cleanup')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
 async fn reset_cleanup_removes_inactive_person_requests(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
-        .bind(TARGET).execute(&pool).await.unwrap();
+        .bind(TARGET)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO password_reset (id,created_by,person_id,code_digest,expires_at,outbox_enc)
          VALUES ($1,$2,$3,$4,clock_timestamp()+interval '10 minutes',decode(repeat('03',32),'hex'))"
     )
-    .bind(Uuid::now_v7()).bind(ACTOR).bind(TARGET).bind([8u8;32].as_slice())
-    .execute(&pool).await.unwrap();
+    .bind(Uuid::now_v7())
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind([8u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
 
     reset::cleanup(&pool).await.unwrap();
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM password_reset")
-        .fetch_one(&pool).await.unwrap();
-    assert_eq!(remaining,0);
-    let (events,audits): (i64,i64) = sqlx::query_as(
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+    let (events, audits): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM event WHERE kind='reset.cleaned'),
-                (SELECT count(*) FROM audit_entry WHERE action='core.reset_cleanup')"
-    ).fetch_one(&pool).await.unwrap();
-    assert_eq!((events,audits),(1,1));
+                (SELECT count(*) FROM audit_entry WHERE action='core.reset_cleanup')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
 }
