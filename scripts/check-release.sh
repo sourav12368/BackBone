@@ -16,8 +16,10 @@ test "$(db "SELECT count(*) FROM information_schema.columns WHERE table_name='re
 repo=localhost:5000/drill
 docker run -d -p 127.0.0.1:5000:5000 registry:2 >/dev/null
 docker tag install-app:candidate "$repo:v1.0.0"
-docker push "$repo:v1.0.0"
-image=$(docker inspect --format '{{index .RepoDigests 0}}' "$repo:v1.0.0")
+set -o pipefail
+digest=$(docker push "$repo:v1.0.0" | awk '$2 == "digest:" { print $3 }')
+[[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+image="$repo@$digest"
 cp deploy/init-app.sh "$dir/"
 openssl genpkey -algorithm ED25519 -out "$dir/key"
 openssl pkey -in "$dir/key" -pubout -out /etc/install/release.pub

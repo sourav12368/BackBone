@@ -36,9 +36,10 @@ jobs:
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker build -t "$repo:$TAG" -f deploy/Dockerfile .
-          docker push "$repo:$TAG"
-          image=$(docker inspect --format '{{index .RepoDigests 0}}' "$repo:$TAG")
-          [[ $image == "$repo"@sha256:* ]]
+          set -o pipefail
+          digest=$(docker push "$repo:$TAG" | awk '$2 == "digest:" { print $3 }')
+          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          image="$repo@$digest"
           cp deploy/init-app.sh .
           echo "$TAG $image $(sha256sum init-app.sh | cut -d' ' -f1)" > manifest
       - name: Bind the immutable image and compatible grants to the release

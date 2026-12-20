@@ -48,25 +48,31 @@ case ${1-} in
         cp "$2"/{manifest,signature,init-app.sh} "$tmp/"
         openssl pkeyutl -verify -pubin -inkey "$cfg/release.pub" -rawin \
             -in "$tmp/manifest" -sigfile "$tmp/signature" >/dev/null
+        echo "Checking signed release metadata"
         read -r tag image grants < "$tmp/manifest"
         [[ $tag == "$3" && $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
         [[ $image == "$IMAGE_REPOSITORY"@sha256:* && ${image##*:} =~ ^[a-f0-9]{64}$ ]]
         [[ $(sha256sum "$tmp/init-app.sh" | cut -d' ' -f1) == "$grants" ]]
         chmod 0444 "$tmp/init-app.sh"
         export APP_IMAGE="$image"
+        echo "Pulling verified digest"
         docker pull "$image" >/dev/null
+        echo "Checking active slot"
         probe "$old"
+        echo "Taking pre-migration backup"
         ./install.sh backup
         # Exclude cron backup and restore jobs during migration and switching.
         exec 9>/run/lock/private-install
         flock -n 9
         # From this point the inactive slot is no longer a rollback target.
         rm -f "$data/previous"
+        echo "Applying migrations and grants"
         dc run --rm --no-deps -T setup migrate
         dc run --rm -T --no-deps -v "$PWD/start.sh:/start:ro" \
             -v "$tmp/init-app.sh:/grants:ro" -v "$cfg/mounts/grant:/run/grant:ro" \
             db sh /start grants >/dev/null
         probe "$old"
+        echo "Starting candidate"
         dc up -d --no-deps --force-recreate "$next"
         for _ in {1..20}; do probe "$next" && break; sleep 1; done
         ;;
