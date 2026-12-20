@@ -25,6 +25,7 @@ fn plausible_email(email: &str) -> bool {
         && !domain.ends_with('.')
         && !domain.contains("..")
         && !email.contains(char::is_whitespace)
+        && !email.chars().any(char::is_control)
         && !email.contains(['<', '>', ',', ';', '"'])
         && email.matches('@').count() == 1
 }
