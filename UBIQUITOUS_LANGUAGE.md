@@ -56,6 +56,8 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `ProcessingActivityRevision` | Processing activity revision | An append-only snapshot of a processing activity after a save |
 | `BreachIncident` | Breach | A personal-data breach the company recorded: categories and aggregate counts, never individual identifiers |
 | `BreachRevision` | Breach revision | An append-only snapshot of a breach record after a save |
+| `DpiaRecord` | Impact assessment | A screening of one processing activity for high risk and, when required, its data protection impact assessment and decision |
+| `DpiaRevision` | Impact assessment revision | An append-only snapshot of an impact assessment after a save |
 
 ## People and pay
 
