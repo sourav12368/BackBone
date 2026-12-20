@@ -6,9 +6,9 @@ Rules for every AI agent and human working in this repo. `CLAUDE.md` points here
 
 Backbone is a private, closed-source, white-label business OS for companies with 50 to 200 staff. One private install per client. See [docs/PRODUCT.md](docs/PRODUCT.md).
 
-Current phase: **build**. A coding agent builds v1 end to end from [docs/BUILD.md](docs/BUILD.md) (what, in which order) and [docs/CODING.md](docs/CODING.md) (how). See [decision 0010](docs/decisions/0010-agent-builds-first-release.md).
+Current phase: **build**. Writers and fixers build v1 end to end from [docs/BUILD.md](docs/BUILD.md) (what, in which order) and [docs/CODING.md](docs/CODING.md) (how). See [decision 0010](docs/decisions/0010-agent-builds-first-release.md) and proposed [decision 0030](docs/decisions/0030-milestone-workflow.md).
 
-**Coding agent (Codex, Gemini or other): start at [docs/BUILD.md](docs/BUILD.md).**
+**Writers (`agy`) and fixers (`opencode`): start at [docs/BUILD.md](docs/BUILD.md).**
 
 ## Non-negotiable rules
 
@@ -24,17 +24,22 @@ Current phase: **build**. A coding agent builds v1 end to end from [docs/BUILD.m
 
 ## Workflow
 
-| Role | Who | Does |
-| --- | --- | --- |
-| Orchestrator | Claude | Splits milestones into small GitHub issues with acceptance criteria, keeps docs current, verifies finished work, reports to the owner |
-| Writer | Antigravity | Takes one issue, works on a branch named `issue-<n>-<slug>`, writes code and tests, opens a PR using the template |
-| Auditor | Codex | Reviews every PR for bugs, security and rule breaks; runs the full audit before go-live; does not write feature code |
-| Gatekeeper | Owner | Signs off milestone gates and anything that cannot be undone |
+Temporary workflow effective upon merge of the amendment PR (recorded in proposed [decision 0030](docs/decisions/0030-milestone-workflow.md) until the owner accepts it or restores Actions):
 
-- One issue per PR. Keep PRs small enough to review in 15 minutes.
-- CI must be green before review. Codex approval and Claude's verification before merge. Production deploys only after the owner's gate sign-off.
-- Branch names: `issue-<n>-<slug>`. Never commit to `main` directly; `main` is protected (see [docs/REPOSITORY.md](docs/REPOSITORY.md)).
-- Commit messages: imperative, under 72 characters, with `#<issue>` in the body.
+| Role | Who | Does | May not |
+| --- | --- | --- | --- |
+| Orchestrator & Auditor | Codex | Splits milestones into GitHub issues with acceptance criteria, assigns disjoint lanes, independently reruns the local gate on the reviewed head, reviews and merges issue PRs into `milestone/M<n>`, writes `docs/audits/`, keeps docs current, runs the pre-launch audit | Write feature code |
+| Writers (up to 3) | Antigravity (`agy`) | Takes one issue at a time in a disjoint lane and worktree (`issue-<n>-<slug>`), writes code and tests, passes the local gate, opens a draft PR targeting `milestone/M<n>` | Touch files outside its lane, merge anything, decide owner items |
+| Fixer | `opencode` | Takes `bug` or `fix` issues, reproduces with a failing test first, fixes them, passes the local gate, opens a draft PR targeting `milestone/M<n>` | Add features or edit another agent's open branch |
+| Milestone publisher | Claude | Verifies a finished `milestone/M<n>` (reruns the local gate, spot-checks the audit), merges `milestone/M<n>` into `main` with a merge commit when asked by the owner, cleans up merged branches | Run unattended |
+| Gatekeeper | Owner | Decides stop-list items, M1 sign-off, irreversible actions, repository settings, billing, secrets, production deploys, final release | — |
+
+- **Issue → milestone → `main`:** Every issue branch `issue-<n>-<slug>` must open as a draft PR targeting `milestone/M<n>` before audit and merge (retarget existing stacks to `milestone/M<n>` and merge in dependency order; keep each PR reviewable in 15 minutes). Codex audits independently and merges them there. When every milestone criterion is met, Codex opens one PR from `milestone/M<n>` to `main` (labelled `needs-claude`) with the milestone evidence block. Never commit directly to `main` (see [docs/REPOSITORY.md](docs/REPOSITORY.md)).
+- **Stacked milestones and conflicts:** Work does not wait for Claude to merge `milestone/M<n>` into `main`; `milestone/M<n+1>` branches from `milestone/M<n>`'s head. Never rewrite history or force-push any branch (especially someone else's). For published milestones or changes requested by Claude on `milestone/M<n>`, carry fixes forward via a reviewed merge PR—never rebase published or shared branches. For conflicts on unpublished issue work, ask the later author to rebase their unpublished work onto a fresh branch from the updated target and regenerate `Cargo.lock` (`cargo build`) and `.sqlx/` (`cargo sqlx prepare --workspace -- --all-targets`).
+- **Disjoint lanes:** Parallel `agy` writers touch only their assigned plugin (`crates/plugins/<id>/`, `migrations/<id>/`, and its docs). Shared `crates/core/` and `crates/web/` changes go through `lane:core` serially.
+- **Temporary local gate (replaces blocked GitHub Actions):** GitHub Actions jobs fail with zero steps while billing is blocked; do not touch billing or rely on Actions. The writer runs the local gate in the worktree and pastes step exit codes and output tails from the head commit into the PR body; Codex independently reruns the local gate on the reviewed head before merging into `milestone/M<n>`, and Claude reruns it on `milestone/M<n>` head before merging into `main`. Never skip, disable, or delete a test, and never use `--no-verify`.
+- **Owner controls:** Never decide stop-list items (M1 sign-off, backup retention, `person_hold` export, `#90` background export design, ADR 0023, accepting ADR 0029 or 0030, product name/trademark, vendor colours, making the repo public or changing `LICENSE`). Label `blocked-owner`, ask one question with options, and move on. Never force-push, rewrite history, delete unmerged branches, touch repo settings, billing, secrets, production deploys, or use real personal data in fixtures. Production deploys only after owner sign-off.
+- **Commit messages:** Imperative, under 72 characters, with `#<issue>` in the body.
 - When you learn something every agent should know, add it here or to the right doc in the same PR.
 
 ## Where files go (enforced by CI)
@@ -104,12 +109,17 @@ Tests live next to the code they test (`#[cfg(test)]` modules, or `crates/<crate
 
 ## Commands
 
+Run the temporary local gate from the worktree (requires local PostgreSQL 16/17 reachable via `DATABASE_URL` with migrations applied):
+
 ```
-scripts/check-layout.sh                  # works now
-# once code exists:
-cargo fmt --check && cargo clippy -- -D warnings && cargo test
+scripts/check-layout.sh
+cargo fmt --check
+cargo build --locked
+cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
-backbone brand check
+SQLX_OFFLINE=false cargo test --workspace
+cargo sqlx prepare --workspace --check -- --all-targets   # when any sqlx query changed
+target/debug/backbone brand check
 ```
 
 ## Docs to keep current
