@@ -248,6 +248,8 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::OK);
     let (status, _) = send(&app, get("/admin/people", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, get("/admin/activity", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
     // Withdraw privileges while the session stays live, as the CI fixture does.
     sqlx::query("UPDATE role SET superadmin=false WHERE superadmin")
         .execute(&pool)
@@ -315,6 +317,8 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::FORBIDDEN, "brand read");
     let (status, _) = send(&app, get("/admin/people", Some(&cookie))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "people read");
+    let (status, _) = send(&app, get("/admin/activity", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "activity read");
     for path in ["/people/00000000-0000-0000-0000-000000000009/export"] {
         let (status, _) = send(&app, get(path, Some(&cookie))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
@@ -365,6 +369,7 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         post("/theme", None, vec![ORIGIN], "theme=dark"),
         get("/admin/brand", None),
         get("/admin/people", None),
+        get("/admin/activity", None),
         get("/api/plugins", None),
         get("/menu", None),
         get("/app/leads", None),
@@ -1622,4 +1627,364 @@ async fn theme_switch_and_dark_mode_css_persist_safely(pool: PgPool) {
     .await;
     assert_eq!(light_status, StatusCode::SEE_OTHER);
     assert_eq!(light_headers[header::LOCATION], "/settings/region");
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn activity_route_renders_m2_sentences_paginates_and_enforces_owner_and_company_scope(
+    pool: PgPool,
+) {
+    use backbone_core::actions::{
+        self, Ctx, erase, people, plugins, reset, role_plugins, roles, sessions, view_as,
+    };
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+
+    // Anonymous requests are refused with 401.
+    let (anon_status, _) = body_text(&router, "/admin/activity", None).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+
+    let owner_cookie = sign_in(&router, &owner, None).await;
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    // Enable leads dependencies so plugin toggle and role restriction succeed.
+    actions::run::<plugins::Toggle>(
+        &owner_ctx,
+        plugins::Switch {
+            plugin: "my_work".to_owned(),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<plugins::Toggle>(
+        &owner_ctx,
+        plugins::Switch {
+            plugin: "leads".to_owned(),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Non-owner with every admin.* capability is still refused with 403 and writes no audit row.
+    let admin_role = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Admin Manager".to_owned(),
+            grid: vec![
+                roles::Cell {
+                    capability: "admin.people".to_owned(),
+                    level: roles::Level::All,
+                },
+                roles::Cell {
+                    capability: "admin.roles".to_owned(),
+                    level: roles::Level::All,
+                },
+                roles::Cell {
+                    capability: "admin.settings".to_owned(),
+                    level: roles::Level::All,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    let invited_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Asha Rao".to_owned(),
+            email: "asha@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+        .bind(invited_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    actions::run::<roles::Assign>(
+        &owner_ctx,
+        roles::AssignInput {
+            person: invited_id,
+            role: admin_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let staff_raw = "22".repeat(32);
+    let staff_hash = sessions::digest(&staff_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(invited_id)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_cookie = format!("__Host-session={staff_raw}");
+
+    let audits_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (denied_status, denied_html) =
+        body_text(&router, "/admin/activity", Some(&staff_cookie)).await;
+    assert_eq!(denied_status, StatusCode::FORBIDDEN);
+    assert!(denied_html.contains(r#"role="alert""#));
+    let (denied_bad_query, _) =
+        body_text(&router, "/admin/activity?before=bad", Some(&staff_cookie)).await;
+    assert_eq!(denied_bad_query, StatusCode::FORBIDDEN);
+
+    // Complete remaining M2 workflow events: plugin role restriction, view-as, hold, deactivate, erase, system reset.
+    actions::run::<role_plugins::SetForRole>(
+        &owner_ctx,
+        role_plugins::RoleSwitch {
+            role_id: admin_role,
+            plugin: "leads".to_owned(),
+            available: false,
+            acknowledged: true,
+        },
+    )
+    .await
+    .unwrap();
+    view_as::preview(&owner_ctx, invited_id).await.unwrap();
+    erase::set_hold(
+        &owner_ctx,
+        erase::HoldInput {
+            target: invited_id,
+            hold: true,
+            reason: "HOLD_REASON_SENTINEL".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    erase::set_hold(
+        &owner_ctx,
+        erase::HoldInput {
+            target: invited_id,
+            hold: false,
+            reason: "RELEASE_REASON_SENTINEL".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<actions::Deactivate>(&owner_ctx, invited_id)
+        .await
+        .unwrap();
+    clear_step_up(&pool, "owner@example.invalid").await;
+    erase::erase(
+        &owner_ctx,
+        &KEY,
+        erase::EraseInput::new(
+            invited_id,
+            "asha@example.invalid".to_owned(),
+            "ERASURE_REASON_SENTINEL".to_owned(),
+        ),
+        &owner.code(),
+    )
+    .await
+    .unwrap();
+
+    // Also include a system-actor entry targeting the owner.
+    let reset_key = [7u8; 32];
+    reset::request(&app_pool, &reset_key, "owner@example.invalid")
+        .await
+        .unwrap();
+
+    let audits_before_owner_read: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(audits_before_owner_read > audits_before);
+
+    let (status, html) = body_text(&router, "/admin/activity", Some(&owner_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(html.matches("<h1").count(), 1);
+    assert!(html.contains(">Activity log</h1>"));
+    assert!(html.contains(r#"href="/admin/activity" aria-current="page""#));
+    assert!(html.contains("<ol"));
+
+    for expected_phrase in [
+        "invited staff member",
+        "saved role",
+        "updated role membership for staff member",
+        "updated feature access for role",
+        "previewed access as staff member",
+        "changed feature switch",
+        "updated the legal hold status for staff member",
+        "deactivated staff member",
+        "erased personal data for staff member",
+        "System queued a password reset for staff member",
+        &invited_id.to_string(),
+        &admin_role.to_string(),
+    ] {
+        assert!(
+            html.contains(expected_phrase),
+            "activity page missing expected phrase {expected_phrase}"
+        );
+    }
+
+    // Never expose raw action names, JSON, secrets, or personal values.
+    for forbidden in [
+        "core.person_invite",
+        "core.role_assign",
+        "core.plugin_role_set",
+        "core.view_as",
+        "Asha Rao",
+        "asha@example.invalid",
+        "HOLD_REASON_SENTINEL",
+        "RELEASE_REASON_SENTINEL",
+        "ERASURE_REASON_SENTINEL",
+    ] {
+        assert!(
+            !html.contains(forbidden),
+            "activity page leaked forbidden string {forbidden}"
+        );
+    }
+
+    // Reading the activity page wrote zero audit entries.
+    let audits_after_owner_read: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audits_after_owner_read, audits_before_owner_read);
+
+    // Keyset pagination works via ?limit and ?before cursor links.
+    let (page1_status, page1_html) =
+        body_text(&router, "/admin/activity?limit=5", Some(&owner_cookie)).await;
+    assert_eq!(page1_status, StatusCode::OK);
+    let cursor_marker = "/admin/activity?before=";
+    let cursor_start = page1_html
+        .find(cursor_marker)
+        .expect("page 1 should have an Older entries cursor link")
+        + cursor_marker.len();
+    let cursor = &page1_html[cursor_start..cursor_start + 36];
+    let (page2_status, page2_html) = body_text(
+        &router,
+        &format!("/admin/activity?before={cursor}&limit=5"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(page2_status, StatusCode::OK);
+    assert!(page2_html.contains("Back to latest"));
+
+    // Invalid query returns 400 and nonexistent cursor returns 404.
+    let (bad_status, bad_html) = body_text(
+        &router,
+        "/admin/activity?before=not-a-uuid",
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert!(bad_html.contains(r#"role="alert""#));
+
+    let missing_cursor = uuid::Uuid::now_v7();
+    let (missing_status, missing_html) = body_text(
+        &router,
+        &format!("/admin/activity?before={missing_cursor}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    assert!(missing_html.contains(r#"role="alert""#));
+
+    // Foreign company's audit row cursor is refused with 404.
+    sqlx::raw_sql("DROP INDEX IF EXISTS company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = uuid::Uuid::now_v7();
+    let other_person = uuid::Uuid::now_v7();
+    let owner_role_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE superadmin LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+         VALUES ($1, $2, 'Foreign Co', 'UTC', 'GBP', 1, 'GB')",
+    )
+    .bind(other_company)
+    .bind(other_person)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $1, 'Foreign Owner', 'foreign@example.invalid', 'active')",
+    )
+    .bind(other_person)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES ($1, $2, $2, $3)",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(other_person)
+    .bind(owner_role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_raw = "33".repeat(32);
+    let other_hash = sessions::digest(&other_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(other_person)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &other_hash,
+    };
+    actions::run::<actions::brand::Update>(
+        &other_ctx,
+        actions::brand::BrandUpdate {
+            display_name: "Foreign Co".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: actions::brand::LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    let foreign_audit_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM audit_entry WHERE actor = $1")
+            .bind(other_person)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (foreign_status, _) = body_text(
+        &router,
+        &format!("/admin/activity?before={foreign_audit_id}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(foreign_status, StatusCode::NOT_FOUND);
+
+    // Expired owner session returns 401.
+    sqlx::query("UPDATE session SET expires_at = clock_timestamp() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (expired_status, _) = body_text(&router, "/admin/activity", Some(&owner_cookie)).await;
+    assert_eq!(expired_status, StatusCode::UNAUTHORIZED);
 }
