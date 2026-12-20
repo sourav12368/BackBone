@@ -25,6 +25,7 @@ fn plausible_email(email: &str) -> bool {
         && !domain.ends_with('.')
         && !domain.contains("..")
         && !email.contains(char::is_whitespace)
+        && !email.chars().any(char::is_control)
         && !email.contains(['<', '>', ',', ';', '"'])
         && email.matches('@').count() == 1
 }
@@ -36,6 +37,7 @@ impl Validate for InviteInput {
             || name.chars().count() > NAME_MAX
             || name.chars().any(char::is_control)
             || self.email.len() > EMAIL_MAX
+            || self.email.chars().any(char::is_control)
             || !plausible_email(self.email.trim())
         {
             return Err(ActionError::Invalid);

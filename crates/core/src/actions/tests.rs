@@ -2522,6 +2522,9 @@ async fn inviting_refuses_duplicates_and_bad_input_without_side_effects(pool: Pg
         ("Asha", "a@@example.invalid"),
         ("Asha", "a b@example.invalid"),
         ("Asha", "a@example"),
+        ("Asha", "\r\nasha@example.invalid"),
+        ("Asha", "asha@example.invalid\r\n"),
+        ("Asha", "\tasha@example.invalid"),
     ] {
         assert_eq!(
             run::<people::Invite>(&ctx, invite(name, email)).await,
@@ -2985,6 +2988,236 @@ async fn concurrent_membership_changes_leave_one_row(pool: PgPool) {
     assert_eq!(results[1], Err(ActionError::Conflict));
     let rows = groups::list(&ctx).await.unwrap();
     assert_eq!(rows[0].members.len(), 1);
+}
+
+/// A pool whose every connection acts as the deployed `app` role, with the
+/// grants from `deploy/init-app.sh` applied to this test database.
+async fn as_app(pool: &PgPool) -> PgPool {
+    let script = include_str!("../../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    // Drop the psql-only lines: the password and the role creation, done below.
+    let grants: String = body
+        .lines()
+        .filter(|l| {
+            !l.contains("\\getenv") && !l.contains("\\gexec") && !l.contains("ALTER ROLE app")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app LOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn inviting_works_as_the_deployed_app_role_and_is_audited(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let id = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<people::Invite>(&ctx, invite("Again", "ASHA@example.invalid")).await,
+        Err(ActionError::Conflict)
+    );
+    let outsider = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<people::Invite>(&outsider, invite("Bo", "bo@example.invalid")).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(people::list(&ctx).await.unwrap().len(), 3);
+    let (people_rows, events, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM person WHERE status='invited'),
+                (SELECT count(*) FROM event WHERE kind='person.invited' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_invite' AND subject=$1)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((people_rows, events, audits), (1, 1, 1));
+    // The app role can add a person but not rewrite audit history.
+    assert!(
+        sqlx::query("UPDATE audit_entry SET action='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn invite_validation_rejects_control_characters_before_any_query() {
+    for email in [
+        "a\u{0}@example.invalid",
+        "a\u{7f}@example.invalid",
+        "a@exam\u{85}ple.invalid",
+        "a\n@example.invalid",
+        "\r\nasha@example.invalid",
+        "asha@example.invalid\r\n",
+        "\rasha@example.invalid",
+        "asha@example.invalid\n",
+        "\tasha@example.invalid",
+        "\u{85}asha@example.invalid",
+    ] {
+        assert_eq!(
+            invite("Asha", email).validate(),
+            Err(ActionError::Invalid),
+            "{email:?}"
+        );
+    }
+    assert_eq!(
+        invite("As\u{0}ha", "a@example.invalid").validate(),
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(invite("Asha", "a@example.invalid").validate(), Ok(()));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_work_as_the_deployed_app_role_and_are_audited(pool: PgPool) {
+    use roles::Level::*;
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let target = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let people_admin = |id, level| role_input(id, "People admin", &[("admin.people", level)]);
+    let role = run::<roles::Save>(&ctx, people_admin(None, All))
+        .await
+        .unwrap();
+    let give = roles::AssignInput {
+        person: TARGET,
+        role,
+        assigned: true,
+    };
+    run::<roles::Assign>(&ctx, give).await.unwrap();
+    assert!(people::list(&target).await.is_ok());
+    run::<roles::Save>(&ctx, people_admin(Some(role), Off))
+        .await
+        .unwrap();
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    run::<roles::Assign>(
+        &ctx,
+        roles::AssignInput {
+            assigned: false,
+            ..give
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(roles::list(&ctx).await.unwrap().len(), 2);
+    assert!(matches!(
+        roles::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    assert_eq!(
+        run::<roles::Save>(&target, people_admin(None, All)).await,
+        Err(ActionError::Denied)
+    );
+    let (audits, events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_entry WHERE action IN ('core.role_save','core.role_assign')),
+                (SELECT count(*) FROM event WHERE kind IN ('role.changed','person.role_changed'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, events), (4, 4));
+    // The app role can edit grids through actions but cannot rewrite what a grant says by hand.
+    assert!(
+        sqlx::query("UPDATE role_grant SET capability='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn groups_work_as_the_deployed_app_role_and_are_audited(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let ops = make_group(&ctx, "Ops").await;
+    let member = |member| groups::MemberInput {
+        group: ops,
+        person: TARGET,
+        member,
+    };
+    run::<groups::SetMember>(&ctx, member(true)).await.unwrap();
+    run::<groups::Save>(
+        &ctx,
+        groups::GroupInput {
+            id: Some(ops),
+            name: "Operations".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(groups::list(&ctx).await.unwrap()[0].members.len(), 1);
+    run::<groups::SetMember>(&ctx, member(false)).await.unwrap();
+    let outsider = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<groups::SetMember>(&outsider, member(true)).await,
+        Err(ActionError::Denied)
+    );
+    let (audits, events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_entry WHERE action LIKE 'core.group_%'),
+                (SELECT count(*) FROM event WHERE kind LIKE 'group.%')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, events), (4, 4));
+    assert!(
+        sqlx::query(r#"UPDATE "group_grant" SET scope='all'"#)
+            .execute(&app)
+            .await
+            .is_err()
+    );
 }
 
 async fn enable_plugins(pool: &PgPool, ids: &[&str]) {

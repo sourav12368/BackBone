@@ -31,6 +31,9 @@ services:
       - /etc/install/mounts/field:/run/field:ro
       - /etc/install/mounts/app:/run/app:ro
       - /var/lib/install/brand:/srv/brand:ro
+  green:
+    extends: {service: blue}
+    profiles: [ops]
   setup:
     image: ${APP_IMAGE:?}
     user: "65532:65532"
@@ -43,6 +46,7 @@ services:
   edge:
     <<: *runtime
     image: install-edge:local
+    command: ["caddy", "run", "--resume", "--config", "/etc/caddy/Caddyfile"]
     user: "65532:65532"
     environment:
       DOMAIN: ${DOMAIN:?}
