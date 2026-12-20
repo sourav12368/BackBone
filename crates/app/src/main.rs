@@ -1,4 +1,5 @@
 use backbone_core::db;
+mod plugins;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -25,7 +26,7 @@ async fn start() -> std::io::Result<()> {
         .await
         .map_err(|_| std::io::Error::other("db.connect"))?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("migrate")) {
-        return db::migrate(&pool)
+        return plugins::migrate_all(&pool)
             .await
             .map_err(|_| std::io::Error::other("db.migrate"));
     }

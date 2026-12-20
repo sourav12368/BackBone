@@ -33,6 +33,8 @@ listens = ["whatsapp.message_received"]
 round_robin = { type = "bool", default = true }
 ```
 
+Each plugin is a crate at `crates/plugins/<id>` named `backbone-plugin-<id>` that depends on `backbone-core` and on no other plugin. It exports `ID` and `migrate(pool)`; the app lists the linked plugins in `crates/app/src/plugins.rs`, in dependency order, and `backbone migrate` runs core first, then each plugin. A plugin's migrations live in `migrations/<id>/` and are tracked in their own `_sqlx_migrations_<id>` table, so version numbers start at 0001 in every plugin.
+
 The plugin provides: its migrations, its actions, its screens, its event handlers, its settings form and its seed data.
 
 ## Switching plugins on and off
