@@ -11,6 +11,8 @@ GRANT SELECT ON person, session, role, person_role, role_grant, plugin_state TO 
 GRANT SELECT ON person_capability, active_team_member TO app;
 GRANT INSERT, UPDATE (enabled, updated_at) ON plugin_state TO app;
 GRANT UPDATE (status, updated_at) ON person TO app;
+-- Inviting a person inserts only these columns; everything else takes its default.
+GRANT INSERT (id, created_by, company_id, name, email, status) ON person TO app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON password_reset TO app;
 GRANT UPDATE (password_hash, updated_at) ON credential TO app;
 GRANT DELETE ON session TO app;

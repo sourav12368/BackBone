@@ -2588,3 +2588,108 @@ async fn the_people_list_shows_roles_and_hides_erased_people(pool: PgPool) {
     assert_eq!(admin.roles, ["Manager"]);
     assert!(rows.iter().all(|r| r.id != TARGET));
 }
+
+/// A pool whose every connection acts as the deployed `app` role, with the
+/// grants from `deploy/init-app.sh` applied to this test database.
+async fn as_app(pool: &PgPool) -> PgPool {
+    let script = include_str!("../../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    // Drop the psql-only lines: the password and the role creation, done below.
+    let grants: String = body
+        .lines()
+        .filter(|l| {
+            !l.contains("\\getenv") && !l.contains("\\gexec") && !l.contains("ALTER ROLE app")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app LOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn inviting_works_as_the_deployed_app_role_and_is_audited(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let id = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<people::Invite>(&ctx, invite("Again", "ASHA@example.invalid")).await,
+        Err(ActionError::Conflict)
+    );
+    let outsider = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<people::Invite>(&outsider, invite("Bo", "bo@example.invalid")).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(people::list(&ctx).await.unwrap().len(), 3);
+    let (people_rows, events, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM person WHERE status='invited'),
+                (SELECT count(*) FROM event WHERE kind='person.invited' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_invite' AND subject=$1)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((people_rows, events, audits), (1, 1, 1));
+    // The app role can add a person but not rewrite audit history.
+    assert!(
+        sqlx::query("UPDATE audit_entry SET action='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn invite_validation_rejects_control_characters_before_any_query() {
+    for email in [
+        "a\u{0}@example.invalid",
+        "a\u{7f}@example.invalid",
+        "a@exam\u{85}ple.invalid",
+        "a\n@example.invalid",
+    ] {
+        assert_eq!(
+            invite("Asha", email).validate(),
+            Err(ActionError::Invalid),
+            "{email:?}"
+        );
+    }
+    assert_eq!(
+        invite("As\u{0}ha", "a@example.invalid").validate(),
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(invite("Asha", "a@example.invalid").validate(), Ok(()));
+}
