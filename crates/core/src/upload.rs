@@ -1,17 +1,22 @@
-//! Bounded streaming validation for uploaded attachments.
+//! Bounded streaming validation and private quarantine staging for uploads.
 //!
 //! Enforces the 10 MiB hard ceiling from ADR 0034, verifies PNG, JPEG and PDF
-//! magic signatures at offset 0, and checks consistency between declared type
-//! hints (`Content-Type` and extension) and the detected signature.
+//! magic signatures at offset 0, checks consistency between declared type
+//! hints (`Content-Type` and extension) and the detected signature, and stages
+//! validated streams into an existing trusted private directory under opaque
+//! server-generated keys with owner-only permissions.
 //!
-//! This module operates purely on byte streams and in-memory chunks. It never
-//! touches file paths, disk storage, databases or HTTP responses, and makes no
-//! claim about malware safety — accepted bytes still require quarantine and
-//! scanning before they may be stored or served.
+//! Objects staged here remain quarantined and unservable: this module exposes
+//! no serving, scanning, database, or HTTP endpoint functionality, and makes no
+//! claim about malware safety.
 
 use std::io::{ErrorKind, Read, Write};
 
 use crate::actions::ActionError;
+
+mod staging;
+
+pub use staging::{PrivateStagingDir, QuarantineState, StagedUpload, StagedWriter, StagingKey};
 
 /// Hard maximum size for a single uploaded attachment (10 MiB).
 pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
@@ -131,6 +136,10 @@ pub enum UploadError {
     InvalidSignature,
     #[error("upload.type_mismatch")]
     TypeMismatch,
+    #[error("upload.untrusted_directory")]
+    UntrustedDirectory,
+    #[error("upload.invalid_key")]
+    InvalidKey,
     #[error("upload.io")]
     Io(ErrorKind),
 }
@@ -145,12 +154,13 @@ impl From<UploadError> for ActionError {
     fn from(err: UploadError) -> Self {
         match err {
             UploadError::TooLarge => Self::TooLarge,
-            UploadError::Io(_) => Self::Storage,
+            UploadError::Io(_) | UploadError::UntrustedDirectory => Self::Storage,
             UploadError::InvalidLimit
             | UploadError::Empty
             | UploadError::UnsupportedType
             | UploadError::InvalidSignature
-            | UploadError::TypeMismatch => Self::Invalid,
+            | UploadError::TypeMismatch
+            | UploadError::InvalidKey => Self::Invalid,
         }
     }
 }
@@ -207,6 +217,10 @@ impl<W: Write> UploadValidator<W> {
     /// Detected format once enough leading bytes have arrived.
     pub fn detected_kind(&self) -> Option<UploadKind> {
         self.detected
+    }
+
+    pub(crate) fn writer_mut(&mut self) -> &mut W {
+        &mut self.writer
     }
 
     /// Validate and forward one chunk of the upload stream.
@@ -296,12 +310,21 @@ impl<W: Write> UploadValidator<W> {
 /// Stops reading immediately if the stream exceeds `max_bytes` by even one byte
 /// or once an invalid or mismatched header is seen.
 pub fn validate_stream<R: Read, W: Write>(
-    mut reader: R,
+    reader: R,
     writer: W,
     max_bytes: u64,
     declared: DeclaredType<'_>,
 ) -> Result<ValidatedUpload<W>, UploadError> {
     let mut validator = UploadValidator::new(writer, max_bytes, declared)?;
+    drive_reader(reader, max_bytes, &mut validator)?;
+    validator.finish()
+}
+
+pub(crate) fn drive_reader<R: Read, W: Write>(
+    mut reader: R,
+    max_bytes: u64,
+    validator: &mut UploadValidator<W>,
+) -> Result<(), UploadError> {
     let mut buf = [0u8; STREAM_BUFFER_BYTES];
 
     loop {
@@ -317,7 +340,7 @@ pub fn validate_stream<R: Read, W: Write>(
         }
     }
 
-    validator.finish()
+    Ok(())
 }
 
 fn check_prefix(prefix: &[u8]) -> Result<Option<UploadKind>, UploadError> {
