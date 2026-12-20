@@ -37,6 +37,7 @@ impl Validate for InviteInput {
             || name.chars().count() > NAME_MAX
             || name.chars().any(char::is_control)
             || self.email.len() > EMAIL_MAX
+            || self.email.chars().any(char::is_control)
             || !plausible_email(self.email.trim())
         {
             return Err(ActionError::Invalid);

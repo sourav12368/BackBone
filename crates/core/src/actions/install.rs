@@ -566,8 +566,15 @@ mod tests {
     use super::*;
     use argon2::{PasswordHash, PasswordVerifier};
     use chacha20poly1305::XNonce;
+    use tokio::sync::Semaphore;
 
     const NOW: u64 = 1_800_000_000;
+
+    // Production allows four concurrent password hashes and refuses overflow.
+    // Each test reserves the slots it needs up front, before timing or setup,
+    // so tests do not compete for the process-wide limiter while holding a
+    // generated code.
+    static TEST_HASH_SLOTS: Semaphore = Semaphore::const_new(4);
 
     fn profile() -> Profile {
         Profile {
@@ -683,6 +690,7 @@ mod tests {
     }
     #[sqlx::test(migrations = "../../migrations/core")]
     async fn sign_in_replay_and_sign_out(pool: PgPool) {
+        let _slot = TEST_HASH_SLOTS.acquire().await.unwrap();
         use crate::actions::sessions::{digest, sign_in, sign_out};
         let (actor, mut input, password, secret) = prepared();
         input.step = 0;
@@ -726,6 +734,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations/core")]
     async fn reset_is_single_use_and_revokes_sessions(pool: PgPool) {
+        let _slot = TEST_HASH_SLOTS.acquire().await.unwrap();
         use crate::actions::{reset, sessions};
         let (actor, mut input, password, secret) = prepared();
         input.step = 0;
@@ -816,6 +825,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations/core")]
     async fn reset_refuses_bad_requests_without_changing_anything(pool: PgPool) {
+        let _slot = TEST_HASH_SLOTS.acquire().await.unwrap();
         use crate::actions::reset;
         settle_step().await;
         let (totp, code, key, email) = owner_with_pending_reset(&pool).await;
@@ -914,6 +924,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations/core")]
     async fn concurrent_redemption_of_one_code_succeeds_once(pool: PgPool) {
+        let _slots = TEST_HASH_SLOTS.acquire_many(2).await.unwrap();
         use crate::actions::reset;
         settle_step().await;
         let (totp, code, key, email) = owner_with_pending_reset(&pool).await;

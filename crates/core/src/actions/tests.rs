@@ -2522,6 +2522,9 @@ async fn inviting_refuses_duplicates_and_bad_input_without_side_effects(pool: Pg
         ("Asha", "a@@example.invalid"),
         ("Asha", "a b@example.invalid"),
         ("Asha", "a@example"),
+        ("Asha", "\r\nasha@example.invalid"),
+        ("Asha", "asha@example.invalid\r\n"),
+        ("Asha", "\tasha@example.invalid"),
     ] {
         assert_eq!(
             run::<people::Invite>(&ctx, invite(name, email)).await,
@@ -3078,6 +3081,12 @@ fn invite_validation_rejects_control_characters_before_any_query() {
         "a\u{7f}@example.invalid",
         "a@exam\u{85}ple.invalid",
         "a\n@example.invalid",
+        "\r\nasha@example.invalid",
+        "asha@example.invalid\r\n",
+        "\rasha@example.invalid",
+        "asha@example.invalid\n",
+        "\tasha@example.invalid",
+        "\u{85}asha@example.invalid",
     ] {
         assert_eq!(
             invite("Asha", email).validate(),
