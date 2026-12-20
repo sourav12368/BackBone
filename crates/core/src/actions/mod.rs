@@ -15,6 +15,7 @@ pub mod reset;
 pub mod retention;
 pub mod roles;
 pub mod sessions;
+pub mod view_as;
 pub use deactivate::Deactivate;
 pub use erase::{Erase, SetHold};
 
