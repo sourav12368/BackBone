@@ -231,6 +231,21 @@ verify_projects_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_time_log; DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
 }
 
+verify_duty_grants() {
+    local person_id_app=$person_id duty_id="00000000-0000-4000-8000-000000000021"
+    run_app_sql "INSERT INTO my_work_duty (id, created_by, assignee_id, title, cadence, starts_on)
+                 VALUES ('$duty_id', '$person_id_app', '$person_id_app', 'Open the till', 'daily', '2027-01-04');" >/dev/null
+    run_app_sql "UPDATE my_work_duty SET title = 'Close the till', cadence = 'weekly', weekday = 2, updated_at = now()
+                 WHERE id = '$duty_id';" >/dev/null
+    test "$(run_app_sql "SELECT title FROM my_work_duty WHERE id = '$duty_id' FOR UPDATE;")" = "Close the till"
+    expect_app_denied "duty DELETE" "DELETE FROM my_work_duty WHERE id = '$duty_id';"
+    expect_app_denied "duty TRUNCATE" "TRUNCATE my_work_duty;"
+    expect_app_denied "duty INSERT created_at" \
+        "INSERT INTO my_work_duty (id, created_by, assignee_id, title, cadence, starts_on, created_at) VALUES (gen_random_uuid(), '$person_id_app', '$person_id_app', 'x', 'daily', '2027-01-04', now());"
+    expect_app_denied "duty UPDATE created_by" "UPDATE my_work_duty SET created_by = created_by WHERE id = '$duty_id';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM my_work_duty;" >/dev/null
+}
+
 apply_plugin_migrations() {
     while IFS= read -r migration; do
         "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f "$migration" >/dev/null
@@ -244,15 +259,21 @@ verify_role_deny_grants
 apply_plugin_migrations projects
 run_init_app
 verify_projects_grants
+# The my_work migrations arrive with a later run (install order or an update).
+apply_plugin_migrations my_work
+run_init_app
+verify_duty_grants
 
 # Repeated grants for upgrades must revoke broader privileges and stay idempotent
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
+GRANT ALL ON my_work_duty TO app;
 SQL
 run_init_app
 verify_role_deny_grants
+verify_duty_grants
 verify_projects_grants
 
-echo "Verified least-privilege role_deny and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty and projects grants on fresh install and upgrade."
