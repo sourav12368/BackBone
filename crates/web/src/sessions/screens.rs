@@ -1693,7 +1693,10 @@ fn document(
                     let status_view = if s.breach_count == 0 {
                         view! {
                             <p class="text-sm text-base-content/80">{t("gdpr-breach-empty")}</p>
-                            <a class=link_class href="/gdpr/breach-register.csv">{t("gdpr-breach-download")}</a>
+                            <div class="flex flex-wrap gap-2">
+                                <a class=link_class href="/gdpr/breach-register.csv">{t("gdpr-breach-download")}</a>
+                                <a class=link_class href="/gdpr/breach-register.pdf">{t("gdpr-breach-download-pdf")}</a>
+                            </div>
                         }
                         .into_any()
                     } else if s.breach_count > breach::REGISTER_ROW_CAP {
@@ -1705,7 +1708,10 @@ fn document(
                         let count = s.breach_count.to_string();
                         view! {
                             <p class="text-sm font-medium">{t_with("gdpr-breach-count", &[("count", &count)])}</p>
-                            <a class=link_class href="/gdpr/breach-register.csv">{t("gdpr-breach-download")}</a>
+                            <div class="flex flex-wrap gap-2">
+                                <a class=link_class href="/gdpr/breach-register.csv">{t("gdpr-breach-download")}</a>
+                                <a class=link_class href="/gdpr/breach-register.pdf">{t("gdpr-breach-download-pdf")}</a>
+                            </div>
                         }
                         .into_any()
                     };
@@ -6755,6 +6761,8 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
         "GDPR tools",
         r#"href="/gdpr/processing-register.csv""#,
         r#"href="/gdpr/breach-register.csv""#,
+        r#"href="/gdpr/breach-register.pdf""#,
+        "Download breach register (PDF)",
         r#"href="/gdpr/dpia-register.csv""#,
         "No impact assessments recorded yet.",
         r#"href="/admin/gdpr/retention""#,
@@ -6768,7 +6776,6 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     ] {
         assert!(full_html.contains(needle), "gdpr tools missing {needle}");
     }
-    assert!(!full_html.contains("breach-register.pdf"));
     assert_eq!(full_html.matches("<h1").count(), 1);
 
     let settings_only = body_of(Page::Signed(
@@ -6793,6 +6800,7 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     assert!(!settings_only_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(settings_only_main.contains("5,000-row single-download limit"));
     assert!(settings_only_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(settings_only_main.contains(r#"href="/gdpr/breach-register.pdf""#));
     assert!(!settings_only_main.contains(r#"href="/gdpr/dpia-register.csv""#));
     assert_eq!(
         settings_only_main
@@ -6802,6 +6810,35 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     );
     assert!(settings_only_main.contains("No retention rules configured yet."));
     assert!(settings_only_main.contains("1 active consent records (2 total)."));
+
+    let oversized_breach = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::GdprTools {
+            settings: Some(GdprSettingsTools {
+                processing_count: 1,
+                breach_count: breach::REGISTER_ROW_CAP + 1,
+                dpia_count: 1,
+                retention_count: 8,
+                retention_in_force: 0,
+            }),
+            people: None,
+            consent_active: 0,
+            consent_total: 0,
+        }),
+    ))
+    .await;
+    let oversized_breach_main = &oversized_breach
+        [oversized_breach.find("<main").unwrap()..oversized_breach.find("</main>").unwrap()];
+    assert!(oversized_breach_main.contains(r#"href="/gdpr/processing-register.csv""#));
+    assert!(oversized_breach_main.contains(r#"href="/gdpr/dpia-register.csv""#));
+    assert!(!oversized_breach_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!oversized_breach_main.contains(r#"href="/gdpr/breach-register.pdf""#));
+    assert_eq!(
+        oversized_breach_main
+            .matches("5,000-row single-download limit")
+            .count(),
+        1
+    );
 
     let people_only = body_of(Page::Signed(
         vec![],
@@ -6823,6 +6860,7 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     assert!(people_only_main.contains("1 currently under legal hold."));
     assert!(!people_only_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(!people_only_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!people_only_main.contains(r#"href="/gdpr/breach-register.pdf""#));
     assert!(!people_only_main.contains(r#"href="/gdpr/dpia-register.csv""#));
     assert!(!people_only_main.contains(r#"href="/admin/gdpr/retention""#));
 

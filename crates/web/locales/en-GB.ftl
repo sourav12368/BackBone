@@ -434,6 +434,7 @@ gdpr-breach-info = Company-level record of personal-data breaches, categories an
 gdpr-breach-count = { $count } breaches recorded.
 gdpr-breach-empty = No breaches recorded yet. Downloading the CSV returns column headings only.
 gdpr-breach-download = Download breach register (CSV)
+gdpr-breach-download-pdf = Download breach register (PDF)
 gdpr-dpia-title = Impact assessments
 gdpr-dpia-info = Company-level screenings of processing activities for high risk, with the assessment and decision when one is required.
 gdpr-dpia-count = { $count } impact assessments recorded.
