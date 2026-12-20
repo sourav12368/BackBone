@@ -1,6 +1,6 @@
 use super::super::{
-    Action, ActionError, ActionEvent, AuthorityKind, Ctx, EventPayload, EventPayloadError, Scope,
-    Tx, run,
+    Action, ActionError, ActionEvent, AuthorityKind, Ctx, Event, EventPayload, EventPayloadError,
+    Scope, Tx, run,
 };
 use super::{ACTOR, TARGET, as_app, counts, fixture, grant};
 use serde::Deserialize;
@@ -70,6 +70,14 @@ impl Action for TestTaskUpdate {
             return Err(ActionError::Denied);
         }
         Ok(access.scope)
+    }
+
+    async fn execute(
+        _: &super::super::Access,
+        _: Self::Input,
+        _: &mut Tx<'_>,
+    ) -> Result<(i64, Vec<Event>), ActionError> {
+        unreachable!("TestTaskUpdate uses execute_events")
     }
 
     async fn execute_events(
@@ -693,4 +701,217 @@ async fn legacy_empty_events_keep_working_under_deployed_app_grants(pool: PgPool
             .await
             .is_err()
     );
+}
+
+#[derive(Deserialize)]
+enum LegacyTaskKind {
+    Created,
+    Updated,
+    Moved,
+}
+
+#[derive(Deserialize)]
+struct LegacyTaskEventInput {
+    task_id: Uuid,
+    kind: LegacyTaskKind,
+}
+
+impl super::super::Validate for LegacyTaskEventInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.task_id.is_nil() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+struct LegacyTaskEventAction;
+
+impl Action for LegacyTaskEventAction {
+    const NAME: &'static str = "projects.task_legacy_test";
+    const CAPABILITY: &'static str = "projects.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = LegacyTaskEventInput;
+    type Output = ();
+
+    async fn authorize(
+        access: &super::super::Access,
+        _: &Self::Input,
+        _: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        _: &super::super::Access,
+        input: Self::Input,
+        _: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let kind = match input.kind {
+            LegacyTaskKind::Created => "task.created",
+            LegacyTaskKind::Updated => "task.updated",
+            LegacyTaskKind::Moved => "task.moved",
+        };
+        Ok((
+            (),
+            vec![Event {
+                kind,
+                subject: input.task_id,
+            }],
+        ))
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn legacy_execute_task_events_stay_empty_while_explicit_empty_task_events_reject(
+    pool: PgPool,
+) {
+    setup_task_fixture(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'projects.edit','all' FROM role",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ctx = Ctx {
+        pool: &pool,
+        session_hash: &[1; 32],
+    };
+
+    for kind in [
+        LegacyTaskKind::Created,
+        LegacyTaskKind::Updated,
+        LegacyTaskKind::Moved,
+    ] {
+        run::<LegacyTaskEventAction>(
+            &ctx,
+            LegacyTaskEventInput {
+                task_id: TASK_ID,
+                kind,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let rows: Vec<(String, Uuid, serde_json::Value)> =
+        sqlx::query_as("SELECT kind, subject, payload FROM event WHERE subject=$1 ORDER BY id")
+            .bind(TASK_ID)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 3);
+    for (idx, kind) in ["task.created", "task.updated", "task.moved"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(rows[idx].0, *kind);
+        assert_eq!(rows[idx].1, TASK_ID);
+        assert_eq!(rows[idx].2, json!({}));
+        assert_eq!(
+            EventPayload::decode(&rows[idx].0, rows[idx].1, &rows[idx].2),
+            Ok(EventPayload::Empty)
+        );
+    }
+
+    // Explicit ActionEvent::empty for task kinds through execute_events still rejects and rolls back.
+    assert_eq!(
+        run::<TestTaskUpdate>(
+            &ctx,
+            TaskUpdateInput {
+                task_id: TASK_ID,
+                title: "Must roll back explicit empty".into(),
+                override_company: None,
+                non_task_kind: false,
+                override_subject: None,
+                empty_payload: true,
+                fail_after_write: false,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let (title, revision): (String, i64) =
+        sqlx::query_as("SELECT title, revision FROM test_task WHERE id=$1")
+            .bind(TASK_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(title, "Initial own task");
+    assert_eq!(revision, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn structured_task_payload_inserts_succeed_under_deployed_app_grants(pool: PgPool) {
+    let company_id = setup_task_fixture(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'projects.edit','all' FROM role",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = as_app(&pool).await;
+    sqlx::raw_sql("GRANT SELECT, UPDATE ON test_task TO app;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    let rev = run::<TestTaskUpdate>(
+        &ctx,
+        TaskUpdateInput {
+            task_id: TASK_ID,
+            title: "App-role structured event".into(),
+            override_company: None,
+            non_task_kind: false,
+            override_subject: None,
+            empty_payload: false,
+            fail_after_write: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rev, 1);
+
+    let (kind, payload): (String, serde_json::Value) =
+        sqlx::query_as("SELECT kind, payload FROM event WHERE subject=$1")
+            .bind(TASK_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kind, "task.updated");
+    assert_eq!(
+        EventPayload::decode_for_company(&kind, TASK_ID, company_id, &payload),
+        Ok(EventPayload::task_v1(company_id, 1).unwrap())
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry
+         WHERE action='projects.task_update_test' AND subject=$1
+           AND before IS NULL AND after IS NULL",
+    )
+    .bind(TASK_ID)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+
+    // Deployed app role can insert event.payload but cannot read payloads or rewrite/remove events.
+    for forbidden in [
+        "SELECT payload FROM event",
+        "UPDATE event SET payload='{}'::jsonb",
+        "UPDATE event SET kind='tampered'",
+        "DELETE FROM event",
+        "TRUNCATE event",
+    ] {
+        assert!(
+            sqlx::query(forbidden).execute(&app).await.is_err(),
+            "expected deployed app role to be denied: {forbidden}"
+        );
+    }
 }

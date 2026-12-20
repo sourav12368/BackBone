@@ -124,12 +124,10 @@ pub trait Action {
         tx: &mut Tx<'_>,
     ) -> impl Future<Output = Result<Scope, ActionError>> + Send;
     fn execute(
-        _access: &Access,
-        _input: Self::Input,
-        _tx: &mut Tx<'_>,
-    ) -> impl Future<Output = Result<(Self::Output, Vec<Event>), ActionError>> + Send {
-        async { Err(ActionError::Invalid) }
-    }
+        access: &Access,
+        input: Self::Input,
+        tx: &mut Tx<'_>,
+    ) -> impl Future<Output = Result<(Self::Output, Vec<Event>), ActionError>> + Send;
     fn execute_events(
         access: &Access,
         input: Self::Input,
@@ -142,7 +140,7 @@ pub trait Action {
                 output,
                 events
                     .into_iter()
-                    .map(|event| ActionEvent::empty(event.kind, event.subject))
+                    .map(|event| ActionEvent::legacy(event.kind, event.subject))
                     .collect(),
             ))
         }
@@ -350,7 +348,7 @@ async fn dispatch<A: Action>(
         }
         match event.payload {
             EventPayload::Empty => {
-                if events::is_task_event_kind(event.kind) {
+                if !event.is_legacy_empty() && events::is_task_event_kind(event.kind) {
                     return Err(ActionError::Invalid);
                 }
                 sqlx::query!(

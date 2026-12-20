@@ -73,6 +73,7 @@ pub struct ActionEvent {
     pub kind: &'static str,
     pub subject: Uuid,
     pub payload: EventPayload,
+    legacy_empty: bool,
 }
 
 impl ActionEvent {
@@ -82,7 +83,23 @@ impl ActionEvent {
             kind,
             subject,
             payload: EventPayload::Empty,
+            legacy_empty: false,
         }
+    }
+
+    /// Distinct internal conversion path for original `Action::execute` (`Vec<Event>`)
+    /// callers while producers migrate to versioned task payloads.
+    pub(super) fn legacy(kind: &'static str, subject: Uuid) -> Self {
+        Self {
+            kind,
+            subject,
+            payload: EventPayload::Empty,
+            legacy_empty: true,
+        }
+    }
+
+    pub(super) fn is_legacy_empty(&self) -> bool {
+        self.legacy_empty && self.payload.is_empty()
     }
 
     /// Create a version 1 task-change event carrying only server-derived company and revision.
@@ -99,6 +116,7 @@ impl ActionEvent {
             kind,
             subject,
             payload: EventPayload::task_v1(company_id, revision)?,
+            legacy_empty: false,
         })
     }
 
@@ -108,6 +126,7 @@ impl ActionEvent {
             kind,
             subject,
             payload,
+            legacy_empty: false,
         }
     }
 }
