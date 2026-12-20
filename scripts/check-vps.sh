@@ -18,6 +18,16 @@ BRAND_KIT=default
 APP_IMAGE=install-app:local
 RESTIC_REPOSITORY=rest:http://store:8000/
 EOF
+if [[ -n ${1:-} ]]; then
+    # The old app needs the matching grants before migration 0016.
+    cp "$1/deploy/init-app.sh" /opt/install/deploy/init-app.sh
+    chmod 0644 /opt/install/deploy/init-app.sh
+    install -d -o 999 -m 0700 /var/lib/install/test-store
+    sed -i '/^  recovery:/,$ { /    volumes:/a\      - /var/lib/install/test-store:/store
+    }' /opt/install/deploy/production.yml
+    sed -i 's|^RESTIC_REPOSITORY=.*|RESTIC_REPOSITORY=/store|' site.conf
+    echo IMAGE_REPOSITORY=localhost:5000/drill >> site.conf
+fi
 installer=/opt/install/deploy/install.sh
 python3 -m http.server 80 --bind 127.0.0.1 --directory /var/empty >/dev/null 2>&1 &
 listener=$!

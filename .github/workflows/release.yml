@@ -1,0 +1,56 @@
+name: Sign a private release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+  packages: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private
+    runs-on: ubuntu-latest
+    environment: production-release
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a release tag on the successful main build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$GITHUB_SHA&branch=main" --jq '.workflow_runs[0].conclusion')
+          test "$status" = success
+      - name: Build and push by tag to the private package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$repo:$TAG" -f deploy/Dockerfile .
+          docker push "$repo:$TAG"
+          image=$(docker inspect --format '{{index .RepoDigests 0}}' "$repo:$TAG")
+          [[ $image == "$repo"@sha256:* ]]
+          cp deploy/init-app.sh .
+          echo "$TAG $image $(sha256sum init-app.sh | cut -d' ' -f1)" > manifest
+      - name: Bind the immutable image and compatible grants to the release
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_ED25519 }}
+        run: |
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" | openssl pkeyutl -sign -rawin -inkey /dev/stdin -in manifest -out signature
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ inputs.tag }}
+          path: |
+            manifest
+            signature
+            init-app.sh

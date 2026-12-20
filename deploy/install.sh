@@ -28,7 +28,14 @@ case $job in
             --no-deps recovery "${args[@]}" >"$data/$job.tmp" 2>/dev/null || rc=$?
         mv "$data/$job.tmp" "$data/$job.json"
         exit "$rc" ;;
-    install) ;;
+    install)
+        # After the first release switch the slot manager owns both images.
+        exec 8>/run/lock/private-release
+        flock -n 8
+        if [[ -e $data/active ]]; then
+            echo 'Use update.sh for this upgraded install.' >&2
+            exit 1
+        fi ;;
     *) exit 2 ;;
 esac
 

@@ -2,6 +2,9 @@ name: Install twice
 on:
   pull_request:
     paths:
+      - 'deploy/update.sh'
+      - 'scripts/check-release.sh'
+      - '.github/workflows/release.yml'
       - 'deploy/install.sh'
       - 'deploy/production.yml'
       - 'deploy/start.sh'
@@ -13,9 +16,11 @@ permissions:
 jobs:
   drill:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Build the installer and its dependencies from this checkout
         run: |
           set -eu
@@ -28,5 +33,9 @@ jobs:
           docker pull postgres:17-bookworm
           docker build -t install-recovery:local - < deploy/recovery.Dockerfile
           docker build -t install-edge:local - < deploy/proxy.Dockerfile
-          docker build -t install-app:local -f deploy/Dockerfile .
-      - run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" scripts/check-vps.sh
+          mkdir "$RUNNER_TEMP/previous"
+          git archive 927aa6583c862aedf8574f674673cebc11f4ded8 | tar -x -C "$RUNNER_TEMP/previous"
+          docker build -t install-app:local -f "$RUNNER_TEMP/previous/deploy/Dockerfile" "$RUNNER_TEMP/previous"
+          docker build -t install-app:candidate -f deploy/Dockerfile .
+      - run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" scripts/check-vps.sh "$RUNNER_TEMP/previous"
+      - run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" scripts/check-release.sh
