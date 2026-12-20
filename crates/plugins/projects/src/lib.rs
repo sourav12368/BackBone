@@ -3,6 +3,8 @@ use backbone_core::db;
 use sqlx::PgPool;
 
 pub mod actions;
+#[cfg(test)]
+mod testing;
 
 pub const ID: &str = "projects";
 

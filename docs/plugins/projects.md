@@ -13,3 +13,10 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - A person who is unknown, inactive or erased is refused as not found; a person outside the caller's scope is denied. Both leave the database unchanged.
 - Dates are `YYYY-MM-DD` and must exist.
 - Events: `project.created` or `project.updated`. One audit entry per call, from the runner.
+
+## `projects.task_save`
+
+- Table `projects_task` (migration `0002_tasks.sql`): project, assignee, title, due date, status (`todo`, `doing`, `done`; the status only changes through the board and completion actions).
+- Capability `projects.edit`. The caller must be a member of the project or have the project owner inside their scope, and the assignee inside their scope.
+- The assignee must be a member of the project, otherwise the input is refused. A task never moves to another project.
+- Events: `task.created` or `task.updated`, one audit entry per call.

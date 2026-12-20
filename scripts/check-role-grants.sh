@@ -201,7 +201,17 @@ verify_projects_grants() {
         "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, created_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'x', now());"
     expect_app_denied "member UPDATE" "UPDATE projects_member SET person_id = person_id;"
     expect_app_denied "member TRUNCATE" "TRUNCATE projects_member;"
-    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
+    local task_id="00000000-0000-4000-8000-000000000033"
+    run_app_sql "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on)
+                 VALUES ('$task_id', '$person_id', '$project_id', '$person_id', 'Book the venue', '2027-01-15');" >/dev/null
+    run_app_sql "UPDATE projects_task SET status = 'doing', title = 'Book two venues', updated_at = now() WHERE id = '$task_id';" >/dev/null
+    test "$(run_app_sql "SELECT status FROM projects_task WHERE id = '$task_id' FOR UPDATE;")" = "doing"
+    expect_app_denied "task DELETE" "DELETE FROM projects_task WHERE id = '$task_id';"
+    expect_app_denied "task TRUNCATE" "TRUNCATE projects_task;"
+    expect_app_denied "task UPDATE project" "UPDATE projects_task SET project_id = project_id WHERE id = '$task_id';"
+    expect_app_denied "task INSERT status" \
+        "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on, status) VALUES (gen_random_uuid(), '$person_id', '$project_id', '$person_id', 'x', '2027-01-15', 'done');"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
 }
 
 verify_duty_grants() {
@@ -241,7 +251,7 @@ verify_duty_grants
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
-GRANT ALL ON projects_project, projects_member TO app;
+GRANT ALL ON projects_project, projects_member, projects_task TO app;
 GRANT ALL ON my_work_duty TO app;
 SQL
 run_init_app

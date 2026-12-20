@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE projects_task SET assignee_id=$1, title=$2, due_on=$3::text::date, updated_at=now()\n                 WHERE id=$4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "466069bb1173b48e0776e4ce1318490f303d3da184d381c118d21760998792a2"
+}
