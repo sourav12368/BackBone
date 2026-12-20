@@ -3458,3 +3458,374 @@ async fn groups_ui_and_actions_enforce_permissions_validation_and_company_isolat
             .unwrap();
     assert_eq!(foreign_group_name, "Foreign Secret Group");
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn admin_view_as_is_read_only_company_scoped_and_matches_role_and_plugin_changes(
+    pool: PgPool,
+) {
+    use backbone_core::actions::{self, Ctx, people, plugins, roles, sessions};
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+
+    // Anonymous GET /admin/view-as is refused 401.
+    let (anon_status, _) = body_text(&router, "/admin/view-as", None).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+
+    let owner_cookie = sign_in(&router, &owner, None).await;
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    let send_post = |path: &str, cookie: &str, body: &str| {
+        let router = router.clone();
+        let path = path.to_owned();
+        let cookie = cookie.to_owned();
+        let body = body.to_owned();
+        async move {
+            let request = Request::post(path)
+                .header(header::ACCEPT, "text/html")
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+
+    // Missing Origin is refused with 403.
+    let (no_origin, _) = send(
+        &router,
+        post(
+            "/admin/view-as",
+            Some(&owner_cookie),
+            vec![],
+            "person=00000000-0000-0000-0000-000000000001",
+        ),
+    )
+    .await;
+    assert_eq!(no_origin, StatusCode::FORBIDDEN);
+
+    // Enable my_work and leads for the company.
+    for plugin in ["my_work", "leads"] {
+        actions::run::<plugins::Toggle>(
+            &owner_ctx,
+            plugins::Switch {
+                plugin: plugin.to_owned(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // Invite Asha (stays invited) and create active Bo without All-scope admin.roles.
+    let invited_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Asha Rao".to_owned(),
+            email: "asha@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let staff_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Bo Patel".to_owned(),
+            email: "bo@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let staff_raw = "44".repeat(32);
+    let staff_hash = sessions::digest(&staff_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(staff_id)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_cookie = format!("__Host-session={staff_raw}");
+
+    let snapshot = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM session),
+                    (SELECT count(*) FROM person_role),
+                    (SELECT count(*) FROM role_grant),
+                    (SELECT count(*) FROM role_deny),
+                    (SELECT count(*) FROM event),
+                    (SELECT count(*) FROM audit_entry)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Staff without admin.roles All (and with Team scope) is refused 403 without DB writes.
+    let team_role = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Team Roles".to_owned(),
+            grid: vec![roles::Cell {
+                capability: "admin.roles".to_owned(),
+                level: roles::Level::Team,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<roles::Assign>(
+        &owner_ctx,
+        roles::AssignInput {
+            person: staff_id,
+            role: team_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let before_unauth = snapshot().await;
+    assert_eq!(
+        body_text(&router, "/admin/view-as", Some(&staff_cookie))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_post(
+            "/admin/view-as",
+            &staff_cookie,
+            &format!("person={invited_id}")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(snapshot().await, before_unauth);
+
+    // Create Coordinator role with enabled plugin grants and assign to invited Asha.
+    let coord_id = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Coordinator".to_owned(),
+            grid: vec![
+                roles::Cell {
+                    capability: "my_work.view".to_owned(),
+                    level: roles::Level::All,
+                },
+                roles::Cell {
+                    capability: "leads.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+                roles::Cell {
+                    capability: "leads.edit".to_owned(),
+                    level: roles::Level::Team,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<roles::Assign>(
+        &owner_ctx,
+        roles::AssignInput {
+            person: invited_id,
+            role: coord_id,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // GET /admin/view-as loads selector cleanly without writing audit/events.
+    let before_get = snapshot().await;
+    let (get_status, get_html) = body_text(&router, "/admin/view-as", Some(&owner_cookie)).await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert!(get_html.contains("Asha Rao (Invited)"));
+    assert!(!get_html.contains("Viewing as Asha Rao"));
+    assert_eq!(snapshot().await, before_get);
+
+    // POST /admin/view-as shows effective experience, clear banner & exit, and does not impersonate.
+    let before_preview = snapshot().await;
+    let (preview_status, preview_html) = send_post(
+        "/admin/view-as",
+        &owner_cookie,
+        &format!("person={invited_id}"),
+    )
+    .await;
+    assert_eq!(preview_status, StatusCode::OK);
+    let after_preview = snapshot().await;
+    assert_eq!(
+        after_preview,
+        (
+            before_preview.0,
+            before_preview.1,
+            before_preview.2,
+            before_preview.3,
+            before_preview.4 + 1,
+            before_preview.5 + 1,
+        )
+    );
+    for needle in [
+        "Read-only preview",
+        "Viewing as Asha Rao",
+        "Invited",
+        "Coordinator",
+        "You are still signed in as yourself.",
+        r#"href="/admin/view-as""#,
+        "Exit view-as",
+        "Open My work: All",
+        "View leads: Own",
+        "Create and edit leads: Team",
+    ] {
+        assert!(preview_html.contains(needle), "missing {needle}");
+    }
+    // Verify Menu preview lists both My work and Leads.
+    let nav_start = preview_html.find("Menu preview").unwrap();
+    let plugins_start = preview_html.find("Feature access").unwrap();
+    assert!(preview_html[nav_start..plugins_start].contains("My work"));
+    assert!(preview_html[nav_start..plugins_start].contains("Leads"));
+
+    // Restrict Leads for Coordinator via owner plugin switch and re-preview Asha.
+    actions::run::<backbone_core::actions::role_plugins::SetForRole>(
+        &owner_ctx,
+        backbone_core::actions::role_plugins::RoleSwitch {
+            role_id: coord_id,
+            plugin: "leads".to_owned(),
+            available: false,
+            acknowledged: true,
+        },
+    )
+    .await
+    .unwrap();
+    let (repreview_status, repreview_html) = send_post(
+        "/admin/view-as",
+        &owner_cookie,
+        &format!("person={invited_id}"),
+    )
+    .await;
+    assert_eq!(repreview_status, StatusCode::OK);
+    let nav_start2 = repreview_html.find("Menu preview").unwrap();
+    let plugins_start2 = repreview_html.find("Feature access").unwrap();
+    assert!(repreview_html[nav_start2..plugins_start2].contains("My work"));
+    assert!(!repreview_html[nav_start2..plugins_start2].contains("Leads"));
+    assert!(repreview_html.contains("Open My work: All"));
+    assert!(repreview_html.contains("View leads: No access"));
+    assert!(repreview_html.contains("Create and edit leads: No access"));
+
+    // Exit returns to neutral selector without preview banner or audit writes.
+    let before_exit = snapshot().await;
+    let (exit_status, exit_html) = body_text(&router, "/admin/view-as", Some(&owner_cookie)).await;
+    assert_eq!(exit_status, StatusCode::OK);
+    assert!(!exit_html.contains("Viewing as Asha Rao"));
+    assert_eq!(snapshot().await, before_exit);
+
+    // Owner session remains intact and can inspect /admin/activity for core.view_as sentences.
+    let (activity_status, activity_html) =
+        body_text(&router, "/admin/activity", Some(&owner_cookie)).await;
+    assert_eq!(activity_status, StatusCode::OK);
+    assert!(activity_html.contains(&format!("previewed access as staff member {invited_id}")));
+
+    // Malformed / forged queries and posts are refused 400 without DB writes.
+    let before_forged = snapshot().await;
+    for bad_get in [
+        "/admin/view-as?extra=1",
+        &format!("/admin/view-as?person={invited_id}"),
+    ] {
+        assert_eq!(
+            body_text(&router, bad_get, Some(&owner_cookie)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for bad_post in [
+        "person=",
+        "person=not-a-uuid",
+        &format!("person={}", uuid::Uuid::nil()),
+        &format!("person={invited_id}&extra=1"),
+        "other=1",
+    ] {
+        assert_eq!(
+            send_post("/admin/view-as", &owner_cookie, bad_post).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(snapshot().await, before_forged);
+
+    // Foreign company and anonymized people are refused 404 without DB writes or audit entries.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = uuid::Uuid::now_v7();
+    let foreign_owner = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+         VALUES ($1, $2, 'Foreign Co', 'UTC', 'GBP', 1, 'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $1, 'Foreign Owner', 'foreign-viewas@example.invalid', 'active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let erased_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Erased Person".to_owned(),
+            email: "erased-viewas@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'inactive', anonymized_at = now() WHERE id = $1")
+        .bind(erased_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (list_status, list_html) = body_text(&router, "/admin/view-as", Some(&owner_cookie)).await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert!(!list_html.contains("Foreign Owner"));
+    assert!(!list_html.contains("Erased Person"));
+
+    let before_missing = snapshot().await;
+    for target in [foreign_owner, erased_id, uuid::Uuid::now_v7()] {
+        assert_eq!(
+            send_post("/admin/view-as", &owner_cookie, &format!("person={target}"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(snapshot().await, before_missing);
+}

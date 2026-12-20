@@ -156,6 +156,10 @@ pub(crate) fn build(
             "/admin/plugins",
             get(screens::plugins_screen).post(screens::switch_role_plugin),
         )
+        .route(
+            "/admin/view-as",
+            get(screens::view_as_screen).post(screens::preview_view_as),
+        )
         .route("/admin/activity", get(screens::activity))
         .route("/app/{id}", get(screens::plugin_home))
         .route("/assets/theme.css", get(theme_css))
