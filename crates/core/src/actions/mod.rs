@@ -2,6 +2,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+pub mod breach;
 pub mod consent;
 mod deactivate;
 pub mod erase;

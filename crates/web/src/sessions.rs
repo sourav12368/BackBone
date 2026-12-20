@@ -8,7 +8,7 @@ use axum::{
     routing::post,
 };
 use backbone_core::{
-    actions::{self, ActionError, Ctx, plugins, processing, sessions},
+    actions::{self, ActionError, Ctx, breach, plugins, processing, sessions},
     db::PgPool,
 };
 use hmac::{Hmac, Mac};
@@ -133,6 +133,7 @@ pub(crate) fn build(
             "/gdpr/processing-register.csv",
             get(download_processing_register),
         )
+        .route("/gdpr/breach-register.csv", get(download_breach_register))
         .route("/menu", get(screens::menu))
         .route("/app/{id}", get(screens::plugin_home))
         .route("/sign-out", post(sign_out))
@@ -498,6 +499,34 @@ async fn download_processing_register(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
+    register_download(auth, peer, headers, "processing-register.csv", |ctx| {
+        Box::pin(async move { processing::export_csv(&ctx).await })
+    })
+    .await
+}
+
+async fn download_breach_register(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    register_download(auth, peer, headers, "breach-register.csv", |ctx| {
+        Box::pin(async move { breach::export_csv(&ctx).await })
+    })
+    .await
+}
+
+type CsvFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<String, ActionError>> + Send + 'a>>;
+
+/// One rate-limited, no-store CSV download for a company register.
+async fn register_download(
+    auth: Arc<Auth>,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    filename: &'static str,
+    export: impl for<'a> FnOnce(Ctx<'a>) -> CsvFuture<'a>,
+) -> Response {
     let hash = match session_hash(&headers) {
         Ok(hash) => hash,
         Err(status) => return status.into_response(),
@@ -505,19 +534,9 @@ async fn download_processing_register(
     if let Err(status) = export_allowed(&auth, peer, &hash) {
         return screens::export_refused(auth, status).await;
     }
-    match register_csv(&auth, &hash).await {
-        Ok(response) => response,
-        Err(StatusCode::PAYLOAD_TOO_LARGE) => {
-            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
-        }
-        Err(status) => status.into_response(),
-    }
-}
-
-async fn register_csv(auth: &Auth, hash: &[u8; 32]) -> Result<Response, StatusCode> {
-    let csv = processing::export_csv(&Ctx {
+    let csv = export(Ctx {
         pool: &auth.pool,
-        session_hash: hash,
+        session_hash: &hash,
     })
     .await
     .map_err(|error| match error {
@@ -526,20 +545,26 @@ async fn register_csv(auth: &Auth, hash: &[u8; 32]) -> Result<Response, StatusCo
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::Invalid => StatusCode::BAD_REQUEST,
         _ => StatusCode::FORBIDDEN,
-    })?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"processing-register.csv\"",
-            ),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        csv,
-    )
-        .into_response())
+    });
+    match csv {
+        Ok(csv) => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            ],
+            csv,
+        )
+            .into_response(),
+        Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
+        }
+        Err(status) => status.into_response(),
+    }
 }
 
 async fn download_export(

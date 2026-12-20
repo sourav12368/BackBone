@@ -87,5 +87,29 @@ GRANT INSERT (id, created_by, actor_kind, actor, action, subject) ON audit_entry
 GRANT SELECT, INSERT ON person_hold TO app;
 GRANT SELECT, INSERT ON person_erasure TO app;
 GRANT SELECT, INSERT ON person_erasure_notification TO app;
+-- Breach register: the app reads incidents and the read view, inserts incidents
+-- without ever choosing the server timestamps, updates only the editable
+-- columns (the original awareness time, first storage time and company are
+-- fixed), and may only read and append revisions.
+GRANT SELECT ON breach_incident, breach_incident_read TO app;
+GRANT INSERT (
+    id, created_by, company_id, aware_at_original, aware_at, incident_started_at,
+    incident_ended_at, title, nature, description, systems_affected, data_categories,
+    approx_data_subjects, approx_records, likely_consequences, containment, remediation,
+    processing_role, controller_contact, privacy_contact, risk_assessment,
+    authority_decision, authority_rationale, authority_notified_at, authority_reference,
+    individuals_decision, individuals_rationale, individuals_notified_at,
+    individuals_reference, status, owner_id, review_due_on, follow_ups
+) ON breach_incident TO app;
+GRANT UPDATE (
+    aware_at, incident_started_at, incident_ended_at, title, nature, description,
+    systems_affected, data_categories, approx_data_subjects, approx_records,
+    likely_consequences, containment, remediation, processing_role, controller_contact,
+    privacy_contact, risk_assessment, authority_decision, authority_rationale,
+    authority_notified_at, authority_reference, individuals_decision,
+    individuals_rationale, individuals_notified_at, individuals_reference, status,
+    owner_id, review_due_on, follow_ups, updated_at
+) ON breach_incident TO app;
+GRANT SELECT, INSERT ON breach_incident_revision TO app;
 SQL
 )
