@@ -1,8 +1,8 @@
 # 0031: Versioned task event references
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Proposed by Codex
+- Decided by: Owner
 
 ## Context
 

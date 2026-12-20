@@ -1,8 +1,8 @@
 # 0034: Private attachment storage on the files volume
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Proposed by Codex
+- Decided by: Owner
 
 ## Context
 

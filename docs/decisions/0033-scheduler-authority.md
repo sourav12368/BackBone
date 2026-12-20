@@ -1,8 +1,8 @@
 # 0033: Narrow authority for recurring duties
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Proposed by Codex
+- Decided by: Owner
 
 ## Context
 
