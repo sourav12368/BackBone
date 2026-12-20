@@ -436,9 +436,11 @@ async function check() {
     assert(gdprText.includes('No impact assessments recorded yet.'));
     assert(gdprText.includes('8 data types configured (0 in force).'));
     assert(!gdprText.toLowerCase().includes('dpia'));
-    assert.equal(await page.locator('main a[href="/gdpr/breach-register.pdf"]').count(), 0);
     assert.equal(await page.locator('main a[href="/gdpr/processing-register.csv"]').count(), 1);
     assert.equal(await page.locator('main a[href="/gdpr/breach-register.csv"]').count(), 1);
+    const breachPdfLink = page.locator('main a[href="/gdpr/breach-register.pdf"]');
+    assert.equal(await breachPdfLink.count(), 1);
+    assert.equal(await breachPdfLink.innerText(), 'Download breach register (PDF)');
     const dpiaLink = page.locator('main a[href="/gdpr/dpia-register.csv"]');
     assert.equal(await dpiaLink.count(), 1);
     assert.equal(await dpiaLink.innerText(), 'Download impact assessment register (CSV)');
@@ -453,6 +455,27 @@ async function check() {
     const breachCsvResp = await page.request.get(origin + '/gdpr/breach-register.csv');
     assert.equal(breachCsvResp.status(), 200);
     assert(breachCsvResp.headers()['content-type'].includes('text/csv'));
+    const [breachPdfResp, breachPdfDownload] = await Promise.all([
+      page.waitForResponse(
+        r => new URL(r.url()).pathname === '/gdpr/breach-register.pdf',
+      ),
+      page.waitForEvent('download'),
+      breachPdfLink.click(),
+    ]);
+    assert.equal(breachPdfResp.status(), 200);
+    assert.equal(breachPdfResp.headers()['content-type'], 'application/pdf');
+    assert.equal(breachPdfResp.headers()['cache-control'], 'no-store');
+    assert.equal(breachPdfResp.headers()['x-content-type-options'], 'nosniff');
+    assert.equal(
+      breachPdfResp.headers()['content-disposition'],
+      'attachment; filename="breach-register.pdf"',
+    );
+    assert.equal(breachPdfDownload.suggestedFilename(), 'breach-register.pdf');
+    const breachPdfPath = await breachPdfDownload.path();
+    assert(breachPdfPath);
+    const breachPdfBytes = fs.readFileSync(breachPdfPath);
+    assert(breachPdfBytes.subarray(0, 5).equals(Buffer.from('%PDF-')));
+    assert(breachPdfBytes.toString('latin1').trimEnd().endsWith('%%EOF'));
     const dpiaCsvResp = await page.request.get(origin + '/gdpr/dpia-register.csv');
     assert.equal(dpiaCsvResp.status(), 200);
     assert(dpiaCsvResp.headers()['content-type'].includes('text/csv'));
