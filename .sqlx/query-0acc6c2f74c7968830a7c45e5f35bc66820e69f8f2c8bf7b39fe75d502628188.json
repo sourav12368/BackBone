@@ -1,22 +1,23 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT assignee_id FROM projects_task WHERE id=$1",
+  "query": "SELECT owner_id FROM projects_project WHERE id=$1 AND company_id=$2 FOR SHARE",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "assignee_id",
+        "name": "owner_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects_task",
-            "name": "assignee_id"
+            "table": "projects_project",
+            "name": "owner_id"
           }
         }
       }
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "569074520b071965d842deac152e29d2990920fe2b1cb226703d937e8ef2ea37"
+  "hash": "0acc6c2f74c7968830a7c45e5f35bc66820e69f8f2c8bf7b39fe75d502628188"
 }

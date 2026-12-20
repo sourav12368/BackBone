@@ -8,7 +8,7 @@ const DAY_MINUTES: i32 = 24 * 60;
 #[serde(deny_unknown_fields)]
 pub struct LogInput {
     pub task: Uuid,
-    /// `YYYY-MM-DD`, today or earlier
+    /// `YYYY-MM-DD`, today or earlier in the company's timezone
     pub worked_on: String,
     pub minutes: u32,
 }
@@ -41,9 +41,15 @@ impl Action for Log {
         input: &LogInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
+        let company = super::actor_company(access.actor, tx).await?;
+        // Lock the task row in the caller's company, so a reassignment cannot slip in between
+        // this check and the insert.
         let assignee = sqlx::query_scalar!(
-            "SELECT assignee_id FROM projects_task WHERE id=$1",
-            input.task
+            "SELECT t.assignee_id FROM projects_task t
+             JOIN projects_project p ON p.id = t.project_id
+             WHERE t.id=$1 AND p.company_id=$2 FOR SHARE OF t",
+            input.task,
+            company
         )
         .fetch_optional(&mut **tx)
         .await?
@@ -51,10 +57,12 @@ impl Action for Log {
         if assignee != access.actor {
             return Err(ActionError::Denied);
         }
-        // One day of slack so a late-evening entry in a timezone ahead of UTC is not refused.
+        // "Today" is the date in the company's timezone, read inside this transaction.
         let allowed = sqlx::query_scalar!(
-            r#"SELECT $1::text::date <= current_date + 1 AS "ok!""#,
-            input.worked_on
+            r#"SELECT $1::text::date <= (now() AT TIME ZONE timezone)::date AS "ok!"
+               FROM company WHERE id=$2"#,
+            input.worked_on,
+            company
         )
         .fetch_one(&mut **tx)
         .await?;

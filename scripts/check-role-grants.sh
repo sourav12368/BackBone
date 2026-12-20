@@ -184,16 +184,75 @@ verify_role_deny_grants() {
     test "$privs" = "t|f|f|t|t|t|t|f|f|t|t|t|f|f|f"
 }
 
-# Fresh install
+verify_projects_grants() {
+    local project_id="00000000-0000-4000-8000-000000000031" member_id="00000000-0000-4000-8000-000000000032"
+    run_app_sql "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on)
+                 VALUES ('$project_id', '$person_id', '$company_id', '$person_id', 'Spring launch', '2027-01-04');" >/dev/null
+    run_app_sql "INSERT INTO projects_member (id, created_by, project_id, person_id)
+                 VALUES ('$member_id', '$person_id', '$project_id', '$person_id');" >/dev/null
+    run_app_sql "UPDATE projects_project SET name = 'Spring launch 2', ends_on = '2027-03-31', updated_at = now()
+                 WHERE id = '$project_id';" >/dev/null
+    test "$(run_app_sql "SELECT p.name FROM projects_project p WHERE p.id = '$project_id' FOR UPDATE OF p;")" = "Spring launch 2"
+    run_app_sql "DELETE FROM projects_member WHERE project_id = '$project_id';" >/dev/null
+    expect_app_denied "project DELETE" "DELETE FROM projects_project WHERE id = '$project_id';"
+    expect_app_denied "project TRUNCATE" "TRUNCATE projects_project;"
+    expect_app_denied "project UPDATE owner" "UPDATE projects_project SET owner_id = owner_id WHERE id = '$project_id';"
+    expect_app_denied "project INSERT created_at" \
+        "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, created_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'x', now());"
+    expect_app_denied "member UPDATE" "UPDATE projects_member SET person_id = person_id;"
+    expect_app_denied "member TRUNCATE" "TRUNCATE projects_member;"
+    local task_id="00000000-0000-4000-8000-000000000033"
+    run_app_sql "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on)
+                 VALUES ('$task_id', '$person_id', '$project_id', '$person_id', 'Book the venue', '2027-01-15');" >/dev/null
+    run_app_sql "UPDATE projects_task SET status = 'doing', title = 'Book two venues', updated_at = now() WHERE id = '$task_id';" >/dev/null
+    test "$(run_app_sql "SELECT status FROM projects_task WHERE id = '$task_id' FOR UPDATE;")" = "doing"
+    expect_app_denied "task DELETE" "DELETE FROM projects_task WHERE id = '$task_id';"
+    expect_app_denied "task TRUNCATE" "TRUNCATE projects_task;"
+    expect_app_denied "task UPDATE project" "UPDATE projects_task SET project_id = project_id WHERE id = '$task_id';"
+    expect_app_denied "task INSERT status" \
+        "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on, status) VALUES (gen_random_uuid(), '$person_id', '$project_id', '$person_id', 'x', '2027-01-15', 'done');"
+    local item_id="00000000-0000-4000-8000-000000000034"
+    run_app_sql "INSERT INTO projects_checklist_item (id, created_by, task_id, title)
+                 VALUES ('$item_id', '$person_id', '$task_id', 'Call the hall');" >/dev/null
+    run_app_sql "UPDATE projects_checklist_item SET done_at = now(), done_by = '$person_id', updated_at = now() WHERE id = '$item_id';" >/dev/null
+    test "$(run_app_sql "SELECT done_by FROM projects_checklist_item WHERE id = '$item_id' FOR UPDATE;")" = "$person_id"
+    expect_app_denied "item DELETE" "DELETE FROM projects_checklist_item WHERE id = '$item_id';"
+    expect_app_denied "item UPDATE title" "UPDATE projects_checklist_item SET title = 'x' WHERE id = '$item_id';"
+    run_app_sql "INSERT INTO projects_comment (id, created_by, task_id, body)
+                 VALUES ('00000000-0000-4000-8000-000000000035', '$person_id', '$task_id', 'Venue says Friday works.');" >/dev/null
+    test "$(run_app_sql "SELECT body FROM projects_comment WHERE task_id = '$task_id';")" = "Venue says Friday works."
+    expect_app_denied "comment UPDATE" "UPDATE projects_comment SET body = 'x';"
+    expect_app_denied "comment DELETE" "DELETE FROM projects_comment;"
+    run_app_sql "INSERT INTO projects_time_log (id, created_by, task_id, person_id, worked_on, minutes)
+                 VALUES ('00000000-0000-4000-8000-000000000036', '$person_id', '$task_id', '$person_id', '2027-01-04', 90);" >/dev/null
+    test "$(run_app_sql "SELECT COALESCE(sum(minutes),0) FROM projects_time_log WHERE person_id = '$person_id';")" = "90"
+    expect_app_denied "time log UPDATE" "UPDATE projects_time_log SET minutes = 1;"
+    expect_app_denied "time log DELETE" "DELETE FROM projects_time_log;"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_time_log; DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
+}
+
+apply_plugin_migrations() {
+    while IFS= read -r migration; do
+        "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f "$migration" >/dev/null
+    done < <(LC_ALL=C printf '%s\n' "migrations/$1"/*.sql | LC_ALL=C sort)
+}
+
+# Fresh install, before any plugin tables exist: the grants must still apply.
 run_init_app
 verify_role_deny_grants
+# The projects migrations arrive with a later run (install order or an update).
+apply_plugin_migrations projects
+run_init_app
+verify_projects_grants
 
 # Repeated grants for upgrades must revoke broader privileges and stay idempotent
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
+GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
 SQL
 run_init_app
 verify_role_deny_grants
+verify_projects_grants
 
-echo "Verified least-privilege role_deny grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny and projects grants on fresh install and upgrade."
