@@ -1,5 +1,7 @@
 use super::*;
 
+mod breach_register;
+
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
 
@@ -2308,6 +2310,18 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         ),
     ),
     (
+        "breach_incident",
+        Disposition::Excluded(
+            "company-level register of aggregate counts; created_by and owner_id are provenance, not records about a data subject",
+        ),
+    ),
+    (
+        "breach_incident_revision",
+        Disposition::Excluded(
+            "company-level register history; created_by is provenance, not a record about the person",
+        ),
+    ),
+    (
         "processing_activity",
         Disposition::Excluded(
             "company-level register; created_by is provenance, not a record about the person",
@@ -3473,4 +3487,249 @@ async fn groups_work_as_the_deployed_app_role_and_are_audited(pool: PgPool) {
             .await
             .is_err()
     );
+}
+
+async fn enable_plugins(pool: &PgPool, ids: &[&str]) {
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+             SELECT gen_random_uuid(),created_by,$1,true FROM company",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A "Staff" role with All-scope view of leads and my_work, held by TARGET.
+async fn staff_with_plugins(ctx: &Ctx<'_>, pool: &PgPool) -> Uuid {
+    use roles::Level::*;
+    enable_plugins(pool, &["my_work", "leads"]).await;
+    let role = run::<roles::Save>(
+        ctx,
+        role_input(None, "Staff", &[("leads.view", All), ("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        ctx,
+        roles::AssignInput {
+            person: TARGET,
+            role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    role
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_refused_plugin_view_shows_in_view_as_and_in_real_access(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let role = staff_with_plugins(&ctx, &pool).await;
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let reaches_leads = async || {
+        let mut tx = target.pool.begin().await.unwrap();
+        authorize_read(&target, "leads", "leads.view", &mut tx)
+            .await
+            .is_ok()
+    };
+    let seen = |p: &view_as::Preview, id: &str| {
+        p.plugins.iter().find(|x| x.plugin == id).unwrap().available
+    };
+    assert!(reaches_leads().await);
+    let before = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert!(seen(&before, "leads") && seen(&before, "my_work"));
+    let staff = |leads| {
+        role_input(
+            Some(role),
+            "Staff",
+            &[("leads.view", leads), ("my_work.view", All)],
+        )
+    };
+    run::<roles::Save>(&ctx, staff(Off)).await.unwrap();
+    assert!(!reaches_leads().await);
+    let after = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert!(!seen(&after, "leads") && seen(&after, "my_work"));
+    run::<roles::Save>(&ctx, staff(All)).await.unwrap();
+    assert!(reaches_leads().await);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_is_read_only_audited_and_never_signs_in_as_the_person(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    staff_with_plugins(&ctx, &pool).await;
+    let state = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM session),(SELECT count(*) FROM event),
+                    (SELECT count(*) FROM person_role),(SELECT count(*) FROM role_grant)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = state(pool.clone()).await;
+    let preview = view_as::preview(&ctx, TARGET).await.unwrap();
+    // Sessions, role assignments and grants are untouched; only the one event is new.
+    let after = state(pool.clone()).await;
+    assert_eq!(
+        (after.0, after.1, after.2, after.3),
+        (before.0, before.1 + 1, before.2, before.3)
+    );
+    assert_eq!(preview.roles, ["Staff"]);
+    assert!(!preview.owner);
+    let level = |c: &str| {
+        preview
+            .capabilities
+            .iter()
+            .find(|x| x.capability == c)
+            .unwrap()
+            .level
+    };
+    assert_eq!(level("leads.view"), roles::Level::All);
+    assert_eq!(level("admin.roles"), roles::Level::Off);
+    let (audits, subject): (i64, Uuid) = sqlx::query_as(
+        "SELECT count(*), (array_agg(subject))[1] FROM audit_entry WHERE action='core.view_as' AND actor=$1",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, subject), (1, TARGET));
+    // The owner sees everything the company has switched on.
+    let admin = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert!(
+        admin
+            .capabilities
+            .iter()
+            .all(|c| c.level == roles::Level::Off)
+            || !admin.owner
+    );
+    assert!(matches!(
+        view_as::preview(&ctx, Uuid::now_v7()).await,
+        Err(ActionError::NotFound)
+    ));
+    assert!(matches!(
+        view_as::preview(&outsider, TARGET).await,
+        Err(ActionError::Denied)
+    ));
+}
+
+/// The server's answer for one person, as `access()` gives it.
+async fn real_access(ctx: &Ctx<'_>, plugin: &str, capability: &str) -> bool {
+    let mut tx = ctx.pool.begin().await.unwrap();
+    authorize_read(ctx, plugin, capability, &mut tx)
+        .await
+        .is_ok()
+}
+
+fn preview_level(preview: &view_as::Preview, capability: &str) -> roles::Level {
+    preview
+        .capabilities
+        .iter()
+        .find(|c| c.capability == capability)
+        .unwrap_or_else(|| panic!("{capability} missing from the preview"))
+        .level
+}
+
+fn preview_available(preview: &view_as::Preview, plugin: &str) -> bool {
+    preview
+        .plugins
+        .iter()
+        .find(|p| p.plugin == plugin)
+        .unwrap_or_else(|| panic!("{plugin} missing from the preview"))
+        .available
+}
+
+/// A preview never shows more than `access()` allows: a plugin the company has
+/// switched off is shut to everyone, the owner included, and refusing a plugin's
+/// view refuses the rest of that plugin. An absent view is not a refusal.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_capabilities_match_real_access(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let role = staff_with_plugins(&ctx, &pool).await;
+    let staff = |leads_view: Option<roles::Level>, leads_edit: roles::Level| {
+        let mut cells = vec![("my_work.view", All), ("leads.edit", leads_edit)];
+        if let Some(leads_view) = leads_view {
+            cells.push(("leads.view", leads_view));
+        }
+        role_input(Some(role), "Staff", &cells)
+    };
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    run::<roles::Save>(&ctx, staff(Some(All), All))
+        .await
+        .unwrap();
+    assert!(real_access(&target, "leads", "leads.edit").await);
+    let granted = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&granted, "leads.edit"), All);
+    assert!(preview_available(&granted, "leads"));
+
+    // The company switches Leads off: the owner is refused it too.
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!real_access(&target, "leads", "leads.edit").await);
+    let off = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&off, "leads.edit"), Off);
+    assert_eq!(preview_level(&off, "leads.view"), Off);
+    assert_eq!(preview_level(&off, "my_work.view"), All);
+    assert!(!preview_available(&off, "leads") && preview_available(&off, "my_work"));
+    let owner_off = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert!(owner_off.owner);
+    assert_eq!(preview_level(&owner_off, "leads.edit"), Off);
+    assert_eq!(preview_level(&owner_off, "leads.view"), Off);
+    assert_eq!(preview_level(&owner_off, "admin.roles"), All);
+    assert_eq!(preview_level(&owner_off, "my_work.view"), All);
+
+    // Leads back on, but this person's view is refused: the whole plugin is out.
+    sqlx::query("UPDATE plugin_state SET enabled=true WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run::<roles::Save>(&ctx, staff(Some(Off), All))
+        .await
+        .unwrap();
+    assert!(!real_access(&target, "leads", "leads.edit").await);
+    let refused = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&refused, "leads.edit"), Off);
+    assert_eq!(preview_level(&refused, "leads.view"), Off);
+    assert!(!preview_available(&refused, "leads"));
+    let owner_on = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert_eq!(preview_level(&owner_on, "leads.edit"), All);
+
+    // No cell for the view is unset, not refused: the edit grant still stands.
+    run::<roles::Save>(&ctx, staff(None, All)).await.unwrap();
+    assert!(real_access(&target, "leads", "leads.edit").await);
+    let unset = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&unset, "leads.edit"), All);
+    assert_eq!(preview_level(&unset, "leads.view"), Off);
+    assert!(!preview_available(&unset, "leads"));
 }

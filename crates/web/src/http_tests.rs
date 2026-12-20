@@ -204,6 +204,7 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         get("/app/leads", None),
         get("/gdpr/export", None),
         get("/gdpr/processing-register.csv", None),
+        get("/gdpr/breach-register.csv", None),
     ];
     for call in calls {
         let path = call.path.to_owned();
@@ -322,6 +323,21 @@ async fn reset_requests_are_throttled_per_address_without_changing_the_response(
             .await
             .unwrap();
     assert_eq!(issued, 8);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn owner_downloads_the_breach_register_as_a_no_store_attachment(pool: PgPool) {
+    let app = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&app, &owner, None).await;
+    let (status, headers) = send(&app, get("/gdpr/breach-register.csv", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/csv; charset=utf-8");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"breach-register.csv\""
+    );
 }
 
 async fn body_text(app: &Router, path: &str, cookie: Option<&str>) -> (StatusCode, String) {

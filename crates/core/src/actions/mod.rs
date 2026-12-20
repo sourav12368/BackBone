@@ -2,6 +2,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+pub mod breach;
 pub mod consent;
 mod deactivate;
 pub mod erase;
@@ -16,6 +17,7 @@ pub mod retention;
 pub mod role_plugins;
 pub mod roles;
 pub mod sessions;
+pub mod view_as;
 pub use deactivate::Deactivate;
 pub use erase::{Erase, SetHold};
 
