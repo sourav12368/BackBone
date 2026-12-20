@@ -200,6 +200,8 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         ),
         post("/gdpr/consent/withdraw", None, vec![ORIGIN], "purpose=a"),
         get("/api/plugins", None),
+        get("/menu", None),
+        get("/app/leads", None),
         get("/gdpr/export", None),
         get("/gdpr/processing-register.csv", None),
     ];

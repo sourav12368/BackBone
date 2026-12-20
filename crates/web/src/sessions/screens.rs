@@ -1,4 +1,4 @@
-use super::*;
+use super::{shell, *};
 use axum::{body::Body, http::Request};
 use backbone_core::{
     actions::settings::{self, Regional},
@@ -37,6 +37,12 @@ enum Page {
         Option<&'static str>,
     ),
     Error(&'static str),
+    /// A signed-in screen: the plugins this person may open, and the screen itself.
+    Signed(Vec<&'static str>, Box<Page>),
+    /// Landing page of an enabled plugin, until the plugin has screens of its own.
+    Plugin(&'static str),
+    /// The whole menu as a page, for small screens.
+    Menu,
 }
 
 /// Show a stored slug as words: `payroll_provider` reads as `Payroll provider`.
@@ -69,14 +75,34 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
             String::new()
         })
     };
-    let title = match page {
+    let (enabled, page) = match page {
+        Page::Signed(enabled, inner) => (Some(enabled), *inner),
+        other => (None, other),
+    };
+    let plugin_title = |id: &str| {
+        backbone_core::plugin::registry()
+            .ok()
+            .and_then(|all| all.get(id))
+            .map(|plugin| t(&plugin.menu.section))
+            .unwrap_or_default()
+    };
+    let title = match &page {
         Page::Login(_) => t("sign-in"),
+        Page::Plugin(id) => plugin_title(id),
+        Page::Menu => t("nav-menu"),
+        Page::Signed(..) => String::new(),
         Page::Reset(..) => t("reset-title"),
         Page::Region(..) => t("regional"),
         Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
     };
-    let signed_in = matches!(page, Page::Region(..) | Page::Consent(..));
+    let active = match &page {
+        Page::Region(..) => "/settings/region".to_owned(),
+        Page::Consent(..) => "/gdpr/consent".to_owned(),
+        Page::Plugin(id) => format!("/app/{id}"),
+        Page::Menu => "/menu".to_owned(),
+        _ => String::new(),
+    };
     let brand = kit.name.clone();
     let content=match page {
         Page::Login(error)=>view!{
@@ -120,7 +146,7 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
             }).collect_view();
             view!{
                 <p class="text-base-content/80">{t("regional-info")}</p>
-                {saved.then(||view!{<p role="status" class="alert alert-success">{t("saved")}</p>})}
+                {saved.then(||shell::toast(t("saved"),false))}
                 <form action="/settings/region" method="post" class="grid gap-5">
                     <label class="grid gap-2 text-sm font-semibold">{t("language")}
                         <select name="locale" class="select w-full"><option value="en-GB">{t("english-gb")}</option></select>
@@ -169,7 +195,7 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
             }).collect_view();
             view!{
                 <p class="text-base-content/80">{t("consent-info")}</p>
-                {message.map(|key|view!{<p role="status" class="alert alert-success">{t(key)}</p>})}
+                {message.map(|key|shell::toast(t(key),false))}
                 {records.is_empty().then(||view!{<p class="text-base-content/80">{t("consent-empty")}</p>})}
                 <ul class="grid gap-3">{rows}</ul>
                 <form action="/gdpr/consent" method="post" class="grid gap-4">
@@ -193,10 +219,46 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
                 </form>
             }.into_any()
         },
+        Page::Signed(..)=>().into_any(),
+        Page::Plugin(_)=>shell::empty_state(t("plugin-empty-title"),t("plugin-empty-text")).into_any(),
+        Page::Menu=>{
+            let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
+            shell::menu_list(&menu,&active,kit).into_any()
+        },
         Page::Error(key)=>view!{
             <p role="alert">{t(key)}</p>
             <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
         }.into_any()
+    };
+    let menu = enabled.as_deref().map(|ids| shell::menu(kit, ids));
+    let body = match menu {
+        Some(menu) => shell::frame(kit, &menu, &active, title.clone(), content).into_any(),
+        None => view! {
+            <main class="min-h-screen grid place-items-center p-4 sm:p-8">
+                <div class="card w-full max-w-4xl overflow-hidden shadow-xl bg-base-100 md:grid md:grid-cols-5">
+                    <div class="relative flex flex-col justify-between gap-6 bg-neutral text-neutral-content p-6 md:p-10 md:col-span-2">
+                        <div class="flex items-center justify-between gap-4">
+                            {if kit.logo.is_some(){
+                                view!{<img class="max-h-12 max-w-full" src="/assets/logo.png" alt=brand.clone()/>}.into_any()
+                            }else{
+                                view!{<span class="text-xl font-bold tracking-tight wrap-anywhere">{brand.clone()}</span>}.into_any()
+                            }}
+                        </div>
+                        <svg aria-hidden="true" viewBox="0 0 240 230" class="hidden md:block w-full" fill="none" stroke="currentColor" stroke-width="1.4">
+                            {(0..13).map(|n|view!{
+                                <rect x="56" y="30" width="128" height="170" rx="32" transform=format!("rotate({} 120 115)",n*7) opacity=format!("{}",0.25+n as f32*0.055)/>
+                            }).collect_view()}
+                        </svg>
+                        <span class="hidden md:block text-sm">{t("vendor-credit")}</span>
+                    </div>
+                    <section class="card-body gap-6 p-6 sm:p-10 md:col-span-3">
+                        <h1 class="text-3xl font-semibold tracking-tight">{title.clone()}</h1>
+                        {content}
+                    </section>
+                </div>
+            </main>
+        }
+        .into_any(),
     };
     view! {
         <!DOCTYPE html>
@@ -204,36 +266,11 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-                <title>{title.clone()}" · "{brand.clone()}</title>
+                <title>{title}" · "{brand}</title>
                 <link rel="stylesheet" href="/assets/app.css"/>
                 <link rel="stylesheet" href="/assets/theme.css"/>
             </head>
-            <body class="min-h-screen bg-base-200 text-base-content">
-                <main class="min-h-screen grid place-items-center p-4 sm:p-8">
-                    <div class="card w-full max-w-4xl overflow-hidden shadow-xl bg-base-100 md:grid md:grid-cols-5">
-                        <div class="relative flex flex-col justify-between gap-6 bg-neutral text-neutral-content p-6 md:p-10 md:col-span-2">
-                            <div class="flex items-center justify-between gap-4">
-                                {if kit.logo.is_some(){
-                                    view!{<img class="max-h-12 max-w-full" src="/assets/logo.png" alt=brand/>}.into_any()
-                                }else{
-                                    view!{<span class="text-xl font-bold tracking-tight wrap-anywhere">{brand}</span>}.into_any()
-                                }}
-                                {signed_in.then(||view!{<form method="post" action="/sign-out"><button class="btn btn-ghost btn-sm" type="submit">{t("sign-out")}</button></form>})}
-                            </div>
-                            <svg aria-hidden="true" viewBox="0 0 240 230" class="hidden md:block w-full" fill="none" stroke="currentColor" stroke-width="1.4">
-                                {(0..13).map(|n|view!{
-                                    <rect x="56" y="30" width="128" height="170" rx="32" transform=format!("rotate({} 120 115)",n*7) opacity=format!("{}",0.25+n as f32*0.055)/>
-                                }).collect_view()}
-                            </svg>
-                            <span class="hidden md:block text-sm">{t("vendor-credit")}</span>
-                        </div>
-                        <section class="card-body gap-6 p-6 sm:p-10 md:col-span-3">
-                            <h1 class="text-3xl font-semibold tracking-tight">{title}</h1>
-                            {content}
-                        </section>
-                    </div>
-                </main>
-            </body>
+            <body class="min-h-screen bg-base-200 text-base-content">{body}</body>
         </html>
     }
 }
@@ -288,6 +325,77 @@ pub(super) async fn authenticate(
     }
 }
 
+/// Put a screen inside the signed-in frame. If the menu cannot be read, the screen still
+/// shows, with a menu that has no plugins, rather than failing a page the person asked for.
+async fn signed(auth: &Auth, hash: &[u8; 32], page: Page) -> Page {
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: hash,
+    };
+    let enabled = plugins::menu(&ctx).await.unwrap_or_default();
+    Page::Signed(enabled, Box::new(page))
+}
+
+/// The whole menu as a page, reached from the bottom bar on small screens.
+pub(super) async fn menu(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let page = signed(&auth, &hash, Page::Menu).await;
+    render(auth, page, StatusCode::OK).await
+}
+
+/// Landing page for an enabled plugin. Disabled, unknown or forbidden plugins get a plain
+/// refusal, decided by the same server check as `/api/plugins/{id}`.
+pub(super) async fn plugin_home(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    let known = backbone_core::plugin::registry()
+        .ok()
+        .and_then(|all| all.get_key_value(&id))
+        .map(|(key, _)| key.as_str());
+    let result = match known {
+        Some(key) => plugins::route(&ctx, key).await.map(|()| key),
+        None => Err(ActionError::PluginDisabled),
+    };
+    match result {
+        Ok(key) => {
+            let page = signed(&auth, &hash, Page::Plugin(key)).await;
+            render(auth, page, StatusCode::OK).await
+        }
+        Err(error) => {
+            let status = plugin_failure(error);
+            let key = if status == StatusCode::NOT_FOUND {
+                "page-missing"
+            } else if status == StatusCode::SERVICE_UNAVAILABLE {
+                "settings-retry"
+            } else {
+                "access-denied"
+            };
+            render(auth, Page::Error(key), status).await
+        }
+    }
+}
+
 async fn settings_response(
     auth: Arc<Auth>,
     headers: HeaderMap,
@@ -314,7 +422,10 @@ async fn settings_response(
     }
     .await;
     match result {
-        Ok(data) => render(auth, Page::Region(data, saved), StatusCode::OK).await,
+        Ok(data) => {
+            let page = signed(&auth, &hash, Page::Region(data, saved)).await;
+            render(auth, page, StatusCode::OK).await
+        }
         Err(error) => {
             let status = plugin_failure(error);
             let key = match status {
@@ -390,7 +501,10 @@ async fn consent_response(
         session_hash: &hash,
     };
     match actions::consent::list(&ctx).await {
-        Ok(records) => render(auth, Page::Consent(records, message), status).await,
+        Ok(records) => {
+            let page = signed(&auth, &hash, Page::Consent(records, message)).await;
+            render(auth, page, status).await
+        }
         Err(error) => {
             let key = consent_key(&error);
             render(auth, Page::Error(key), consent_status(&error)).await
@@ -650,10 +764,49 @@ async fn every_screen_renders_with_every_label_present() {
     ] {
         pages.push(Page::Error(key));
     }
+    let enabled = vec!["leads", "people"];
+    for inner in [
+        Page::Region(
+            Regional {
+                locale: "en-GB".to_owned(),
+                timezone: "Europe/Paris".to_owned(),
+                currency: "EUR".to_owned(),
+                week_start: 1,
+            },
+            true,
+        ),
+        Page::Consent(Vec::new(), Some("consent-given-ok")),
+        Page::Plugin("leads"),
+        Page::Menu,
+    ] {
+        pages.push(Page::Signed(enabled.clone(), Box::new(inner.clone())));
+        pages.push(Page::Signed(Vec::new(), Box::new(inner)));
+    }
     for page in pages {
         let body = body_of(page).await;
         assert!(body.contains("<html"), "page did not render");
     }
+}
+
+/// The frame links only to what is switched on, marks the current page, and offers both the
+/// sidebar and the small-screen bar. A plugin that is off never appears.
+#[cfg(test)]
+#[tokio::test]
+async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
+    let body = body_of(Page::Signed(vec!["leads"], Box::new(Page::Plugin("leads")))).await;
+    assert!(body.contains(r#"href="/app/leads""#));
+    assert!(!body.contains(r#"href="/app/payroll""#));
+    assert!(body.contains(r#"aria-current="page""#));
+    assert!(body.contains(r#"href="/menu""#));
+    assert!(body.contains("Nothing here yet"));
+    assert!(body.contains(r##"href="#main""##));
+    assert_eq!(body.matches("<h1").count(), 1);
+    assert!(
+        !body.contains("/admin/"),
+        "unfinished admin screens must not be linked"
+    );
+    let plain = body_of(Page::Login(None)).await;
+    assert!(!plain.contains(r#"href="/menu""#));
 }
 
 /// Regional settings must show in the form, not only persist: a non-default company
