@@ -177,3 +177,94 @@ async fn bad_minutes_dates_future_days_unknown_tasks_and_plugin_off_are_refused(
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+async fn local_day(pool: &PgPool, zone: &str, offset: i32) -> String {
+    sqlx::query_scalar("SELECT ((now() AT TIME ZONE $1)::date + $2::int)::text")
+        .bind(zone)
+        .bind(offset)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn today_is_the_company_date_so_tomorrow_is_refused_in_every_zone(pool: PgPool) {
+    fixture(&pool, "team").await;
+    let t = task(&pool).await;
+    let c = ctx(&pool, &MATE_HASH);
+    for zone in ["UTC", "Atlantic/Azores", "Europe/Helsinki"] {
+        sqlx::query("UPDATE company SET timezone=$1")
+            .bind(zone)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = counts(&pool).await;
+        let tomorrow = local_day(&pool, zone, 1).await;
+        assert_eq!(
+            run::<Log>(&c, log(t, &tomorrow, 10)).await,
+            Err(ActionError::Invalid),
+            "{zone} tomorrow"
+        );
+        assert_eq!(counts(&pool).await, before);
+        let today = local_day(&pool, zone, 0).await;
+        run::<Log>(&c, log(t, &today, 10))
+            .await
+            .unwrap_or_else(|e| panic!("{zone} today: {e:?}"));
+    }
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_reassigned_task_can_no_longer_be_logged_by_the_old_assignee(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let t = task(&pool).await;
+    let day = today(&pool).await;
+    sqlx::query("UPDATE projects_task SET assignee_id=$1 WHERE id=$2")
+        .bind(OWNER)
+        .bind(t)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Log>(&ctx(&pool, &MATE_HASH), log(t, &day, 30)).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
+    run::<Log>(&ctx(&pool, &OWNER_HASH), log(t, &day, 30))
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_logs_time_on_a_task_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    sqlx::query(
+        "INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+         SELECT gen_random_uuid(),id,id,'projects.view','own' FROM person",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    foreign_company(&pool).await;
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES ('00000000-0000-0000-0000-0000000000f1',$1,$2,$3,'Theirs','2027-01-15')",
+    )
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let day = today(&pool).await;
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Log>(
+            &ctx(&pool, &OWNER_HASH),
+            log(Uuid::from_u128(0xf1), &day, 30)
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+}

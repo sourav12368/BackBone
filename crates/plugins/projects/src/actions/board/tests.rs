@@ -133,3 +133,26 @@ async fn unknown_cards_unknown_columns_and_a_switched_off_plugin_are_refused(poo
     assert_eq!(status(&pool, t).await, "todo");
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_moves_a_card_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES ('00000000-0000-0000-0000-0000000000f1',$1,$2,$1,'Theirs','2027-01-15')",
+    )
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let card = Uuid::from_u128(0xf1);
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Move>(&ctx(&pool, &OWNER_HASH), mv(card, Column::Done)).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(status(&pool, card).await, "todo");
+    assert_eq!(counts(&pool).await, before);
+}
