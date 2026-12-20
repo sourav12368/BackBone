@@ -7,6 +7,7 @@ mod deactivate;
 pub mod erase;
 pub mod gdpr;
 pub mod install;
+pub mod people;
 pub mod plugins;
 pub mod processing;
 pub mod reset;
