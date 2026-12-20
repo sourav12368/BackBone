@@ -161,6 +161,8 @@ pub(crate) fn build(
             get(screens::view_as_screen).post(screens::preview_view_as),
         )
         .route("/admin/activity", get(screens::activity))
+        .route("/admin/gdpr", get(screens::gdpr_tools))
+        .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))

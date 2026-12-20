@@ -36,7 +36,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity', '/admin/gdpr', '/admin/gdpr/retention']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({
@@ -280,7 +280,7 @@ async function check() {
     ]);
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), systemDarkBg);
-    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity', '/app/my_work']) {
+    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity', '/admin/gdpr', '/admin/gdpr/retention', '/app/my_work']) {
       await page.goto(origin + themedRoute);
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
       for (const width of [360, 1280]) {
@@ -423,6 +423,60 @@ async function check() {
     assert(!activityText.includes('Ops Team'));
     assert(!activityText.includes('core.'));
     await checkAxeAndOverflow(page, '/admin/activity#populated', 360);
+
+    // Verify GDPR tools hub and read-only retention screen at 360 px with keyboard traversal and axe.
+    await page.setViewportSize({width: 360, height: 850});
+    const gdprResp = await page.goto(origin + '/admin/gdpr');
+    assert.equal(gdprResp.status(), 200);
+    assert.equal(await page.locator('h1').innerText(), 'GDPR tools');
+    const gdprText = await page.locator('main').innerText();
+    assert(gdprText.includes('8 processing activities recorded.'));
+    assert(gdprText.includes('No breaches recorded yet.'));
+    assert(gdprText.includes('8 data types configured (0 in force).'));
+    assert(!gdprText.toLowerCase().includes('dpia'));
+    assert.equal(await page.locator('main a[href="/gdpr/breach-register.pdf"]').count(), 0);
+    assert.equal(await page.locator('main a[href="/gdpr/processing-register.csv"]').count(), 1);
+    assert.equal(await page.locator('main a[href="/gdpr/breach-register.csv"]').count(), 1);
+    assert.equal(await page.locator('main a[href="/admin/gdpr/retention"]').count(), 1);
+    assert.equal(await page.locator('main a[href="/admin/people"]').count(), 1);
+    assert.equal(await page.locator('main a[href="/gdpr/consent"]').count(), 1);
+    await checkAxeAndOverflow(page, '/admin/gdpr#populated', 360);
+
+    const procCsvResp = await page.request.get(origin + '/gdpr/processing-register.csv');
+    assert.equal(procCsvResp.status(), 200);
+    assert(procCsvResp.headers()['content-type'].includes('text/csv'));
+    const breachCsvResp = await page.request.get(origin + '/gdpr/breach-register.csv');
+    assert.equal(breachCsvResp.status(), 200);
+    assert(breachCsvResp.headers()['content-type'].includes('text/csv'));
+
+    await page.locator('a[href="/admin/gdpr/retention"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/admin/gdpr/retention',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/admin/gdpr/retention');
+    assert.equal(await page.locator('h1').innerText(), 'Retention rules');
+    const retentionText = await page.locator('main').innerText();
+    assert(retentionText.includes('Staff accounts'));
+    assert(retentionText.includes('Not in force'));
+    assert(retentionText.includes('36500 days'));
+    assert.equal(await page.locator('main form').count(), 0);
+    await checkAxeAndOverflow(page, '/admin/gdpr/retention#keyboard', 360);
+
+    await page.locator('main a[href="/admin/gdpr"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/admin/gdpr',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/admin/gdpr');
   } finally {
     await browser.close();
   }
