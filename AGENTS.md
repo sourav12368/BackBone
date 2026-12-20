@@ -6,7 +6,7 @@ Rules for every AI agent and human working in this repo. `CLAUDE.md` points here
 
 Backbone is a private, closed-source, white-label business OS for companies with 50 to 200 staff. One private install per client. See [docs/PRODUCT.md](docs/PRODUCT.md).
 
-Current phase: **build**. Writers and fixers build v1 end to end from [docs/BUILD.md](docs/BUILD.md) (what, in which order) and [docs/CODING.md](docs/CODING.md) (how). See [decision 0010](docs/decisions/0010-agent-builds-first-release.md) and proposed [decision 0030](docs/decisions/0030-milestone-workflow.md).
+Current phase: **build**. Writers and fixers build v1 end to end from [docs/BUILD.md](docs/BUILD.md) (what, in which order) and [docs/CODING.md](docs/CODING.md) (how). See [decision 0010](docs/decisions/0010-agent-builds-first-release.md) and [decision 0030](docs/decisions/0030-milestone-workflow.md).
 
 **Writers (`agy`) and fixers (`opencode`): start at [docs/BUILD.md](docs/BUILD.md).**
 
@@ -24,7 +24,7 @@ Current phase: **build**. Writers and fixers build v1 end to end from [docs/BUIL
 
 ## Workflow
 
-Temporary workflow effective upon merge of the amendment PR (recorded in proposed [decision 0030](docs/decisions/0030-milestone-workflow.md) until the owner accepts it or restores Actions):
+[Decision 0030](docs/decisions/0030-milestone-workflow.md) records the temporary workflow in effect since PR #120 merged.
 
 | Role | Who | Does | May not |
 | --- | --- | --- | --- |

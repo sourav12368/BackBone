@@ -1,8 +1,8 @@
 # 0030: Milestone branches, agent review roles and temporary local gate
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Decided by: Proposed by Codex
+- Decided by: Owner
 
 ## Context
 
@@ -30,5 +30,5 @@ The project now uses multiple parallel AI agents under the owner's GitHub accoun
 ## Consequences
 
 - Up to three `agy` writers can build independent plugin lanes in parallel without waiting on `main` merges or blocked GitHub Actions.
-- The temporary roles, branch/merge rules, and local gate in [AGENTS.md](../../AGENTS.md) and [REPOSITORY.md](../REPOSITORY.md) take effect immediately upon merge of the amendment PR; this ADR stays `Proposed` until accepted by the owner, at which point it supersedes the role assignments in [0004](0004-agent-workflow.md) and single-writer rule in [0010](0010-agent-builds-first-release.md).
+- The temporary roles, branch/merge rules, and local gate in [AGENTS.md](../../AGENTS.md) and [REPOSITORY.md](../REPOSITORY.md) took effect when PR #120 merged into `main`. This decision supersedes the role assignments in [0004](0004-agent-workflow.md) and single-writer rule in [0010](0010-agent-builds-first-release.md).
 - When Actions billing is restored or agents receive separate GitHub accounts, required status checks and approvals should be re-enabled by the owner.
