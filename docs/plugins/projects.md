@@ -40,3 +40,9 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Capability `projects.view`, and the caller must be the task's assignee. Nobody logs time for someone else, not even the project owner; this is refused as denied with no writes.
 - The day may be today or earlier in the company timezone. A person's logs for one day add up to at most 24 hours; going over is a conflict. Concurrent logs for the same person are serialised.
 - Event `time.logged`, one audit entry per call.
+
+## `projects.task_move`
+
+- Moves a task between the board columns `todo`, `doing` and `done` (the task's `status`). Capability `projects.edit`; the caller must be a member of the project or have its owner inside their scope.
+- The action returns the column the card is in afterwards, so the board screen can update without a page reload. The drag-and-drop screen itself is not part of this change.
+- Event `task.moved` only when the column actually changed; one audit entry per call either way.
