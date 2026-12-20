@@ -71,3 +71,7 @@ For features built outside this repo, plugins will be loadable as sandboxed WebA
 | `finance` | core | `invoice.issued`, `payment.received`, `invoice.overdue` |
 | `automation` | core | `rule.run_finished` |
 | `reports` | core | `digest.sent` |
+
+## Screens
+
+A plugin gives the web layer a screen function, `screens::screen(ctx, path)`, and the app registers it at start-up (decision 0039, proposed). The function returns a `core::screens::Screen` built from a few blocks (heading, text, table) with label keys from the glossary, never markup. It reads through the plugin's own authorised queries, so scope and company are decided there. `/app/{id}` is the home screen (empty path) and `/app/{id}/{page}` a sub-page; an unknown page is a plain not-found. The web layer escapes every data cell. Forms, the board and the calendar blocks come in later PRs.

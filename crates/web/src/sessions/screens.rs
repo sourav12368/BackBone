@@ -228,6 +228,7 @@ enum Page {
     Signed(Vec<&'static str>, Box<Page>),
     /// Landing page of an enabled plugin, until the plugin has screens of its own.
     Plugin(&'static str),
+    PluginScreen(&'static str, backbone_core::screens::Screen),
     /// The whole menu as a page, for small screens.
     Menu,
 }
@@ -493,6 +494,7 @@ fn document(
     let title = match &page {
         Page::Login(_) => t("sign-in"),
         Page::Plugin(id) => plugin_title(id),
+        Page::PluginScreen(_, screen) => t(screen.title),
         Page::Menu => t("nav-menu"),
         Page::Signed(..) => String::new(),
         Page::Reset(..) => t("reset-title"),
@@ -521,7 +523,7 @@ fn document(
         Page::GdprTools { .. } => "/admin/gdpr".to_owned(),
         Page::GdprRetention { .. } => "/admin/gdpr/retention".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
-        Page::Plugin(id) => format!("/app/{id}"),
+        Page::Plugin(id) | Page::PluginScreen(id, _) => format!("/app/{id}"),
         Page::Menu => "/menu".to_owned(),
         _ => String::new(),
     };
@@ -1945,6 +1947,33 @@ fn document(
         },
         Page::Signed(..)=>().into_any(),
         Page::Plugin(_)=>shell::empty_state(t("plugin-empty-title"),t("plugin-empty-text")).into_any(),
+        Page::PluginScreen(_, screen)=>{
+            let cell=|cell:&backbone_core::screens::Cell|match cell{
+                backbone_core::screens::Cell::Label(key)=>t(key),
+                backbone_core::screens::Cell::Text(text)=>text.clone(),
+            };
+            let blocks=screen.blocks.iter().map(|block|match block{
+                backbone_core::screens::Block::Heading(key)=>view!{<h2 class="text-lg font-semibold">{t(key)}</h2>}.into_any(),
+                backbone_core::screens::Block::Text(key)=>view!{<p class="text-base-content/80">{t(key)}</p>}.into_any(),
+                backbone_core::screens::Block::Table{head,rows,empty}=>{
+                    if rows.is_empty(){
+                        shell::empty_state(t(empty),String::new()).into_any()
+                    }else{
+                        let items=rows.iter().map(|row|{
+                            let fields=head.iter().zip(row).filter(|(_,value)|!matches!(value,backbone_core::screens::Cell::Text(text) if text.is_empty())).map(|(label,value)|view!{
+                                <div class="flex flex-wrap items-baseline gap-x-2">
+                                    <dt class="font-semibold">{t(label)}</dt>
+                                    <dd class="min-w-0 wrap-anywhere">{cell(value)}</dd>
+                                </div>
+                            }).collect_view();
+                            view!{<li class="rounded-box border border-base-300 bg-base-100 p-4"><dl class="grid min-w-0 gap-1">{fields}</dl></li>}
+                        }).collect_view();
+                        view!{<ul class="grid gap-3">{items}</ul>}.into_any()
+                    }
+                },
+            }).collect_view();
+            view!{<div class="grid gap-5">{blocks}</div>}.into_any()
+        },
         Page::Menu=>{
             let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
             shell::menu_list(&menu,&active,kit).into_any()
@@ -2178,6 +2207,19 @@ pub(super) async fn plugin_home(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    plugin_screen(auth, headers, id, "").await
+}
+
+/// A sub-page of an enabled plugin, such as `/app/projects/tasks`.
+pub(super) async fn plugin_page(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path((id, page)): Path<(String, String)>,
+) -> Response {
+    plugin_screen(auth, headers, id, &page).await
+}
+
+async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &str) -> Response {
     let Ok(hash) = session_hash(&headers) else {
         return render(
             auth,
@@ -2204,13 +2246,25 @@ pub(super) async fn plugin_home(
         Some(key) => plugins::route(&ctx, key).await.map(|()| key),
         None => Err(ActionError::PluginDisabled),
     };
+    let result = match (result, known.and_then(backbone_core::screens::lookup)) {
+        (Ok(key), Some(build)) => build(&ctx, page)
+            .await
+            .map(|screen| Page::PluginScreen(key, screen)),
+        (Ok(key), None) if page.is_empty() => Ok(Page::Plugin(key)),
+        (Ok(_), None) => Err(ActionError::NotFound),
+        (Err(error), _) => Err(error),
+    };
     match result {
-        Ok(key) => {
-            let page = Page::Signed(enabled, Box::new(Page::Plugin(key)));
+        Ok(page) => {
+            let page = Page::Signed(enabled, Box::new(page));
             render_themed(auth, Some(&hash), theme, page, StatusCode::OK).await
         }
         Err(error) => {
-            let status = plugin_failure(error);
+            let status = if error == ActionError::NotFound {
+                StatusCode::NOT_FOUND
+            } else {
+                plugin_failure(error)
+            };
             let key = if status == StatusCode::NOT_FOUND {
                 "page-missing"
             } else if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -5931,6 +5985,29 @@ async fn every_screen_renders_with_every_label_present() {
         },
         Page::Consent(Vec::new(), Some("consent-given-ok")),
         Page::Plugin("leads"),
+        Page::PluginScreen(
+            "projects",
+            backbone_core::screens::Screen {
+                title: "projects-tasks-title",
+                blocks: vec![
+                    backbone_core::screens::Block::Heading("projects-tasks-title"),
+                    backbone_core::screens::Block::Text("projects-tasks-intro"),
+                    backbone_core::screens::Block::Table {
+                        head: vec!["projects-col-task", "projects-col-overdue"],
+                        rows: vec![vec![
+                            backbone_core::screens::Cell::Text("Book the venue".to_owned()),
+                            backbone_core::screens::Cell::Label("projects-overdue"),
+                        ]],
+                        empty: "projects-tasks-empty",
+                    },
+                    backbone_core::screens::Block::Table {
+                        head: vec!["projects-col-task"],
+                        rows: Vec::new(),
+                        empty: "projects-tasks-empty",
+                    },
+                ],
+            },
+        ),
         Page::Error("page-missing"),
         Page::Menu,
     ] {

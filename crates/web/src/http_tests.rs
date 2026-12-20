@@ -4481,3 +4481,82 @@ async fn gdpr_tools_hides_oversized_breach_downloads_and_refuses_pdf_over_limit(
             .unwrap();
     assert_eq!(after_audits, before_audits);
 }
+
+fn sample_screen<'a>(
+    _: &'a backbone_core::actions::Ctx<'a>,
+    path: &'a str,
+) -> backbone_core::screens::ScreenFuture<'a> {
+    use backbone_core::actions::ActionError;
+    use backbone_core::screens::{Block, Cell, Screen};
+    Box::pin(async move {
+        match path {
+            "" | "list" => Ok(Screen {
+                title: "projects-tasks-title",
+                blocks: vec![Block::Table {
+                    head: vec!["projects-col-task", "projects-col-status"],
+                    rows: vec![vec![
+                        Cell::Text("<b>Book</b> the venue".into()),
+                        Cell::Label("projects-status-doing"),
+                    ]],
+                    empty: "projects-tasks-empty",
+                }],
+            }),
+            "empty" => Ok(Screen {
+                title: "projects-tasks-title",
+                blocks: vec![Block::Table {
+                    head: vec!["projects-col-task"],
+                    rows: Vec::new(),
+                    empty: "projects-tasks-empty",
+                }],
+            }),
+            "denied" => Err(ActionError::Denied),
+            _ => Err(ActionError::NotFound),
+        }
+    })
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_plugin_screen_renders_escaped_rows_and_refuses_unknown_denied_and_disabled_pages(
+    pool: PgPool,
+) {
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+    backbone_core::screens::register("leads", sample_screen);
+    // Switched off, the screen is not reachable and not described.
+    let (status, _) = body_text(&router, "/app/leads/list", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for plugin in ["my_work", "leads"] {
+        let (status, _) = send(
+            &router,
+            post(
+                "/api/plugins",
+                Some(&cookie),
+                vec![ORIGIN],
+                &format!("plugin={plugin}&enabled=true"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    for path in ["/app/leads", "/app/leads/list"] {
+        let (status, html) = body_text(&router, path, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(html.matches("<h1").count(), 1);
+        assert!(html.contains(">Tasks</h1>"));
+        assert!(html.contains("&lt;b&gt;Book&lt;/b&gt; the venue"));
+        assert!(!html.contains("<b>Book</b>"));
+        assert!(html.contains("Doing"));
+    }
+    let (status, html) = body_text(&router, "/app/leads/empty", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("No tasks yet"));
+    let (status, _) = body_text(&router, "/app/leads/nope", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = body_text(&router, "/app/leads/denied", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = body_text(&router, "/app/leads/list", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = body_text(&router, "/app/unknown/list", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

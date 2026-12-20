@@ -481,3 +481,15 @@ theme-switch-to-light = Switch to light theme
 loading-title = Loading
 loading-text = Getting this page ready.
 back-to-menu = Back to menu
+
+projects-tasks-title = Tasks
+projects-tasks-intro = Tasks on the projects you can see, earliest due first.
+projects-tasks-empty = No tasks yet. Ask a project owner to add one.
+projects-col-task = Task
+projects-col-due = Due
+projects-col-status = Status
+projects-col-overdue = Overdue
+projects-status-todo = To do
+projects-status-doing = Doing
+projects-status-done = Done
+projects-overdue = Overdue

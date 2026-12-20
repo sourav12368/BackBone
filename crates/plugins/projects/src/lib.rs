@@ -4,6 +4,7 @@ use sqlx::PgPool;
 
 pub mod actions;
 pub mod queries;
+pub mod screens;
 #[cfg(test)]
 mod testing;
 
