@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT assignee_id FROM projects_task WHERE id=$1",
+  "query": "SELECT t.assignee_id FROM projects_task t\n             JOIN projects_project p ON p.id = t.project_id\n             WHERE t.id=$1 AND p.company_id=$2 FOR SHARE OF t",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "569074520b071965d842deac152e29d2990920fe2b1cb226703d937e8ef2ea37"
+  "hash": "4c47a2218e215b3e43ab3d32d4a780505de3781ae8b3b214d65c293ecd8ddbeb"
 }

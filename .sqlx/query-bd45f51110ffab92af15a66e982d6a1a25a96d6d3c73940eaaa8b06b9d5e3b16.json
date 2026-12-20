@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT $1::text::date <= current_date + 1 AS \"ok!\"",
+  "query": "SELECT $1::text::date <= (now() AT TIME ZONE timezone)::date AS \"ok!\"\n               FROM company WHERE id=$2",
   "describe": {
     "columns": [
       {
@@ -12,12 +12,13 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Uuid"
       ]
     },
     "nullable": [
       null
     ]
   },
-  "hash": "13058861bc0ec579e5db376cdee0ccd3b00d3606b7eb3337fc9e2b2cec852d7a"
+  "hash": "bd45f51110ffab92af15a66e982d6a1a25a96d6d3c73940eaaa8b06b9d5e3b16"
 }
