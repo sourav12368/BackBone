@@ -9,6 +9,7 @@ pub mod consent;
 mod deactivate;
 pub mod dpia;
 pub mod erase;
+pub mod events;
 pub mod gdpr;
 pub mod groups;
 pub mod install;
@@ -23,6 +24,7 @@ pub mod sessions;
 pub mod view_as;
 pub use deactivate::Deactivate;
 pub use erase::{Erase, SetHold};
+pub use events::{ActionEvent, EventPayload, EventPayloadError, TaskEventPayload, TaskReferenceV1};
 
 pub type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -126,6 +128,23 @@ pub trait Action {
         input: Self::Input,
         tx: &mut Tx<'_>,
     ) -> impl Future<Output = Result<(Self::Output, Vec<Event>), ActionError>> + Send;
+    fn execute_events(
+        access: &Access,
+        input: Self::Input,
+        tx: &mut Tx<'_>,
+    ) -> impl Future<Output = Result<(Self::Output, Vec<ActionEvent>), ActionError>> + Send {
+        let fut = Self::execute(access, input, tx);
+        async move {
+            let (output, events) = fut.await?;
+            Ok((
+                output,
+                events
+                    .into_iter()
+                    .map(|event| ActionEvent::legacy(event.kind, event.subject))
+                    .collect(),
+            ))
+        }
+    }
 }
 
 async fn lock(exclusive: bool, tx: &mut Tx<'_>) -> Result<(), ActionError> {
@@ -199,6 +218,17 @@ async fn access(
 }
 
 impl Access {
+    /// Derive the caller's company from their active, non-erased person record.
+    pub async fn company_id(&self, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+        sqlx::query_scalar!(
+            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+            self.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)
+    }
+
     pub async fn covers(&self, owner: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
         if self.actor == owner || self.scope == Scope::All {
             return Ok(true);
@@ -309,18 +339,59 @@ async fn dispatch<A: Action>(
         return Err(ActionError::Denied);
     }
     actor.scope = requested;
-    let (output, events) = A::execute(&actor, input, &mut tx).await?;
+    let (output, events) = A::execute_events(&actor, input, &mut tx).await?;
     let subject = events.first().map_or(actor.actor, |e| e.subject);
+    let mut actor_company_id = None;
     for event in events {
-        sqlx::query!(
-            "INSERT INTO event (id, created_by, kind, subject) VALUES ($1,$2,$3,$4)",
-            Uuid::now_v7(),
-            actor.actor,
-            event.kind,
-            event.subject
-        )
-        .execute(&mut *tx)
-        .await?;
+        if event.subject.is_nil() {
+            return Err(ActionError::Invalid);
+        }
+        match event.payload {
+            EventPayload::Empty => {
+                if !event.is_legacy_empty() && events::is_task_event_kind(event.kind) {
+                    return Err(ActionError::Invalid);
+                }
+                sqlx::query!(
+                    "INSERT INTO event (id, created_by, kind, subject) VALUES ($1,$2,$3,$4)",
+                    Uuid::now_v7(),
+                    actor.actor,
+                    event.kind,
+                    event.subject
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            EventPayload::Task(_) => {
+                if !events::is_task_event_kind(event.kind) {
+                    return Err(ActionError::Invalid);
+                }
+                let company_id = match actor_company_id {
+                    Some(id) => id,
+                    None => {
+                        let id = actor.company_id(&mut tx).await?;
+                        actor_company_id = Some(id);
+                        id
+                    }
+                };
+                let payload_json = event.payload.to_json_value()?;
+                EventPayload::decode_for_company(
+                    event.kind,
+                    event.subject,
+                    company_id,
+                    &payload_json,
+                )?;
+                sqlx::query!(
+                    "INSERT INTO event (id, created_by, kind, subject, payload) VALUES ($1,$2,$3,$4,$5)",
+                    Uuid::now_v7(),
+                    actor.actor,
+                    event.kind,
+                    event.subject,
+                    payload_json
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
     }
     let metadata = crate::audit::Metadata::references([subject]);
     if system {
