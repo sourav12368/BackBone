@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.group_id, p.id, p.name FROM group_member m\n         JOIN person p ON p.id=m.person_id WHERE p.anonymized_at IS NULL\n         ORDER BY lower(p.name), p.id",
+  "query": "SELECT m.group_id, p.id, p.name FROM group_member m\n         JOIN person p ON p.id=m.person_id\n         WHERE p.company_id=$1 AND p.anonymized_at IS NULL\n         ORDER BY lower(p.name), p.id",
   "describe": {
     "columns": [
       {
@@ -38,7 +38,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -46,5 +48,5 @@
       false
     ]
   },
-  "hash": "45db97fafeb5af7a208203cc858a3c3ab0614adb914876ddb6fa2c6e8d2e3f1d"
+  "hash": "870a70dbda18843149bc5cf6452f620bce35d9044592c22ef0909c914ad57f8f"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT r.id, r.name, r.superadmin,\n            (SELECT count(*) FROM person_role pr WHERE pr.role_id=r.id) AS \"members!\"\n           FROM role r ORDER BY r.superadmin DESC, lower(r.name), r.id",
+  "query": "SELECT r.id, r.name, r.superadmin,\n            (SELECT count(*) FROM person_role pr\n             JOIN person p ON p.id=pr.person_id\n             WHERE pr.role_id=r.id AND p.company_id=$1 AND p.anonymized_at IS NULL) AS \"members!\"\n           FROM role r ORDER BY r.superadmin DESC, lower(r.name), r.id",
   "describe": {
     "columns": [
       {
@@ -44,7 +44,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -53,5 +55,5 @@
       null
     ]
   },
-  "hash": "c4e9a5d8b73b4fdacd59ba6a90385ba6ec10a795621e555264f1ede7bc97a82b"
+  "hash": "31d3c9362c51d1f8d56ec6094d132880560525ab955b74a094b9b3a28e77ca76"
 }

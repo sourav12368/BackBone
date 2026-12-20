@@ -253,9 +253,19 @@ impl Action for Assign {
         if role.superadmin {
             return Err(ActionError::Denied);
         }
+        let actor_company = sqlx::query_scalar!(
+            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+            access.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
         let exists = sqlx::query_scalar!(
-            r#"SELECT EXISTS(SELECT 1 FROM person WHERE id=$1 AND anonymized_at IS NULL) AS "e!""#,
-            input.person
+            r#"SELECT EXISTS(
+                SELECT 1 FROM person WHERE id=$1 AND company_id=$2 AND anonymized_at IS NULL
+            ) AS "e!""#,
+            input.person,
+            actor_company
         )
         .fetch_one(&mut **tx)
         .await?;
@@ -319,10 +329,20 @@ pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<RoleCard>, ActionError> {
     if access.scope != Scope::All {
         return Err(ActionError::Denied);
     }
+    let actor_company = sqlx::query_scalar!(
+        "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        access.actor
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::Denied)?;
     let roles = sqlx::query!(
         r#"SELECT r.id, r.name, r.superadmin,
-            (SELECT count(*) FROM person_role pr WHERE pr.role_id=r.id) AS "members!"
-           FROM role r ORDER BY r.superadmin DESC, lower(r.name), r.id"#
+            (SELECT count(*) FROM person_role pr
+             JOIN person p ON p.id=pr.person_id
+             WHERE pr.role_id=r.id AND p.company_id=$1 AND p.anonymized_at IS NULL) AS "members!"
+           FROM role r ORDER BY r.superadmin DESC, lower(r.name), r.id"#,
+        actor_company
     )
     .fetch_all(&mut *tx)
     .await?;

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT EXISTS(SELECT 1 FROM person WHERE id=$1 AND anonymized_at IS NULL) AS \"e!\"",
+  "query": "SELECT EXISTS(\n                SELECT 1 FROM person WHERE id=$1 AND company_id=$2 AND anonymized_at IS NULL\n            ) AS \"e!\"",
   "describe": {
     "columns": [
       {
@@ -12,6 +12,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -19,5 +20,5 @@
       null
     ]
   },
-  "hash": "f3c07f2a0cd3b441a4431d04e36a3a78515d0731d6e72d1039bf89cc701c5afd"
+  "hash": "cf09db78f53e7d2dd07b05e5fcb1d3b189bddf7cad2ef3eeac04ab6ae32a6d1f"
 }
