@@ -149,5 +149,36 @@ BEGIN
     END IF;
 END
 $$;
+
+-- My Work duties: the table exists only once the my_work migrations have run, so grant
+-- on first sight and on every later run. Rows are never deleted by the app, and the
+-- server sets created_at, so neither is granted.
+DO $$
+BEGIN
+    IF to_regclass('public.my_work_duty') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON my_work_duty FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, created_at, updated_at) ON my_work_duty TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on) ON my_work_duty TO app';
+        EXECUTE 'GRANT UPDATE (assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, updated_at) ON my_work_duty TO app';
+    END IF;
+END
+$$;
+
+-- DPIA register: same shape as the breach register. The app never chooses the
+-- server timestamps, updates only editable columns and appends revisions.
+GRANT SELECT ON dpia_record, dpia_record_read TO app;
+GRANT INSERT (
+    id, created_by, company_id, activity_id, title, triggers_considered, triggers_present,
+    screening_outcome, screening_rationale, purpose, necessity_proportionality, data_flows,
+    risks_to_individuals, mitigations, residual_risk, dpo_consulted, dpo_advice, decision,
+    decision_rationale, approved_by, approved_at, owner_id, review_due_on, status
+) ON dpia_record TO app;
+GRANT UPDATE (
+    activity_id, title, triggers_considered, triggers_present, screening_outcome,
+    screening_rationale, purpose, necessity_proportionality, data_flows,
+    risks_to_individuals, mitigations, residual_risk, dpo_consulted, dpo_advice, decision,
+    decision_rationale, approved_by, approved_at, owner_id, review_due_on, status, updated_at
+) ON dpia_record TO app;
+GRANT SELECT, INSERT ON dpia_record_revision TO app;
 SQL
 )

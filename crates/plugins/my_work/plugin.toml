@@ -18,5 +18,5 @@ section = "plugin-my-work"
 icon = "my_work"
 
 [events]
-publishes = ["task.completed","task.overdue"]
+publishes = ["task.completed","task.overdue","duty.changed"]
 listens = []
