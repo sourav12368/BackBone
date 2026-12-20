@@ -200,6 +200,8 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         ),
         post("/gdpr/consent/withdraw", None, vec![ORIGIN], "purpose=a"),
         get("/api/plugins", None),
+        get("/menu", None),
+        get("/app/leads", None),
         get("/gdpr/export", None),
         get("/gdpr/processing-register.csv", None),
     ];
@@ -320,4 +322,103 @@ async fn reset_requests_are_throttled_per_address_without_changing_the_response(
             .await
             .unwrap();
     assert_eq!(issued, 8);
+}
+
+async fn body_text(app: &Router, path: &str, cookie: Option<&str>) -> (StatusCode, String) {
+    let mut request = Request::get(path).header(header::ACCEPT, "text/html");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn the_signed_in_frame_needs_a_live_session(pool: PgPool) {
+    let app = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&app, &owner, None).await;
+
+    // A live session with no plugins switched on still gets the frame, with no plugin links.
+    for path in ["/menu", "/settings/region", "/gdpr/consent"] {
+        let (status, body) = body_text(&app, path, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("/sign-out"), "{path} has no frame");
+        assert!(!body.contains(r#"href="/app/"#), "{path} links a plugin");
+    }
+    let (status, _) = body_text(&app, "/app/my_work", Some(&cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a plugin that is off has no page"
+    );
+
+    // An expired session gets the sign-in page, not the frame.
+    sqlx::query("UPDATE session SET expires_at = clock_timestamp() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for path in ["/menu", "/app/my_work", "/settings/region", "/gdpr/consent"] {
+        let (status, body) = body_text(&app, path, Some(&cookie)).await;
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "expired {path}: {status}"
+        );
+        assert!(
+            !body.contains("/sign-out"),
+            "expired {path} shows the frame"
+        );
+    }
+
+    // So does a revoked one. A code cannot be reused, so revive the same session first.
+    sqlx::query("UPDATE session SET expires_at = clock_timestamp() + interval '1 hour'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = body_text(&app, "/menu", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query("DELETE FROM session")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for path in ["/menu", "/app/my_work"] {
+        let (status, body) = body_text(&app, path, Some(&cookie)).await;
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "revoked {path}: {status}"
+        );
+        assert!(
+            !body.contains("/sign-out"),
+            "revoked {path} shows the frame"
+        );
+    }
+    let (status, _) = body_text(&app, "/menu", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A storage fault while reading the menu must never fall back to a signed-in frame:
+/// the person gets the retry page instead of a menu that says they have no tools.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_menu_storage_fault_shows_the_retry_page(pool: PgPool) {
+    let app = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&app, &owner, None).await;
+
+    sqlx::raw_sql("ALTER TABLE session RENAME TO session_unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = body_text(&app, "/menu", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("Try again in a moment"));
+    assert!(!body.contains("/sign-out"), "storage fault shows the frame");
+    assert!(!body.contains(r#"href="/menu""#));
 }
