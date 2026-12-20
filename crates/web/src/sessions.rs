@@ -26,8 +26,9 @@ use std::{
 use zeroize::Zeroizing;
 
 const COOKIE: &str = "__Host-session";
+const THEME_COOKIE: &str = "__Host-theme";
 mod screens;
-mod shell;
+pub mod shell;
 
 struct Auth {
     kit: Arc<backbone_core::brand::Kit>,
@@ -148,6 +149,7 @@ pub(crate) fn build(
         .route("/app/{id}", get(screens::plugin_home))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))
+        .route("/theme", post(switch_theme))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192));
     let brand_routes = Router::new()
@@ -346,7 +348,7 @@ async fn sign_in(
     Ok(cookie(&token, 28800))
 }
 
-fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, StatusCode> {
     let mut found = None;
     for raw in headers.get_all(header::COOKIE) {
         for part in raw
@@ -354,14 +356,83 @@ fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
             .map_err(|_| StatusCode::BAD_REQUEST)?
             .split(';')
         {
-            if let Some((COOKIE, value)) = part.trim().split_once('=')
+            if let Some((cookie_name, value)) = part.trim().split_once('=')
+                && cookie_name == name
                 && found.replace(value).is_some()
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
         }
     }
-    found.ok_or(StatusCode::UNAUTHORIZED)
+    Ok(found)
+}
+
+fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    cookie_value(headers, COOKIE)?.ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub(super) fn theme_cookie(headers: &HeaderMap) -> Option<shell::Theme> {
+    cookie_value(headers, THEME_COOKIE)
+        .ok()
+        .flatten()
+        .and_then(shell::Theme::from_value)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeForm {
+    theme: String,
+    next: Option<String>,
+}
+
+fn safe_return_path(next: Option<&str>) -> &str {
+    match next {
+        Some(path)
+            if path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.contains('\\')
+                && path.len() <= 128
+                && !path
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) =>
+        {
+            path
+        }
+        _ => "/menu",
+    }
+}
+
+async fn switch_theme(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<ThemeForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let hash = session_hash(&headers)?;
+    plugins::menu(&Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    })
+    .await
+    .map_err(failure)?;
+    let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let theme = shell::Theme::from_value(&input.theme).ok_or(StatusCode::BAD_REQUEST)?;
+    let target = safe_return_path(input.next.as_deref());
+    let cookie = HeaderValue::from_str(&format!(
+        "{THEME_COOKIE}={}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
+        theme.as_str()
+    ))
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let location = HeaderValue::from_str(target).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::LOCATION, location),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response())
 }
 
 async fn sign_out(

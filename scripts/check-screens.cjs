@@ -4,6 +4,30 @@ const axe = require('axe-core');
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 
+async function checkAxeAndOverflow(page, route, width) {
+  await page.setViewportSize({width, height: 850});
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${route} @ ${width}px overflowed`);
+  await page.evaluate(axe.source);
+  const issues = await page.evaluate(async () => (await axe.run()).violations
+    .filter(v => ['serious', 'critical'].includes(v.impact))
+    .map(v => [v.id, v.nodes.map(n => [n.target, n.failureSummary])]));
+  assert.deepEqual(issues, [], `${route} @ ${width}px axe violations: ${JSON.stringify(issues)}`);
+}
+
+async function assertToastClear(page, selector, expectedLive) {
+  const toast = page.locator(selector);
+  await toast.waitFor({timeout: 10000});
+  assert.equal(await toast.getAttribute('aria-live'), expectedLive);
+  assert.equal(await toast.getAttribute('aria-atomic'), 'true');
+  const overlapsHeader = await page.evaluate((sel) => {
+    const t = document.querySelector(sel)?.getBoundingClientRect();
+    const h = document.querySelector('header')?.getBoundingClientRect();
+    if (!t || !h) return false;
+    return !(t.bottom <= h.top || t.top >= h.bottom || t.right <= h.left || t.left >= h.right);
+  }, selector);
+  assert.equal(overlapsHeader, false, `${selector} overlaps sticky header`);
+}
+
 async function check() {
   assert.equal(process.env.GITHUB_ACTIONS, 'true');
   const token = fs.readFileSync(0, 'utf8').trim().split('=')[1];
@@ -26,14 +50,8 @@ async function check() {
       assert.equal(response.status(), 200);
       assert.equal(await page.locator('h1').count(), 1);
       assert.equal(await page.evaluate(() => document.styleSheets.length), 2);
-      await page.evaluate(axe.source);
       for (const width of [360, 768, 1280]) {
-        await page.setViewportSize({width, height: 850});
-        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-        const issues = await page.evaluate(async () => (await axe.run()).violations
-          .filter(v => ['serious','critical'].includes(v.impact))
-          .map(v => [v.id, v.nodes.map(n => [n.target,n.failureSummary])]));
-        assert.deepEqual(issues, []);
+        await checkAxeAndOverflow(page, route, width);
         console.log(route, width, 'layout and axe passed');
       }
     }
@@ -42,7 +60,8 @@ async function check() {
     await page.locator('[name=timezone]').selectOption('Europe/Paris');
     await page.locator('[name=week_start]').selectOption('7');
     await page.locator('form[action="/settings/region"] button').click();
-    await page.getByRole('status').waitFor({timeout: 10000});
+    await assertToastClear(page, '[role="status"]', 'polite');
+    await checkAxeAndOverflow(page, '/settings/region#toast', 360);
     await page.goto(origin + '/settings/region');
     assert.equal(await page.locator('[name=currency]').inputValue(), 'EUR');
     assert.equal(await page.locator('[name=timezone]').inputValue(), 'Europe/Paris');
@@ -53,35 +72,103 @@ async function check() {
     await page.locator('form[action="/admin/people/invite"] [name=name]').fill('Smoke Staff');
     await page.locator('form[action="/admin/people/invite"] [name=email]').fill(inviteEmail);
     await page.locator('form[action="/admin/people/invite"] button').click();
-    await page.getByRole('status').waitFor({timeout: 10000});
+    await assertToastClear(page, '[role="status"]', 'polite');
     assert((await page.locator('main').innerText()).includes(inviteEmail));
-    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await page.evaluate(axe.source);
-    assert.deepEqual(await page.evaluate(async () => (await axe.run()).violations
-      .filter(v => ['serious','critical'].includes(v.impact)).map(v => v.id)), []);
+    await checkAxeAndOverflow(page, '/admin/people#invited', 360);
     await page.locator('form[action="/admin/people/invite"] [name=name]').fill('Smoke Staff');
     await page.locator('form[action="/admin/people/invite"] [name=email]').fill(inviteEmail);
     await page.locator('form[action="/admin/people/invite"] button').click();
-    await page.getByRole('alert').waitFor({timeout: 10000});
+    await assertToastClear(page, '[role="alert"]', 'assertive');
+    await checkAxeAndOverflow(page, '/admin/people#alert', 360);
     const invitedCard = page.locator('li', {hasText: inviteEmail});
     await invitedCard.locator('details summary', {hasText: 'Deactivate'}).click();
     await invitedCard.locator('input[name=confirm]').check();
     await invitedCard.locator('form[action$="/deactivate"] button').click();
-    await page.getByRole('status').waitFor({timeout: 10000});
+    await assertToastClear(page, '[role="status"]', 'polite');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    // The signed-in frame: full menu page, no overflow, reachable navigation, no serious axe issues.
+
+    // Enabled plugin metadata drives navigation across desktop and mobile shell frames.
+    const disabledResp = await page.goto(origin + '/app/my_work');
+    assert.equal(disabledResp.status(), 404);
+    await page.goto(origin + '/menu');
+    assert.equal(await page.locator('a[href="/app/my_work"]').count(), 0);
+    const enableResp = await page.request.post(origin + '/api/plugins', {
+      headers: {Origin: origin},
+      form: {plugin: 'my_work', enabled: 'true'},
+    });
+    assert.equal(enableResp.status(), 204);
+    const pluginListResp = await page.request.get(origin + '/api/plugins');
+    assert.equal(pluginListResp.status(), 200);
+    assert.deepEqual(await pluginListResp.json(), ['my_work']);
+
     for (const width of [360, 768, 1280]) {
-      await page.setViewportSize({width, height: 850});
       await page.goto(origin + '/menu');
+      await checkAxeAndOverflow(page, '/menu', width);
       assert.equal(await page.locator('h1').count(), 1);
-      assert((await page.locator('nav:visible').count()) >= 1);
-      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      await page.evaluate(axe.source);
-      const issues = await page.evaluate(async () => (await axe.run()).violations
-        .filter(v => ['serious','critical'].includes(v.impact)).map(v => v.id));
-      assert.deepEqual(issues, []);
-      console.log('/menu', width, 'frame, layout and axe passed');
+      assert((await page.locator('nav:visible a[href="/app/my_work"]').count()) >= 1);
+      if (width < 1024) {
+        assert.equal(await page.locator('nav[aria-label="Quick links"]:visible').count(), 1);
+        assert.equal(await page.locator('nav[aria-label="Main menu"]:visible').count(), 0);
+      } else {
+        assert.equal(await page.locator('nav[aria-label="Main menu"]:visible').count(), 1);
+        assert.equal(await page.locator('nav[aria-label="Quick links"]:visible').count(), 0);
+      }
+      const pluginResp = await page.goto(origin + '/app/my_work');
+      assert.equal(pluginResp.status(), 200);
+      assert((await page.locator('main').innerText()).includes('Nothing here yet'));
+      assert((await page.locator('nav:visible a[href="/app/my_work"][aria-current="page"]').count()) >= 1);
+      await checkAxeAndOverflow(page, '/app/my_work', width);
+      console.log('/menu and /app/my_work', width, 'plugin nav, layout and axe passed');
     }
+
+    // Accessible mobile navigation & keyboard traversal at 360 px.
+    await page.setViewportSize({width: 360, height: 850});
+    await page.goto(origin + '/menu');
+    const mobileTapMin = await page.evaluate(() =>
+      Math.min(...Array.from(document.querySelectorAll('nav[aria-label="Quick links"] a'))
+        .map(a => a.getBoundingClientRect().height)));
+    assert(mobileTapMin >= 44, `mobile tap target too small: ${mobileTapMin}`);
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('href')), '#main');
+    await page.keyboard.press('Enter');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'main');
+
+    // Light and dark themes (prefers-color-scheme and explicit shell toggle) maintain contrast.
+    const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    await page.emulateMedia({colorScheme: 'dark'});
+    await page.reload();
+    const systemDarkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    assert.notEqual(systemDarkBg, lightBg);
+    await checkAxeAndOverflow(page, '/menu#system-dark', 360);
+    await page.emulateMedia({colorScheme: 'light'});
+    await page.reload();
+
+    await Promise.all([
+      page.waitForNavigation(),
+      page.locator('form[action="/theme"] button').click(),
+    ]);
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), systemDarkBg);
+    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/app/my_work']) {
+      await page.goto(origin + themedRoute);
+      assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+      for (const width of [360, 1280]) {
+        await checkAxeAndOverflow(page, `${themedRoute}#dark`, width);
+      }
+    }
+    await Promise.all([
+      page.waitForNavigation(),
+      page.locator('form[action="/theme"] button').click(),
+    ]);
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), lightBg);
+
+    const disableResp = await page.request.post(origin + '/api/plugins', {
+      headers: {Origin: origin},
+      form: {plugin: 'my_work', enabled: 'false'},
+    });
+    assert.equal(disableResp.status(), 204);
+    assert.equal((await page.goto(origin + '/app/my_work')).status(), 404);
   } finally {
     await browser.close();
   }

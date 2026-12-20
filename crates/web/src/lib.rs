@@ -6,6 +6,7 @@ mod sessions;
 use axum::body::Bytes;
 use axum::http::header;
 use backbone_core::brand::Kit;
+pub use sessions::shell;
 use std::sync::Arc;
 
 pub fn load_kit() -> Result<Kit, &'static str> {

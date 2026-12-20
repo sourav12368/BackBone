@@ -135,11 +135,51 @@ pub fn validate_default_accent(colour: &str) -> Result<String> {
 }
 
 fn luminance(value: &str) -> Result<f64> {
+    Ok(rgb_luminance(parse_rgb(value)?))
+}
+
+fn validate_contrast(values: &BTreeMap<String, f64>) -> Result<()> {
+    let check = |a: &str, b: &str, min: f64| -> Result<()> {
+        let (x, y) = (values[a], values[b]);
+        if (x.max(y) + 0.05) / (x.min(y) + 0.05) < min {
+            return Err("brand-contrast");
+        }
+        Ok(())
+    };
+    let bases = ["base-100", "base-200", "base-300"];
+    let controls = [
+        "primary",
+        "secondary",
+        "accent",
+        "neutral",
+        "info",
+        "success",
+        "warning",
+        "error",
+    ];
+    for base in bases {
+        check(base, "base-content", 4.5)?;
+        for control in controls {
+            check(base, control, 3.0)?;
+        }
+    }
+    for name in controls {
+        check(name, &format!("{name}-content"), 4.5)?;
+    }
+    Ok(())
+}
+
+fn parse_rgb(value: &str) -> Result<[u8; 3]> {
     let rgb =
         hex::decode(value.strip_prefix('#').ok_or("brand-colour")?).map_err(|_| "brand-colour")?;
-    if rgb.len() != 3 {
-        return Err("brand-colour");
-    }
+    rgb.try_into().map_err(|_| "brand-colour")
+}
+
+fn format_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+fn rgb_luminance(rgb: [u8; 3]) -> f64 {
     let linear = |byte: u8| {
         let v = f64::from(byte) / 255.0;
         if v <= 0.04045 {
@@ -148,20 +188,119 @@ fn luminance(value: &str) -> Result<f64> {
             ((v + 0.055) / 1.055).powf(2.4)
         }
     };
-    Ok(linear(rgb[0]) * 0.2126 + linear(rgb[1]) * 0.7152 + linear(rgb[2]) * 0.0722)
+    linear(rgb[0]) * 0.2126 + linear(rgb[1]) * 0.7152 + linear(rgb[2]) * 0.0722
 }
 
-fn theme(tokens: BTreeMap<String, String>, font: &str) -> Result<String> {
-    if !matches!(font, "system-ui" | "sans-serif" | "serif" | "monospace") {
-        return Err("brand-font");
+fn scale_rgb(rgb: [u8; 3], factor: f64) -> [u8; 3] {
+    let ch = |byte: u8| (f64::from(byte) * factor).round().clamp(0.0, 255.0) as u8;
+    [ch(rgb[0]), ch(rgb[1]), ch(rgb[2])]
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
+    let ch = |x: u8, y: u8| {
+        (f64::from(x) + (f64::from(y) - f64::from(x)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [ch(a[0], b[0]), ch(a[1], b[1]), ch(a[2], b[2])]
+}
+
+/// Derive a dark-theme palette purely from the active kit's validated tokens so both light
+/// and dark modes preserve the brand palette and pass WCAG AA text (4.5:1) and control (3:1) checks.
+fn dark_tokens(light: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let base_100 = parse_rgb(light.get("base-100").ok_or("brand-colour")?)?;
+    let base_200 = parse_rgb(light.get("base-200").ok_or("brand-colour")?)?;
+    let base_content = parse_rgb(light.get("base-content").ok_or("brand-colour")?)?;
+
+    let (ink, paper, paper_subtle) = if rgb_luminance(base_100) >= rgb_luminance(base_content) {
+        (base_content, base_100, base_200)
+    } else {
+        (base_100, base_content, base_content)
+    };
+
+    let dark_base_100 = if rgb_luminance(ink) <= 0.020 {
+        ink
+    } else {
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            if rgb_luminance(scale_rgb(ink, mid)) <= 0.020 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        scale_rgb(ink, lo)
+    };
+    let dark_base_200 = scale_rgb(dark_base_100, 0.72);
+    let dark_base_300 = {
+        let candidate = mix_rgb(dark_base_100, paper, 0.07);
+        if rgb_luminance(candidate) <= 0.032 {
+            candidate
+        } else {
+            let mut lo = 0.0_f64;
+            let mut hi = 0.07_f64;
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if rgb_luminance(mix_rgb(dark_base_100, paper, mid)) <= 0.032 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            mix_rgb(dark_base_100, paper, lo)
+        }
+    };
+    let surface_lum = rgb_luminance(dark_base_300);
+    let dark_base_content = if contrast_ratio(rgb_luminance(paper_subtle), surface_lum) >= 4.5 {
+        paper_subtle
+    } else {
+        paper
+    };
+    let dark_control_content = scale_rgb(dark_base_100, 0.60);
+    let content_lum = rgb_luminance(dark_control_content);
+
+    let mut dark = BTreeMap::new();
+    dark.insert("base-100".to_owned(), format_rgb(dark_base_100));
+    dark.insert("base-200".to_owned(), format_rgb(dark_base_200));
+    dark.insert("base-300".to_owned(), format_rgb(dark_base_300));
+    dark.insert("base-content".to_owned(), format_rgb(dark_base_content));
+
+    for name in [
+        "primary",
+        "secondary",
+        "accent",
+        "neutral",
+        "info",
+        "success",
+        "warning",
+        "error",
+    ] {
+        let rgb = parse_rgb(light.get(name).ok_or("brand-colour")?)?;
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            let lum = rgb_luminance(mix_rgb(rgb, paper, mid));
+            if contrast_ratio(lum, surface_lum) >= 4.5 && contrast_ratio(lum, content_lum) >= 4.5 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        dark.insert(name.to_owned(), format_rgb(mix_rgb(rgb, paper, hi)));
+        dark.insert(format!("{name}-content"), format_rgb(dark_control_content));
     }
-    let mut css =
-        format!(":root{{color-scheme:light;--font-sans:{font};font-family:var(--font-sans);");
+    Ok(dark)
+}
+
+fn collect_token_css(tokens: &BTreeMap<String, String>, out: &mut String) -> Result<()> {
     let mut values = BTreeMap::new();
     let mut add = |name: &str| -> Result<()> {
         let colour = tokens.get(name).ok_or("brand-colour")?;
         values.insert(name.to_string(), luminance(colour)?);
-        css.push_str(&format!("--color-{name}:{colour};"));
+        out.push_str(&format!("--color-{name}:{colour};"));
         Ok(())
     };
     let bases = ["base-100", "base-200", "base-300"];
@@ -186,23 +325,25 @@ fn theme(tokens: BTreeMap<String, String>, font: &str) -> Result<String> {
     if values.len() != tokens.len() {
         return Err("brand-colour");
     }
-    let check = |a: &str, b: &str, min: f64| -> Result<()> {
-        let (x, y) = (values[a], values[b]);
-        if (x.max(y) + 0.05) / (x.min(y) + 0.05) < min {
-            return Err("brand-contrast");
-        }
-        Ok(())
-    };
-    for base in bases {
-        check(base, "base-content", 4.5)?;
-        for control in controls {
-            check(base, control, 3.0)?;
-        }
+    validate_contrast(&values)
+}
+
+fn theme(tokens: BTreeMap<String, String>, font: &str) -> Result<String> {
+    if !matches!(font, "system-ui" | "sans-serif" | "serif" | "monospace") {
+        return Err("brand-font");
     }
-    for name in controls {
-        check(name, &format!("{name}-content"), 4.5)?;
-    }
+    let mut css =
+        format!(":root{{color-scheme:light;--font-sans:{font};font-family:var(--font-sans);");
+    collect_token_css(&tokens, &mut css)?;
     css.push_str("--radius-selector:0.5rem;--radius-field:0.5rem;--radius-box:1rem;--size-selector:0.25rem;--size-field:0.25rem;--border:1px;--depth:0;--noise:0;}");
+    css.push_str(":root[data-theme=\"light\"]{color-scheme:light;}");
+
+    let dark = dark_tokens(&tokens)?;
+    let mut dark_vars = String::new();
+    collect_token_css(&dark, &mut dark_vars)?;
+    css.push_str(&format!(
+        "@media (prefers-color-scheme:dark){{:root:not([data-theme=\"light\"]){{color-scheme:dark;{dark_vars}}}}}:root[data-theme=\"dark\"]{{color-scheme:dark;{dark_vars}}}"
+    ));
     Ok(css)
 }
 
@@ -369,11 +510,37 @@ mod tests {
             toml::from_str(include_str!("../../../brand/default/tokens.toml")).unwrap();
         let css = theme(tokens.clone(), "system-ui").unwrap();
         assert!(css.contains("--color-primary:"));
+        assert!(css.contains("@media (prefers-color-scheme:dark)"));
+        assert!(css.contains(":root[data-theme=\"dark\"]"));
+        assert!(css.contains(":root[data-theme=\"light\"]"));
+        let dark = dark_tokens(&tokens).unwrap();
+        assert_ne!(dark["base-100"], tokens["base-100"]);
+        assert_ne!(dark["primary"], tokens["primary"]);
         assert_eq!(theme(tokens.clone(), "url(remote)"), Err("brand-font"));
         tokens.insert("primary".into(), tokens["base-100"].clone());
         assert_eq!(theme(tokens.clone(), "system-ui"), Err("brand-contrast"));
         tokens.insert("primary".into(), "#000000;}body{".into());
         assert_eq!(theme(tokens, "system-ui"), Err("brand-colour"));
+    }
+
+    #[test]
+    fn dark_theme_tokens_meet_contrast_with_default_and_custom_accents() {
+        let tokens: BTreeMap<String, String> =
+            toml::from_str(include_str!("../../../brand/default/tokens.toml")).unwrap();
+        for accent in ["#005b50", "#1d4ed8", "#aa3c12", "#6b21a8"] {
+            let mut updated = tokens.clone();
+            updated.insert("primary".to_owned(), accent.to_owned());
+            let css = theme(updated.clone(), "system-ui").unwrap();
+            assert!(css.contains(&format!("--color-primary:{accent};")));
+            let dark = dark_tokens(&updated).unwrap();
+            let mut dark_values = BTreeMap::new();
+            for (k, v) in &dark {
+                dark_values.insert(k.clone(), luminance(v).unwrap());
+            }
+            validate_contrast(&dark_values).unwrap();
+            assert!(contrast_ratio(dark_values["primary"], dark_values["base-300"],) >= 4.5);
+            assert!(contrast_ratio(dark_values["primary"], dark_values["primary-content"],) >= 4.5);
+        }
     }
 
     #[test]
@@ -447,5 +614,88 @@ mod tests {
                 .unwrap()
                 .contains("--color-primary:#1d4ed8;")
         );
+    }
+
+    #[test]
+    fn dark_theme_derives_surfaces_and_foregrounds_from_a_second_synthetic_kit() {
+        let default_tokens: BTreeMap<String, String> =
+            toml::from_str(include_str!("../../../brand/default/tokens.toml")).unwrap();
+        let default_dark = dark_tokens(&default_tokens).unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("backbone-synthetic-kit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let kit_dir = dir.join("plum");
+        fs::create_dir_all(&kit_dir).unwrap();
+        fs::write(
+            dir.join("vendor.toml"),
+            "name = \"Vendor\"\ntagline = \"Tagline\"\nwebsite = \"\"\n",
+        )
+        .unwrap();
+        fs::write(
+            kit_dir.join("brand.toml"),
+            "name = \"Plum Co\"\nfont = \"serif\"\n",
+        )
+        .unwrap();
+        fs::write(kit_dir.join("voice.toml"), "[labels]\n").unwrap();
+        let synthetic_tokens = r##"
+base-100 = "#fcf8f2"
+base-200 = "#f2ebe0"
+base-300 = "#e4d9c8"
+base-content = "#241621"
+primary = "#6d1b4b"
+primary-content = "#fffaf5"
+secondary = "#3c3056"
+secondary-content = "#fffaf5"
+accent = "#9a3412"
+accent-content = "#fffaf5"
+neutral = "#241621"
+neutral-content = "#fffaf5"
+info = "#1e4b7a"
+info-content = "#fffaf5"
+success = "#165c3a"
+success-content = "#fffaf5"
+warning = "#7c4700"
+warning-content = "#fffaf5"
+error = "#9e1c2e"
+error-content = "#fffaf5"
+"##;
+        fs::write(kit_dir.join("tokens.toml"), synthetic_tokens).unwrap();
+
+        let kit = Kit::load(&dir, "plum", include_str!("../../web/locales/en-GB.ftl")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let plum_tokens: BTreeMap<String, String> = toml::from_str(synthetic_tokens).unwrap();
+        let plum_dark = dark_tokens(&plum_tokens).unwrap();
+
+        // Dark surfaces, foregrounds and control text come from the active kit, not fixed defaults.
+        for key in [
+            "base-100",
+            "base-200",
+            "base-300",
+            "base-content",
+            "primary",
+            "primary-content",
+            "neutral",
+            "neutral-content",
+        ] {
+            assert_ne!(
+                plum_dark[key], default_dark[key],
+                "{key} must derive from active kit tokens"
+            );
+        }
+        assert_eq!(plum_dark["base-100"], "#241621");
+        assert_eq!(plum_dark["base-content"], "#f2ebe0");
+
+        let mut dark_values = BTreeMap::new();
+        for (k, v) in &plum_dark {
+            dark_values.insert(k.clone(), luminance(v).unwrap());
+        }
+        validate_contrast(&dark_values).unwrap();
+
+        let overridden_css = kit.theme_css(Some("#1e4b7a")).unwrap();
+        assert!(overridden_css.contains("--color-primary:#1e4b7a;"));
+        assert!(overridden_css.contains("--color-base-100:#241621;"));
+        assert!(overridden_css.contains("--color-base-content:#f2ebe0;"));
     }
 }
