@@ -81,6 +81,8 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | --- | --- | --- | --- |
 | `projects.project_save` | `projects.edit` | Create or edit a project with dates and members. The caller owns a new project. Every member and the project owner must be inside the caller's scope (own, team, all). Members replace the old list | `project.created`, `project.updated` |
 | `projects.task_save` | `projects.edit` | Create or edit a dated task on a project and give it to one of the project's members. The caller must be a member or cover the owner, and cover the assignee | `task.created`, `task.updated` |
+| `projects.checklist_add` | `projects.edit` | Add a checklist item to a task. The caller must be a member of the project or cover its owner | `checklist.changed` |
+| `projects.checklist_complete` | `projects.edit` | Tick a checklist item off, or put it back. Same access as adding | `checklist.changed` |
 | `projects.time_log` | assignee | Log time on a task | `time.logged` |
 
 ## leads

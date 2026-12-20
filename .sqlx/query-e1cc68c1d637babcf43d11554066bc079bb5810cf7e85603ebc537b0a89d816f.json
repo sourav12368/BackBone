@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE projects_checklist_item\n             SET done_at = CASE WHEN $1 THEN now() END,\n                 done_by = CASE WHEN $1 THEN $2::uuid END,\n                 updated_at = now()\n             WHERE id=$3 RETURNING task_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "projects_checklist_item",
+            "name": "task_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e1cc68c1d637babcf43d11554066bc079bb5810cf7e85603ebc537b0a89d816f"
+}
