@@ -296,10 +296,22 @@ impl Action for SetHold {
         if access.scope != Scope::All || input.target == access.actor {
             return Err(ActionError::Denied);
         }
+        let actor_company = sqlx::query_scalar::<_, Uuid>(
+            "SELECT company_id FROM person
+             WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        )
+        .bind(access.actor)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
         let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM person WHERE id=$1 AND anonymized_at IS NULL)",
+            "SELECT EXISTS (
+                SELECT 1 FROM person
+                WHERE id=$1 AND company_id=$2 AND anonymized_at IS NULL
+            )",
         )
         .bind(input.target)
+        .bind(actor_company)
         .fetch_one(&mut **tx)
         .await?;
         if !exists {

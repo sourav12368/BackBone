@@ -5086,3 +5086,324 @@ async fn confirmed_removal_respects_safeguards_and_preserves_history(pool: PgPoo
     assert_eq!(leaked_audit, 0);
     assert_eq!(erasure_reason, "Staff member requested erasure");
 }
+
+async fn foreign_person_in_other_company(pool: &PgPool) -> (Uuid, Uuid) {
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let foreign_person = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Other Co','UTC','GBP',1,'GB')",
+    )
+    .bind(other_company)
+    .bind(ACTOR)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$3,'Foreign Person','foreign@example.invalid','active')",
+    )
+    .bind(foreign_person)
+    .bind(other_company)
+    .bind(ACTOR)
+    .execute(pool)
+    .await
+    .unwrap();
+    (other_company, foreign_person)
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_scope_assign_and_member_counts_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    let staff = run::<roles::Save>(
+        &app_ctx,
+        role_input(None, "Staff", &[("leads.view", roles::Level::Own)]),
+    )
+    .await
+    .unwrap();
+
+    // Seed an existing foreign assignment so unassign and list counts are also exercised.
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .bind(staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before_counts = counts(&pool).await;
+    let before_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_role WHERE role_id=$1")
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Foreign targets are refused for both assign and unassign without writes, events, or audits.
+    for assigned in [true, false] {
+        assert_eq!(
+            run::<roles::Assign>(
+                &app_ctx,
+                roles::AssignInput {
+                    person: foreign,
+                    role: staff,
+                    assigned,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    assert_eq!(counts(&pool).await, before_counts);
+    let after_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_role WHERE role_id=$1")
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_members, before_members);
+
+    // Same-company assignment succeeds and only same-company members are counted.
+    run::<roles::Assign>(
+        &app_ctx,
+        roles::AssignInput {
+            person: TARGET,
+            role: staff,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let cards = roles::list(&app_ctx).await.unwrap();
+    assert_eq!(cards.iter().find(|c| c.id == staff).unwrap().members, 1);
+
+    run::<roles::Assign>(
+        &app_ctx,
+        roles::AssignInput {
+            person: TARGET,
+            role: staff,
+            assigned: false,
+        },
+    )
+    .await
+    .unwrap();
+    let cards = roles::list(&app_ctx).await.unwrap();
+    assert_eq!(cards.iter().find(|c| c.id == staff).unwrap().members, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn groups_scope_membership_and_member_list_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    let ops = make_group(&app_ctx, "Ops").await;
+    sqlx::query(
+        "INSERT INTO group_member (id,created_by,group_id,person_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(ops)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before_counts = counts(&pool).await;
+    let before_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM group_member WHERE group_id=$1")
+            .bind(ops)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Foreign targets are refused for both add and remove without writes, events, or audits.
+    for member in [true, false] {
+        assert_eq!(
+            run::<groups::SetMember>(
+                &app_ctx,
+                groups::MemberInput {
+                    group: ops,
+                    person: foreign,
+                    member,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    assert_eq!(counts(&pool).await, before_counts);
+    let after_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM group_member WHERE group_id=$1")
+            .bind(ops)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_members, before_members);
+
+    // Same-company membership succeeds and list excludes foreign members while keeping the group.
+    run::<groups::SetMember>(
+        &app_ctx,
+        groups::MemberInput {
+            group: ops,
+            person: TARGET,
+            member: true,
+        },
+    )
+    .await
+    .unwrap();
+    let rows = groups::list(&app_ctx).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let member_ids: Vec<Uuid> = rows[0].members.iter().map(|m| m.id).collect();
+    assert_eq!(member_ids, vec![TARGET]);
+
+    run::<groups::SetMember>(
+        &app_ctx,
+        groups::MemberInput {
+            group: ops,
+            person: TARGET,
+            member: false,
+        },
+    )
+    .await
+    .unwrap();
+    let rows = groups::list(&app_ctx).await.unwrap();
+    assert!(rows[0].members.is_empty());
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_scopes_targets_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    let before_counts = counts(&pool).await;
+    assert_eq!(
+        view_as::preview(&app_ctx, foreign).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before_counts);
+
+    let same = view_as::preview(&app_ctx, TARGET).await.unwrap();
+    assert_eq!(same.person, TARGET);
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='person.viewed_as' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.view_as' AND subject=$1)",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn set_hold_scopes_targets_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    // Seed a foreign hold directly so cross-company release is also tested.
+    sqlx::query(
+        "INSERT INTO person_hold (id,created_by,person_id,held,reason)
+         VALUES (gen_random_uuid(),$1,$2,true,'Existing foreign hold')",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before_counts = counts(&pool).await;
+    let before_holds: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_hold WHERE person_id=$1")
+            .bind(foreign)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    for hold in [true, false] {
+        assert_eq!(
+            erase::set_hold(
+                &app_ctx,
+                erase::HoldInput {
+                    target: foreign,
+                    hold,
+                    reason: "Cross-company attempt".to_owned(),
+                },
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+    }
+    assert_eq!(counts(&pool).await, before_counts);
+    let after_holds: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_hold WHERE person_id=$1")
+            .bind(foreign)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_holds, before_holds);
+
+    // Same-company hold and release succeed and are audited.
+    erase::set_hold(
+        &app_ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: true,
+            reason: "Same-company hold".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    erase::set_hold(
+        &app_ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: false,
+            reason: "Same-company release".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let (holds, events, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM person_hold WHERE person_id=$1),
+                (SELECT count(*) FROM event WHERE kind='person.hold_changed' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_hold_set' AND subject=$1)",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((holds, events, audits), (2, 2, 2));
+}

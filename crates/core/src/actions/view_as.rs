@@ -38,19 +38,42 @@ impl Action for ViewAs {
     type Input = Uuid;
     type Output = Preview;
 
-    async fn authorize(access: &Access, _: &Uuid, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+    async fn authorize(
+        access: &Access,
+        person: &Uuid,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
         if access.scope != Scope::All {
             return Err(ActionError::Denied);
+        }
+        let actor_company = sqlx::query_scalar!(
+            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+            access.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        let exists = sqlx::query_scalar!(
+            r#"SELECT EXISTS(
+                SELECT 1 FROM person WHERE id=$1 AND company_id=$2 AND anonymized_at IS NULL
+            ) AS "e!""#,
+            person,
+            actor_company
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !exists {
+            return Err(ActionError::NotFound);
         }
         Ok(Scope::All)
     }
 
     async fn execute(
-        _: &Access,
+        access: &Access,
         person: Uuid,
         tx: &mut Tx<'_>,
     ) -> Result<(Preview, Vec<Event>), ActionError> {
-        let preview = build(person, tx).await?;
+        let preview = build(access.actor, person, tx).await?;
         Ok((
             preview,
             vec![Event {
@@ -66,10 +89,14 @@ pub async fn preview(ctx: &Ctx<'_>, person: Uuid) -> Result<Preview, ActionError
     run::<ViewAs>(ctx, person).await
 }
 
-async fn build(person: Uuid, tx: &mut Tx<'_>) -> Result<Preview, ActionError> {
+async fn build(actor: Uuid, person: Uuid, tx: &mut Tx<'_>) -> Result<Preview, ActionError> {
     let who = sqlx::query!(
-        "SELECT name, status FROM person WHERE id=$1 AND anonymized_at IS NULL",
-        person
+        "SELECT name, status FROM person
+         WHERE id=$1
+           AND company_id=(SELECT company_id FROM person WHERE id=$2 AND status='active' AND anonymized_at IS NULL)
+           AND anonymized_at IS NULL",
+        person,
+        actor
     )
     .fetch_optional(&mut **tx)
     .await?
