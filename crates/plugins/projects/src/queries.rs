@@ -53,8 +53,9 @@ pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow
         r#"SELECT t.id, t.project_id, t.title, t.assignee_id, t.due_on::text AS "due_on!", t.status,
                   (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date) AS "overdue!"
            FROM projects_task t
-           JOIN projects_project p ON p.id = t.project_id
-           CROSS JOIN company c
+           JOIN person me ON me.id = $1
+           JOIN company c ON c.id = me.company_id
+           JOIN projects_project p ON p.id = t.project_id AND p.company_id = c.id
            WHERE ($2::uuid IS NULL OR t.project_id = $2)
              AND ($3::uuid IS NULL OR t.assignee_id = $3)
              AND ($4::text IS NULL OR t.status = $4)

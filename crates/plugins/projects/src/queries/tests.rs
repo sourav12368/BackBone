@@ -215,3 +215,45 @@ async fn a_caller_without_view_or_with_the_plugin_off_gets_nothing(pool: PgPool)
         Err(ActionError::PluginDisabled)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_second_company_neither_duplicates_nor_leaks_tasks(pool: PgPool) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Mine", vec![MATE]).await;
+    task(&pool, &OWNER_HASH, p, "Mine one", MATE, "2020-01-01").await;
+    task(&pool, &OWNER_HASH, p, "Mine two", MATE, "2099-01-01").await;
+    foreign_company(&pool).await;
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES (gen_random_uuid(),$1,$2,$1,'Theirs','2020-01-01')",
+    )
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let all = titles(&pool, &OWNER_HASH, TaskFilter::default()).await;
+    assert_eq!(all, vec!["Mine one", "Mine two"]);
+    let overdue = titles(
+        &pool,
+        &OWNER_HASH,
+        TaskFilter {
+            overdue: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(overdue, vec!["Mine one"]);
+    let explicit = titles(
+        &pool,
+        &OWNER_HASH,
+        TaskFilter {
+            project: Some(FOREIGN_PROJECT),
+            assignee: Some(FOREIGN),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(explicit.is_empty());
+}
