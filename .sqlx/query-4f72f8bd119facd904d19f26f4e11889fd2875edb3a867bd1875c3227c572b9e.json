@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT t.id, t.project_id, t.title, t.assignee_id, t.due_on::text AS \"due_on!\", t.status,\n                  (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date) AS \"overdue!\"\n           FROM projects_task t\n           JOIN projects_project p ON p.id = t.project_id\n           CROSS JOIN company c\n           WHERE ($2::uuid IS NULL OR t.project_id = $2)\n             AND ($3::uuid IS NULL OR t.assignee_id = $3)\n             AND ($4::text IS NULL OR t.status = $4)\n             AND (NOT $5 OR (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date))\n             AND ($6 = 'all'\n               OR EXISTS (SELECT 1 FROM projects_member m WHERE m.project_id = t.project_id AND m.person_id = $1)\n               OR ($6 = 'team' AND EXISTS (\n                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)\n                    WHERE a.person_id = $1 AND b.person_id IN (p.owner_id, t.assignee_id))))\n           ORDER BY t.due_on, t.id\n           LIMIT $7",
+  "query": "SELECT t.id, t.project_id, t.title, t.assignee_id, t.due_on::text AS \"due_on!\", t.status,\n                  (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date) AS \"overdue!\"\n           FROM projects_task t\n           JOIN projects_project p ON p.id = t.project_id\n           CROSS JOIN company c\n           WHERE ($2::uuid IS NULL OR t.project_id = $2)\n             AND ($3::uuid IS NULL OR t.assignee_id = $3)\n             AND ($4::text IS NULL OR t.status = $4)\n             AND (NOT $5 OR (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date))\n             AND ($8::text IS NULL OR t.due_on >= $8::text::date)\n             AND ($9::text IS NULL OR t.due_on <= $9::text::date)\n             AND ($6 = 'all'\n               OR EXISTS (SELECT 1 FROM projects_member m WHERE m.project_id = t.project_id AND m.person_id = $1)\n               OR ($6 = 'team' AND EXISTS (\n                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)\n                    WHERE a.person_id = $1 AND b.person_id IN (p.owner_id, t.assignee_id))))\n           ORDER BY t.due_on, t.id\n           LIMIT $7",
   "describe": {
     "columns": [
       {
@@ -79,7 +79,9 @@
         "Text",
         "Bool",
         "Text",
-        "Int8"
+        "Int8",
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -92,5 +94,5 @@
       null
     ]
   },
-  "hash": "6bc3f33edea4e2e41f534c1efe50a062958708687df0253e74085ccaad77fbed"
+  "hash": "4f72f8bd119facd904d19f26f4e11889fd2875edb3a867bd1875c3227c572b9e"
 }
