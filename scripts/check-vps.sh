@@ -34,6 +34,9 @@ listener=$!
 sleep 1
 if script -qec "$installer" /dev/null; then exit 1; fi
 kill "$listener"
+wait "$listener" || true
+# The conflicting process must have released the port before enrolment.
+test -z "$(ss -H -ltn '( sport = :80 or sport = :443 )')"
 test ! -e keys
 # Resume after credential provisioning. Trust only this disposable local CA.
 python3 /opt/install/deploy/credentials.py init /etc/install/keys recipient
@@ -44,7 +47,11 @@ export CURL_CA_BUNDLE=/etc/install/root.crt
 ) &
 ca=$!
 cd - >/dev/null
-python3 scripts/check-install.py --vps
+if ! python3 scripts/check-install.py --vps; then
+    kill "$ca" 2>/dev/null || true
+    docker ps -a --filter label=com.docker.compose.project=private-install --format '{{.Names}} {{.State}}'
+    exit 1
+fi
 wait "$ca"
 db() { docker exec private-install-db-1 psql -XAt -U postgres -v ON_ERROR_STOP=1 -c "$1"; }
 before=$(db 'SELECT id FROM company')
