@@ -1342,7 +1342,22 @@ async fn foreign_erasure_post_is_refused_without_writes(pool: PgPool) {
     .unwrap();
 
     clear_step_up(&pool, "owner@example.invalid").await;
-    let before = snapshot(&pool).await;
+    let multi_snapshot = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, String)>(
+            "SELECT (SELECT count(*) FROM session),
+                    (SELECT count(*) FROM event),
+                    (SELECT count(*) FROM audit_entry),
+                    (SELECT count(*) FROM plugin_state WHERE enabled),
+                    (SELECT count(*) FROM person),
+                    (SELECT count(*) FROM person_erasure),
+                    (SELECT count(*) FROM person_hold),
+                    (SELECT string_agg(concat_ws('|', id::text, timezone, currency, week_start::text), ',' ORDER BY id) FROM company)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = multi_snapshot().await;
     let (status, html) = post_text(
         &router,
         &format!("/admin/people/{stranger_id}/erase"),
@@ -1357,7 +1372,7 @@ async fn foreign_erasure_post_is_refused_without_writes(pool: PgPool) {
     assert!(html.contains(r#"role="alert""#));
     assert!(!html.contains("Legal hold"));
     assert!(!html.contains("stranger@example.invalid"));
-    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(multi_snapshot().await, before);
 
     let (stranger_email, erased, erasures, step): (String, bool, i64, i64) = sqlx::query_as(
         "SELECT (SELECT email FROM person WHERE id = $1),
