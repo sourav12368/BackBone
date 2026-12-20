@@ -2,7 +2,6 @@
 use backbone_core::actions::{
     Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate,
 };
-use backbone_core::dates;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -23,6 +22,16 @@ pub enum Cadence {
 }
 
 impl Cadence {
+    /// Checks that weekly weekday is `1..=7` and monthly day is `1..=31`.
+    pub fn validate(self) -> Result<(), ActionError> {
+        match self {
+            Self::Daily => Ok(()),
+            Self::Weekly { weekday } if (1..=7).contains(&weekday) => Ok(()),
+            Self::Monthly { day } if (1..=31).contains(&day) => Ok(()),
+            Self::Weekly { .. } | Self::Monthly { .. } => Err(ActionError::Invalid),
+        }
+    }
+
     fn columns(self) -> (&'static str, Option<i16>, Option<i16>) {
         match self {
             Self::Daily => ("daily", None, None),
@@ -56,21 +65,11 @@ impl Validate for DutyInput {
         {
             return Err(ActionError::Invalid);
         }
-        match self.cadence {
-            Cadence::Weekly { weekday } if !(1..=7).contains(&weekday) => {
-                return Err(ActionError::Invalid);
-            }
-            Cadence::Monthly { day } if !(1..=31).contains(&day) => {
-                return Err(ActionError::Invalid);
-            }
-            _ => {}
-        }
-        let start = dates::parse(&self.starts_on).ok_or(ActionError::Invalid)?;
-        if let Some(end) = &self.ends_on
-            && dates::parse(end).ok_or(ActionError::Invalid)? < start
-        {
-            return Err(ActionError::Invalid);
-        }
+        crate::occurrences::DutySchedule::parse(
+            self.cadence,
+            &self.starts_on,
+            self.ends_on.as_deref(),
+        )?;
         if self.assignee.is_nil() {
             return Err(ActionError::Invalid);
         }
