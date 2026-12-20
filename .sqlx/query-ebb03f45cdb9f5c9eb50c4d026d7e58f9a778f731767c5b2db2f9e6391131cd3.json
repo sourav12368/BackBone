@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT role_id, capability FROM role_deny ORDER BY capability",
+  "query": "SELECT role_id, capability\n         FROM role_deny\n         WHERE role_id = ANY($1)\n         ORDER BY capability",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,14 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "UuidArray"
+      ]
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "199d05578aac4f55e270bb964c060d1f3025c5045a99938aaf64de6a65922b56"
+  "hash": "ebb03f45cdb9f5c9eb50c4d026d7e58f9a778f731767c5b2db2f9e6391131cd3"
 }

@@ -8,11 +8,16 @@ use backbone_core::{
         erase::EraseInput,
         people::{self, InviteInput, PersonRow},
         role_plugins::{self, RoleChoice, RolePluginStatus, RoleSwitch},
+        roles::{
+            self, AssignInput, Cell as RoleCell, Level as RoleLevel, RoleCard, RoleInput,
+            RoleMember, RolesBoard,
+        },
         settings::{self, Regional},
     },
     brand::{BrandOverride, Kit},
 };
 use leptos::prelude::*;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 fn html(headers: &HeaderMap) -> bool {
@@ -69,6 +74,38 @@ struct PluginDependencyWarning {
     targets: Vec<String>,
 }
 
+#[derive(Clone, Default, Debug)]
+struct RoleEditorForm {
+    id: Option<Uuid>,
+    name: String,
+    grid: Vec<RoleCell>,
+}
+
+impl RoleEditorForm {
+    fn from_card(card: &RoleCard) -> Self {
+        Self {
+            id: Some(card.id),
+            name: card.name.clone(),
+            grid: card.grid.clone(),
+        }
+    }
+
+    fn level_value(&self, capability: &str) -> &'static str {
+        match self
+            .grid
+            .iter()
+            .find(|c| c.capability == capability)
+            .map(|c| c.level)
+        {
+            None => "unset",
+            Some(RoleLevel::Off) => "off",
+            Some(RoleLevel::Own) => "own",
+            Some(RoleLevel::Team) => "team",
+            Some(RoleLevel::All) => "all",
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Page {
     Login(Option<&'static str>),
@@ -79,6 +116,12 @@ enum Page {
         actor: Uuid,
         rows: Vec<PersonRow>,
         invite: InviteForm,
+        notice: Option<(&'static str, bool)>,
+    },
+    Roles {
+        roles: Vec<RoleCard>,
+        people: Vec<RoleMember>,
+        editor: RoleEditorForm,
         notice: Option<(&'static str, bool)>,
     },
     Plugins {
@@ -124,6 +167,67 @@ fn plugin_label(kit: &Kit, id: &str) -> String {
             debug_assert!(false, "missing plugin label: {id}");
             plain(id)
         })
+}
+
+fn role_capability_label(kit: &Kit, capability: &str) -> String {
+    let key = format!("cap-{}", capability.replace('.', "-"));
+    kit.text(&key).unwrap_or_else(|_| {
+        debug_assert!(false, "missing label: {key}");
+        plain(capability)
+    })
+}
+
+fn role_level_label(kit: &Kit, level: RoleLevel) -> String {
+    let key = match level {
+        RoleLevel::Off => "roles-level-off",
+        RoleLevel::Own => "roles-level-own",
+        RoleLevel::Team => "roles-level-team",
+        RoleLevel::All => "roles-level-all",
+    };
+    kit.text(key).unwrap_or_else(|_| {
+        debug_assert!(false, "missing label: {key}");
+        String::new()
+    })
+}
+
+fn person_status_label(kit: &Kit, status: &str) -> String {
+    let key = match status {
+        "active" => "people-status-active",
+        "invited" => "people-status-invited",
+        _ => "people-status-inactive",
+    };
+    kit.text(key).unwrap_or_else(|_| {
+        debug_assert!(false, "missing label: {key}");
+        plain(status)
+    })
+}
+
+fn capability_groups(kit: &Kit) -> Vec<(String, Vec<String>)> {
+    let core_label = kit.text("roles-group-core").unwrap_or_else(|_| {
+        debug_assert!(false, "missing label: roles-group-core");
+        String::new()
+    });
+    let mut groups = vec![(
+        core_label,
+        vec![
+            "admin.people".to_owned(),
+            "admin.roles".to_owned(),
+            "admin.settings".to_owned(),
+        ],
+    )];
+    if let Ok(registry) = backbone_core::plugin::registry() {
+        for plugin in registry.values() {
+            groups.push((
+                plugin_label(kit, &plugin.id),
+                plugin
+                    .capabilities
+                    .iter()
+                    .map(|cap| cap.id.clone())
+                    .collect(),
+            ));
+        }
+    }
+    groups
 }
 
 fn plugin_rows(kit: &Kit, statuses: Vec<RolePluginStatus>) -> Vec<PluginRowView> {
@@ -294,6 +398,7 @@ fn document(
         Page::Region(..) => t("regional"),
         Page::Brand(..) => t("admin-brand"),
         Page::People { .. } => t("admin-people"),
+        Page::Roles { .. } => t("admin-roles"),
         Page::Plugins { .. } => t("admin-plugins"),
         Page::Activity { .. } => t("admin-activity"),
         Page::Consent(..) => t("consent-title"),
@@ -303,6 +408,7 @@ fn document(
         Page::Region(..) => "/settings/region".to_owned(),
         Page::Brand(..) => "/admin/brand".to_owned(),
         Page::People { .. } => "/admin/people".to_owned(),
+        Page::Roles { .. } => "/admin/roles".to_owned(),
         Page::Plugins { .. } => "/admin/plugins".to_owned(),
         Page::Activity { .. } => "/admin/activity".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
@@ -519,6 +625,286 @@ fn document(
                     {directory}
                 </section>
             }.into_any()
+        },
+        Page::Roles {
+            roles,
+            people,
+            editor,
+            notice,
+        } => {
+            let cards = if roles.is_empty() {
+                shell::empty_state(t("roles-empty-title"), t("roles-empty-text")).into_any()
+            } else {
+                let items = roles
+                    .iter()
+                    .map(|card| {
+                        let count = card.members.to_string();
+                        let members_badge = kit
+                            .text_with("roles-card-members", &[("count", &count)])
+                            .unwrap_or_else(|_| {
+                                debug_assert!(false, "missing label: roles-card-members");
+                                count.clone()
+                            });
+                        let is_editing = editor.id == Some(card.id);
+                        let body = if card.superadmin {
+                            view! {
+                                <p class="text-sm text-base-content/80">{t("roles-owner-note")}</p>
+                            }
+                            .into_any()
+                        } else {
+                            let grid_summary = if card.grid.is_empty() {
+                                view! {
+                                    <p class="text-sm text-base-content/80">{t("roles-card-no-access")}</p>
+                                }
+                                .into_any()
+                            } else {
+                                let cells = card
+                                    .grid
+                                    .iter()
+                                    .map(|cell| {
+                                        let cap_text = role_capability_label(kit, &cell.capability);
+                                        let level_text = role_level_label(kit, cell.level);
+                                        let summary = kit
+                                            .text_with(
+                                                "roles-cell-summary",
+                                                &[
+                                                    ("capability", &cap_text),
+                                                    ("level", &level_text),
+                                                ],
+                                            )
+                                            .unwrap_or_else(|_| {
+                                                debug_assert!(
+                                                    false,
+                                                    "missing label: roles-cell-summary"
+                                                );
+                                                format!("{cap_text}: {level_text}")
+                                            });
+                                        view! {
+                                            <li class="badge badge-outline h-auto max-w-full whitespace-normal py-1 text-left">
+                                                {summary}
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view();
+                                view! { <ul class="flex flex-wrap gap-2">{cells}</ul> }.into_any()
+                            };
+                            let role_members: Vec<&RoleMember> = people
+                                .iter()
+                                .filter(|p| p.role_ids.contains(&card.id))
+                                .collect();
+                            let member_list = if role_members.is_empty() {
+                                view! {
+                                    <p class="text-sm text-base-content/80">{t("roles-card-members-none")}</p>
+                                }
+                                .into_any()
+                            } else {
+                                let rows = role_members
+                                    .into_iter()
+                                    .map(|member| {
+                                        let status = person_status_label(kit, &member.status);
+                                        let label = format!("{} ({status})", member.name);
+                                        let aria = kit
+                                            .text_with(
+                                                "roles-remove-member-label",
+                                                &[
+                                                    ("role", &card.name),
+                                                    ("person", &member.name),
+                                                ],
+                                            )
+                                            .unwrap_or_else(|_| {
+                                                debug_assert!(
+                                                    false,
+                                                    "missing label: roles-remove-member-label"
+                                                );
+                                                t("roles-remove-member")
+                                            });
+                                        view! {
+                                            <li class="flex flex-wrap items-center justify-between gap-2 rounded-box border border-base-300 bg-base-200 px-3 py-2 text-sm">
+                                                <span class="min-w-0 wrap-anywhere">{label}</span>
+                                                <form method="post" action="/admin/roles/assign" class="shrink-0">
+                                                    <input type="hidden" name="person" value=member.id.to_string()/>
+                                                    <input type="hidden" name="role" value=card.id.to_string()/>
+                                                    <input type="hidden" name="assigned" value="false"/>
+                                                    <button class="btn btn-outline btn-xs min-h-8" type="submit" aria-label=aria>
+                                                        {t("roles-remove-member")}
+                                                    </button>
+                                                </form>
+                                            </li>
+                                        }
+                                    })
+                                    .collect_view();
+                                view! { <ul class="grid min-w-0 gap-2">{rows}</ul> }.into_any()
+                            };
+                            let edit_href = format!("/admin/roles?role={}", card.id);
+                            view! {
+                                {grid_summary}
+                                <div class="grid min-w-0 gap-2">
+                                    <p class="text-sm font-semibold">{t("roles-card-members-label")}</p>
+                                    {member_list}
+                                </div>
+                                <div class="flex flex-wrap gap-2">
+                                    <a class="btn btn-outline btn-sm w-full sm:w-auto" href=edit_href>
+                                        {t("roles-edit-button")}
+                                    </a>
+                                </div>
+                            }
+                            .into_any()
+                        };
+                        view! {
+                            <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <h3 class="text-lg font-semibold wrap-anywhere">{card.name.clone()}</h3>
+                                    {card.superadmin.then(|| view! {
+                                        <span class="badge badge-outline">{t("roles-badge-owner")}</span>
+                                    })}
+                                    <span class="badge badge-outline h-auto max-w-full whitespace-normal py-1">{members_badge}</span>
+                                    {is_editing.then(|| view! {
+                                        <span class="badge badge-primary h-auto max-w-full whitespace-normal py-1">{t("roles-editing-badge")}</span>
+                                    })}
+                                </div>
+                                {body}
+                            </li>
+                        }
+                    })
+                    .collect_view();
+                view! { <ul class="grid min-w-0 gap-4">{items}</ul> }.into_any()
+            };
+
+            let editor_title = match editor.id {
+                Some(_) => kit
+                    .text_with("roles-edit-title", &[("name", &editor.name)])
+                    .unwrap_or_else(|_| {
+                        debug_assert!(false, "missing label: roles-edit-title");
+                        editor.name.clone()
+                    }),
+                None => t("roles-create-title"),
+            };
+            let editor_id_value = editor.id.map(|id| id.to_string()).unwrap_or_default();
+            let grid_groups = capability_groups(kit)
+                .into_iter()
+                .map(|(group_title, caps)| {
+                    let rows = caps
+                        .into_iter()
+                        .map(|cap| {
+                            let cap_label = role_capability_label(kit, &cap);
+                            let field_name = format!("perm:{cap}");
+                            let current = editor.level_value(&cap);
+                            view! {
+                                <label class="rounded-box border border-base-300 p-3 grid min-w-0 gap-2 text-sm font-medium sm:flex sm:items-center sm:justify-between sm:gap-4">
+                                    <span class="min-w-0 wrap-anywhere">{cap_label}</span>
+                                    <select name=field_name class="select select-sm w-full min-w-0 sm:w-44 shrink-0">
+                                        <option value="unset" selected=current == "unset">{t("roles-level-unset")}</option>
+                                        <option value="off" selected=current == "off">{t("roles-level-off")}</option>
+                                        <option value="own" selected=current == "own">{t("roles-level-own")}</option>
+                                        <option value="team" selected=current == "team">{t("roles-level-team")}</option>
+                                        <option value="all" selected=current == "all">{t("roles-level-all")}</option>
+                                    </select>
+                                </label>
+                            }
+                        })
+                        .collect_view();
+                    view! {
+                        <div class="grid min-w-0 gap-2">
+                            <h3 class="text-base font-semibold wrap-anywhere">{group_title}</h3>
+                            <div class="grid min-w-0 gap-2">{rows}</div>
+                        </div>
+                    }
+                })
+                .collect_view();
+
+            let editable_roles: Vec<&RoleCard> =
+                roles.iter().filter(|r| !r.superadmin).collect();
+            let assign_body = if editable_roles.is_empty() {
+                view! {
+                    <p class="text-sm text-base-content/80">{t("roles-assign-no-roles")}</p>
+                }
+                .into_any()
+            } else if people.is_empty() {
+                view! {
+                    <p class="text-sm text-base-content/80">{t("roles-assign-no-people")}</p>
+                }
+                .into_any()
+            } else {
+                let person_options = people
+                    .iter()
+                    .map(|person| {
+                        let status = person_status_label(kit, &person.status);
+                        let label = format!("{} ({status})", person.name);
+                        view! {
+                            <option value=person.id.to_string()>{label}</option>
+                        }
+                    })
+                    .collect_view();
+                let role_options = editable_roles
+                    .iter()
+                    .map(|role| {
+                        view! {
+                            <option value=role.id.to_string() selected=editor.id == Some(role.id)>
+                                {role.name.clone()}
+                            </option>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <form method="post" action="/admin/roles/assign" class="grid min-w-0 gap-4">
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("roles-assign-person")}
+                            <select name="person" class="select w-full min-w-0" required>
+                                {person_options}
+                            </select>
+                        </label>
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("roles-assign-role")}
+                            <select name="role" class="select w-full min-w-0" required>
+                                {role_options}
+                            </select>
+                        </label>
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("roles-assign-action")}
+                            <select name="assigned" class="select w-full min-w-0" required>
+                                <option value="true" selected>{t("roles-assign-give")}</option>
+                                <option value="false">{t("roles-assign-take")}</option>
+                            </select>
+                        </label>
+                        <button class="btn btn-primary w-full sm:w-auto" type="submit">
+                            {t("roles-assign-submit")}
+                        </button>
+                    </form>
+                }
+                .into_any()
+            };
+
+            view! {
+                <p class="text-base-content/80">{t("roles-info")}</p>
+                {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
+                <section class="grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("roles-cards-title")}</h2>
+                    {cards}
+                </section>
+                <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h2 class="text-xl font-semibold wrap-anywhere">{editor_title}</h2>
+                        {editor.id.is_some().then(|| view! {
+                            <a class="link link-primary text-sm" href="/admin/roles">{t("roles-new-link")}</a>
+                        })}
+                    </div>
+                    <form method="post" action="/admin/roles/save" class="grid min-w-0 gap-4">
+                        <input type="hidden" name="role_id" value=editor_id_value/>
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("roles-name-label")}
+                            <input class="input w-full min-w-0" name="name" type="text" maxlength="60" value=editor.name.clone() required/>
+                            <span class="font-normal text-base-content/80">{t("roles-name-hint")}</span>
+                        </label>
+                        <fieldset class="grid min-w-0 gap-4">
+                            <legend class="text-base font-semibold">{t("roles-grid-title")}</legend>
+                            <p class="text-sm text-base-content/80">{t("roles-grid-hint")}</p>
+                            {grid_groups}
+                        </fieldset>
+                        <button class="btn btn-primary w-full sm:w-auto" type="submit">{t("roles-save-submit")}</button>
+                    </form>
+                </section>
+                <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("roles-assign-title")}</h2>
+                    {assign_body}
+                </section>
+            }
+            .into_any()
         },
         Page::Plugins {
             roles,
@@ -2617,6 +3003,539 @@ pub(super) async fn switch_role_plugin(
     }
 }
 
+struct RolesContext {
+    hash: [u8; 32],
+    theme: Option<shell::Theme>,
+    enabled: Vec<&'static str>,
+    board: RolesBoard,
+}
+
+async fn roles_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<RolesContext, Response> {
+    let Ok(hash) = session_hash(headers) else {
+        return Err(render(
+            auth.clone(),
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await);
+    };
+    let theme = theme_cookie(headers);
+    let enabled = match session_menu(auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return Err(refusal),
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match roles::board(&ctx).await {
+        Ok(board) => Ok(RolesContext {
+            hash,
+            theme,
+            enabled,
+            board,
+        }),
+        Err(ActionError::Denied) => Err(render_themed(
+            auth.clone(),
+            Some(&hash),
+            theme,
+            Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+            StatusCode::FORBIDDEN,
+        )
+        .await),
+        Err(_) => Err(render_with_session(
+            auth.clone(),
+            Some(&hash),
+            Page::Error("roles-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await),
+    }
+}
+
+async fn render_roles(
+    auth: Arc<Auth>,
+    state: RolesContext,
+    editor: RoleEditorForm,
+    notice: Option<(&'static str, bool)>,
+    status: StatusCode,
+) -> Response {
+    render_themed(
+        auth,
+        Some(&state.hash),
+        state.theme,
+        Page::Signed(
+            state.enabled,
+            Box::new(Page::Roles {
+                roles: state.board.roles,
+                people: state.board.people,
+                editor,
+                notice,
+            }),
+        ),
+        status,
+    )
+    .await
+}
+
+async fn refresh_roles(
+    auth: Arc<Auth>,
+    mut state: RolesContext,
+    selected_role: Option<Uuid>,
+    notice: (&'static str, bool),
+    status: StatusCode,
+) -> Response {
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match roles::board(&ctx).await {
+        Ok(board) => {
+            let editor = selected_role
+                .and_then(|id| board.roles.iter().find(|r| r.id == id && !r.superadmin))
+                .map(RoleEditorForm::from_card)
+                .unwrap_or_default();
+            state.board = board;
+            render_roles(auth, state, editor, Some(notice), status).await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("roles-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+fn parse_role_level(value: &str) -> Result<Option<RoleLevel>, ()> {
+    match value {
+        "unset" => Ok(None),
+        "off" => Ok(Some(RoleLevel::Off)),
+        "own" => Ok(Some(RoleLevel::Own)),
+        "team" => Ok(Some(RoleLevel::Team)),
+        "all" => Ok(Some(RoleLevel::All)),
+        _ => Err(()),
+    }
+}
+
+fn parse_role_save_form(
+    pairs: Vec<(String, String)>,
+    catalogue: &[String],
+) -> Result<RoleInput, RoleEditorForm> {
+    let known: BTreeSet<&str> = catalogue.iter().map(String::as_str).collect();
+    let mut seen_keys = BTreeSet::new();
+    let mut role_id: Option<Uuid> = None;
+    let mut name: Option<String> = None;
+    let mut grid = Vec::new();
+    let mut invalid = false;
+
+    for (key, value) in pairs {
+        if !seen_keys.insert(key.clone()) {
+            invalid = true;
+            continue;
+        }
+        match key.as_str() {
+            "role_id" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    match trimmed.parse::<Uuid>() {
+                        Ok(id) if !id.is_nil() => role_id = Some(id),
+                        _ => invalid = true,
+                    }
+                }
+            }
+            "name" => name = Some(value),
+            _ if key.starts_with("perm:") => {
+                let cap = &key["perm:".len()..];
+                if !known.contains(cap) {
+                    invalid = true;
+                    continue;
+                }
+                match parse_role_level(value.trim()) {
+                    Ok(Some(level)) => grid.push(RoleCell {
+                        capability: cap.to_owned(),
+                        level,
+                    }),
+                    Ok(None) => {}
+                    Err(()) => invalid = true,
+                }
+            }
+            _ => invalid = true,
+        }
+    }
+
+    let name = match name {
+        Some(n) => n,
+        None => {
+            return Err(RoleEditorForm {
+                id: role_id,
+                name: String::new(),
+                grid,
+            });
+        }
+    };
+    if invalid {
+        return Err(RoleEditorForm {
+            id: role_id,
+            name,
+            grid,
+        });
+    }
+    Ok(RoleInput {
+        id: role_id,
+        name,
+        grid,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AssignRoleForm {
+    person: String,
+    role: String,
+    assigned: String,
+}
+
+pub(super) async fn roles_screen(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let state = match roles_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(requested_role) = parse_plugins_query(uri.query()) else {
+        return render_themed(
+            auth,
+            Some(&state.hash),
+            state.theme,
+            Page::Signed(state.enabled, Box::new(Page::Error("roles-invalid"))),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let editor = match requested_role {
+        None => RoleEditorForm::default(),
+        Some(role_id) => match state.board.roles.iter().find(|r| r.id == role_id) {
+            None => {
+                return render_themed(
+                    auth,
+                    Some(&state.hash),
+                    state.theme,
+                    Page::Signed(state.enabled, Box::new(Page::Error("roles-not-found"))),
+                    StatusCode::NOT_FOUND,
+                )
+                .await;
+            }
+            Some(role) if role.superadmin => {
+                return render_themed(
+                    auth,
+                    Some(&state.hash),
+                    state.theme,
+                    Page::Signed(
+                        state.enabled,
+                        Box::new(Page::Error("roles-owner-protected")),
+                    ),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+            }
+            Some(role) => RoleEditorForm::from_card(role),
+        },
+    };
+    render_roles(auth, state, editor, None, StatusCode::OK).await
+}
+
+pub(super) async fn save_role(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match roles_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(Form(pairs)) = form else {
+        return render_roles(
+            auth,
+            state,
+            RoleEditorForm::default(),
+            Some(("roles-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(catalogue) = roles::catalogue() else {
+        return render_with_session(
+            auth,
+            Some(&state.hash),
+            Page::Error("roles-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+    };
+    let input = match parse_role_save_form(pairs, &catalogue) {
+        Ok(input) => input,
+        Err(preserved) => {
+            return render_roles(
+                auth,
+                state,
+                preserved,
+                Some(("roles-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+    let preserved = RoleEditorForm {
+        id: input.id,
+        name: input.name.clone(),
+        grid: input.grid.clone(),
+    };
+    let owner_target = input
+        .id
+        .is_some_and(|id| state.board.roles.iter().any(|r| r.id == id && r.superadmin));
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match actions::run::<roles::Save>(&ctx, input).await {
+        Ok(saved_id) => {
+            refresh_roles(
+                auth,
+                state,
+                Some(saved_id),
+                ("roles-saved-ok", false),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_roles(
+                auth,
+                state,
+                preserved,
+                Some(("roles-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(ActionError::Conflict) => {
+            render_roles(
+                auth,
+                state,
+                preserved,
+                Some(("roles-conflict", true)),
+                StatusCode::CONFLICT,
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_roles(
+                auth,
+                state,
+                RoleEditorForm::default(),
+                Some(("roles-not-found", true)),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Denied) if owner_target => {
+            render_roles(
+                auth,
+                state,
+                RoleEditorForm::default(),
+                Some(("roles-owner-protected", true)),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("roles-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn assign_role(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<AssignRoleForm>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match roles_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(Form(form)) = form else {
+        return render_roles(
+            auth,
+            state,
+            RoleEditorForm::default(),
+            Some(("roles-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(person) = form.person.trim().parse::<Uuid>() else {
+        return render_roles(
+            auth,
+            state,
+            RoleEditorForm::default(),
+            Some(("roles-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(role) = form.role.trim().parse::<Uuid>() else {
+        return render_roles(
+            auth,
+            state,
+            RoleEditorForm::default(),
+            Some(("roles-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let assigned = match form.assigned.trim() {
+        "true" => true,
+        "false" => false,
+        _ => {
+            return render_roles(
+                auth,
+                state,
+                RoleEditorForm::default(),
+                Some(("roles-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+    let owner_target = state
+        .board
+        .roles
+        .iter()
+        .any(|r| r.id == role && r.superadmin);
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match actions::run::<roles::Assign>(
+        &ctx,
+        AssignInput {
+            person,
+            role,
+            assigned,
+        },
+    )
+    .await
+    {
+        Ok(()) => {
+            refresh_roles(
+                auth,
+                state,
+                Some(role),
+                ("roles-assigned-ok", false),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_roles(
+                auth,
+                state,
+                RoleEditorForm::default(),
+                Some(("roles-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(ActionError::Conflict) => {
+            render_roles(
+                auth,
+                state,
+                RoleEditorForm::default(),
+                Some(("roles-assign-conflict", true)),
+                StatusCode::CONFLICT,
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_roles(
+                auth,
+                state,
+                RoleEditorForm::default(),
+                Some(("roles-target-not-found", true)),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Denied) if owner_target => {
+            render_roles(
+                auth,
+                state,
+                RoleEditorForm::default(),
+                Some(("roles-owner-protected", true)),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("roles-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
 fn consent_status(error: &ActionError) -> StatusCode {
     match error {
         ActionError::Invalid => StatusCode::BAD_REQUEST,
@@ -2975,6 +3894,10 @@ async fn every_screen_renders_with_every_label_present() {
         "plugins-role-not-found",
         "plugins-owner-protected",
         "plugins-retry",
+        "roles-invalid",
+        "roles-not-found",
+        "roles-owner-protected",
+        "roles-retry",
     ] {
         pages.push(Page::Error(key));
     }
@@ -3052,6 +3975,64 @@ async fn every_screen_renders_with_every_label_present() {
             rows: sample_people,
             invite: InviteForm::default(),
             notice: Some(("people-erased-ok", false)),
+        },
+        Page::Roles {
+            roles: vec![],
+            people: vec![],
+            editor: RoleEditorForm::default(),
+            notice: None,
+        },
+        Page::Roles {
+            roles: vec![
+                RoleCard {
+                    id: Uuid::from_u128(20),
+                    name: "Owner".to_owned(),
+                    superadmin: true,
+                    members: 1,
+                    grid: vec![],
+                },
+                RoleCard {
+                    id: Uuid::from_u128(21),
+                    name: "Coordinator".to_owned(),
+                    superadmin: false,
+                    members: 1,
+                    grid: vec![
+                        RoleCell {
+                            capability: "my_work.view".to_owned(),
+                            level: RoleLevel::All,
+                        },
+                        RoleCell {
+                            capability: "leads.view".to_owned(),
+                            level: RoleLevel::Off,
+                        },
+                    ],
+                },
+            ],
+            people: vec![
+                RoleMember {
+                    id: Uuid::from_u128(1),
+                    name: "Owner Person".to_owned(),
+                    status: "active".to_owned(),
+                    is_owner: true,
+                    role_ids: vec![Uuid::from_u128(20)],
+                },
+                RoleMember {
+                    id: Uuid::from_u128(2),
+                    name: "Invited Person".to_owned(),
+                    status: "invited".to_owned(),
+                    is_owner: false,
+                    role_ids: vec![Uuid::from_u128(21)],
+                },
+            ],
+            editor: RoleEditorForm {
+                id: Some(Uuid::from_u128(21)),
+                name: "Coordinator".to_owned(),
+                grid: vec![RoleCell {
+                    capability: "my_work.view".to_owned(),
+                    level: RoleLevel::All,
+                }],
+            },
+            notice: Some(("roles-saved-ok", false)),
         },
         Page::Plugins {
             roles: vec![],
@@ -3163,6 +4144,25 @@ async fn every_screen_renders_with_every_label_present() {
         pages.push(Page::Signed(Vec::new(), Box::new(inner)));
     }
     for notice_key in [
+        "roles-assigned-ok",
+        "roles-invalid",
+        "roles-conflict",
+        "roles-assign-conflict",
+        "roles-not-found",
+        "roles-target-not-found",
+        "roles-owner-protected",
+    ] {
+        pages.push(Page::Signed(
+            enabled.clone(),
+            Box::new(Page::Roles {
+                roles: vec![],
+                people: vec![],
+                editor: RoleEditorForm::default(),
+                notice: Some((notice_key, notice_key != "roles-assigned-ok")),
+            }),
+        ));
+    }
+    for notice_key in [
         "people-invite-invalid",
         "people-invite-conflict",
         "people-confirm-required",
@@ -3228,10 +4228,11 @@ async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
     assert!(body.contains(r##"href="#main""##));
     assert_eq!(body.matches("<h1").count(), 1);
     assert!(body.contains(r#"href="/admin/people""#));
+    assert!(body.contains(r#"href="/admin/roles""#));
     assert!(body.contains(r#"href="/admin/plugins""#));
     assert!(body.contains(r#"href="/admin/brand""#));
     assert!(body.contains(r#"href="/admin/activity""#));
-    for unfinished in ["/admin/roles", "/admin/groups", "/admin/gdpr"] {
+    for unfinished in ["/admin/groups", "/admin/gdpr"] {
         assert!(
             !body.contains(unfinished),
             "unfinished admin screen {unfinished} must not be linked"
@@ -3588,4 +4589,155 @@ async fn plugins_screen_renders_empty_state_switches_and_dependency_warning() {
     assert!(warned_html.contains(&format!(r#"href="/admin/plugins?role={role_id}""#)));
     assert!(warned_html.contains(r#"name="acknowledged" value="true""#));
     assert!(warned_html.contains("Restrict My work"));
+}
+
+#[cfg(test)]
+#[test]
+fn parse_role_save_form_handles_valid_unset_and_rejects_bad_input() {
+    let catalogue = roles::catalogue().unwrap();
+    let ok = parse_role_save_form(
+        vec![
+            ("role_id".to_owned(), String::new()),
+            ("name".to_owned(), "Coordinator".to_owned()),
+            ("perm:my_work.view".to_owned(), "all".to_owned()),
+            ("perm:leads.view".to_owned(), "off".to_owned()),
+            ("perm:leads.edit".to_owned(), "unset".to_owned()),
+        ],
+        &catalogue,
+    )
+    .unwrap();
+    assert_eq!(ok.id, None);
+    assert_eq!(ok.name, "Coordinator");
+    assert_eq!(
+        ok.grid,
+        vec![
+            RoleCell {
+                capability: "my_work.view".to_owned(),
+                level: RoleLevel::All,
+            },
+            RoleCell {
+                capability: "leads.view".to_owned(),
+                level: RoleLevel::Off,
+            },
+        ]
+    );
+
+    let role_id = Uuid::from_u128(99);
+    let edited = parse_role_save_form(
+        vec![
+            ("role_id".to_owned(), role_id.to_string()),
+            ("name".to_owned(), "Sales".to_owned()),
+            ("perm:leads.edit".to_owned(), "team".to_owned()),
+        ],
+        &catalogue,
+    )
+    .unwrap();
+    assert_eq!(edited.id, Some(role_id));
+
+    for bad in [
+        vec![
+            ("name".to_owned(), "X".to_owned()),
+            ("superadmin".to_owned(), "true".to_owned()),
+        ],
+        vec![
+            ("name".to_owned(), "X".to_owned()),
+            ("perm:superadmin".to_owned(), "all".to_owned()),
+        ],
+        vec![
+            ("name".to_owned(), "X".to_owned()),
+            ("perm:leads.view".to_owned(), "root".to_owned()),
+        ],
+        vec![
+            ("name".to_owned(), "X".to_owned()),
+            ("name".to_owned(), "Y".to_owned()),
+        ],
+        vec![
+            ("role_id".to_owned(), Uuid::nil().to_string()),
+            ("name".to_owned(), "X".to_owned()),
+        ],
+        vec![
+            ("role_id".to_owned(), "not-a-uuid".to_owned()),
+            ("name".to_owned(), "X".to_owned()),
+        ],
+        vec![("role_id".to_owned(), String::new())],
+    ] {
+        assert!(parse_role_save_form(bad, &catalogue).is_err());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn every_capability_in_catalogue_has_a_plain_label_and_roles_screen_renders() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
+    for cap in roles::catalogue().unwrap() {
+        let text = role_capability_label(&kit, &cap);
+        assert!(!text.is_empty(), "empty label for {cap}");
+        assert!(
+            !text.contains('.') && !text.contains('_'),
+            "raw id leaked in label for {cap}: {text}"
+        );
+    }
+
+    let role_id = Uuid::from_u128(31);
+    let html = body_of(Page::Signed(
+        vec!["my_work"],
+        Box::new(Page::Roles {
+            roles: vec![
+                RoleCard {
+                    id: Uuid::from_u128(30),
+                    name: "SuperAdmin".to_owned(),
+                    superadmin: true,
+                    members: 1,
+                    grid: vec![],
+                },
+                RoleCard {
+                    id: role_id,
+                    name: "Coordinator".to_owned(),
+                    superadmin: false,
+                    members: 1,
+                    grid: vec![RoleCell {
+                        capability: "my_work.view".to_owned(),
+                        level: RoleLevel::All,
+                    }],
+                },
+            ],
+            people: vec![RoleMember {
+                id: Uuid::from_u128(32),
+                name: "Asha Rao".to_owned(),
+                status: "invited".to_owned(),
+                is_owner: false,
+                role_ids: vec![role_id],
+            }],
+            editor: RoleEditorForm {
+                id: Some(role_id),
+                name: "Coordinator".to_owned(),
+                grid: vec![RoleCell {
+                    capability: "my_work.view".to_owned(),
+                    level: RoleLevel::All,
+                }],
+            },
+            notice: Some(("roles-saved-ok", false)),
+        }),
+    ))
+    .await;
+    for needle in [
+        "Roles and permissions",
+        "SuperAdmin",
+        "Full access to every enabled feature. Cannot be edited or assigned here.",
+        "Coordinator",
+        "Open My work: All",
+        "Asha Rao (Invited)",
+        r#"action="/admin/roles/save""#,
+        r#"action="/admin/roles/assign""#,
+        r#"name="perm:my_work.view""#,
+        "Not set",
+        "Off (blocked)",
+        "Own",
+        "Team",
+        "All",
+    ] {
+        assert!(html.contains(needle), "roles screen missing {needle}");
+    }
+    assert_eq!(html.matches("<h1").count(), 1);
 }

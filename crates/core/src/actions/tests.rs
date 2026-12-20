@@ -5407,3 +5407,288 @@ async fn set_hold_scopes_targets_to_actor_company(pool: PgPool) {
     .unwrap();
     assert_eq!((holds, events, audits), (2, 2, 2));
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_actions_and_board_isolate_companies_and_prevent_escalation(pool: PgPool) {
+    use roles::Level::*;
+    let admin = fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    let local_role = run::<roles::Save>(
+        &admin,
+        role_input(None, "Local Coordinator", &[("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+    let invited = run::<people::Invite>(&admin, invite("Asha Rao", "asha@example.invalid"))
+        .await
+        .unwrap();
+    run::<roles::Assign>(
+        &admin,
+        roles::AssignInput {
+            person: invited,
+            role: local_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let erased_local = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status,anonymized_at)
+         SELECT $1,company_id,$2,'Erased person','erased@example.invalid','inactive',now()
+         FROM person WHERE id=$2",
+    )
+    .bind(erased_local)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Second company with its own role, owner role, and member.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = Uuid::now_v7();
+    let foreign_owner = Uuid::now_v7();
+    let foreign_staff = Uuid::now_v7();
+    let foreign_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Foreign Co','UTC','GBP',1,'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Foreign Owner','foreign-owner@example.invalid','active'),
+                ($3,$2,$1,'Foreign Staff','foreign-staff@example.invalid','active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .bind(foreign_staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_owner_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name,superadmin)
+         VALUES (gen_random_uuid(),$1,'Foreign Owner',true) RETURNING id",
+    )
+    .bind(foreign_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(foreign_owner)
+    .bind(&foreign_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_ctx = Ctx {
+        pool: &pool,
+        session_hash: &foreign_hash,
+    };
+    let foreign_role = run::<roles::Save>(
+        &foreign_ctx,
+        role_input(None, "Foreign Secret", &[("admin.people", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &foreign_ctx,
+        roles::AssignInput {
+            person: foreign_staff,
+            role: foreign_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Limited-scope caller (Team, not All) cannot read, edit, or assign roles.
+    let team_role = run::<roles::Save>(
+        &admin,
+        role_input(
+            None,
+            "Team RolesOnly",
+            &[("admin.roles", Team), ("admin.people", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &admin,
+        roles::AssignInput {
+            person: TARGET,
+            role: team_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_admin = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let app_target = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+
+    // Board and list return only same-company roles and same-company non-erased people.
+    let board = roles::board(&app_admin).await.unwrap();
+    let listed = roles::list(&app_admin).await.unwrap();
+    assert_eq!(board.roles, listed);
+    assert!(
+        board
+            .roles
+            .iter()
+            .all(|r| r.name != "Foreign Secret" && r.name != "Foreign Owner")
+    );
+    assert!(
+        board
+            .roles
+            .iter()
+            .any(|r| r.id == local_role && r.members == 1)
+    );
+    assert!(
+        board
+            .people
+            .iter()
+            .any(|p| p.id == invited && p.status == "invited" && p.role_ids == vec![local_role])
+    );
+    assert!(
+        board
+            .people
+            .iter()
+            .all(|p| p.id != erased_local && p.id != foreign_owner && p.id != foreign_staff)
+    );
+
+    // Foreign role edits and assignments return NotFound and never leak or mutate foreign rows.
+    for foreign in [foreign_role, foreign_owner_role] {
+        assert_eq!(
+            run::<roles::Save>(&app_admin, role_input(Some(foreign), "Hijacked", &[])).await,
+            Err(ActionError::NotFound)
+        );
+        assert_eq!(
+            run::<roles::Assign>(
+                &app_admin,
+                roles::AssignInput {
+                    person: TARGET,
+                    role: foreign,
+                    assigned: true,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: foreign_staff,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: erased_local,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: TARGET,
+                role: owner_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Save>(&app_admin, role_input(Some(owner_role), "Owner", &[])).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Save>(&app_admin, role_input(None, "Root", &[("superadmin", All)])).await,
+        Err(ActionError::Invalid)
+    );
+
+    // Team-scope admin.roles caller is refused on read, save, and assign.
+    assert_eq!(roles::board(&app_target).await, Err(ActionError::Denied));
+    assert_eq!(roles::list(&app_target).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<roles::Save>(
+            &app_target,
+            role_input(None, "Escalate", &[("admin.roles", All)])
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_target,
+            roles::AssignInput {
+                person: TARGET,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    let (foreign_name, foreign_grants): (String, i64) = sqlx::query_as(
+        "SELECT name, (SELECT count(*) FROM role_grant WHERE role_id=$1) FROM role WHERE id=$1",
+    )
+    .bind(foreign_role)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (foreign_name.as_str(), foreign_grants),
+        ("Foreign Secret", 1)
+    );
+    let target_local_roles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_role WHERE person_id=$1 AND role_id=$2")
+            .bind(TARGET)
+            .bind(local_role)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target_local_roles, 0);
+}

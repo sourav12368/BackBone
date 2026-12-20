@@ -36,7 +36,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/plugins', '/admin/activity']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/plugins', '/admin/activity']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({
@@ -80,7 +80,58 @@ async function check() {
     await page.locator('form[action="/admin/people/invite"] button').click();
     await assertToastClear(page, '[role="alert"]', 'assertive');
     await checkAxeAndOverflow(page, '/admin/people#alert', 360);
+
+    // Create and edit a role card and assign it to the invited staff member at 360 px.
+    await page.goto(origin + '/admin/roles');
+    await page.locator('form[action="/admin/roles/save"] [name=name]').fill('Coordinator');
+    await page.locator('form[action="/admin/roles/save"] select[name="perm:my_work.view"]').selectOption('all');
+    await page.locator('form[action="/admin/roles/save"] select[name="perm:leads.view"]').selectOption('own');
+    await page.locator('form[action="/admin/roles/save"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    const createdRolesText = await page.locator('main').innerText();
+    assert(createdRolesText.includes('Coordinator'));
+    assert(createdRolesText.includes('Open My work: All'));
+    assert(createdRolesText.includes('View leads: Own'));
+    await checkAxeAndOverflow(page, '/admin/roles#created', 360);
+
+    await page.locator('li', {hasText: 'Coordinator'}).locator('a', {hasText: 'Edit role and grid'}).click();
+    assert.equal(await page.locator('form[action="/admin/roles/save"] select[name="perm:leads.view"]').inputValue(), 'own');
+    await page.locator('form[action="/admin/roles/save"] select[name="perm:leads.view"]').selectOption('team');
+    await page.locator('form[action="/admin/roles/save"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    assert((await page.locator('main').innerText()).includes('View leads: Team'));
+    await checkAxeAndOverflow(page, '/admin/roles#edited', 360);
+
+    const assignForm = page.locator('form[action="/admin/roles/assign"]:has(select[name="person"])');
+    const invitedPersonVal = await assignForm
+      .locator('select[name="person"] option', {hasText: 'Smoke Staff'})
+      .first()
+      .getAttribute('value');
+    const coordinatorRoleVal = await assignForm
+      .locator('select[name="role"] option', {hasText: 'Coordinator'})
+      .first()
+      .getAttribute('value');
+    assert(invitedPersonVal && coordinatorRoleVal);
+    await assignForm.locator('select[name="person"]').selectOption(invitedPersonVal);
+    await assignForm.locator('select[name="role"]').selectOption(coordinatorRoleVal);
+    await assignForm.locator('select[name="assigned"]').selectOption('true');
+    await assignForm.locator('button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    const coordinatorCardText = await page.locator('li', {hasText: 'Coordinator'}).first().innerText();
+    assert(coordinatorCardText.includes('Smoke Staff (Invited)'));
+    assert(coordinatorCardText.includes('1 staff'));
+    await checkAxeAndOverflow(page, '/admin/roles#assigned', 360);
+
+    await assignForm.locator('select[name="person"]').selectOption(invitedPersonVal);
+    await assignForm.locator('select[name="role"]').selectOption(coordinatorRoleVal);
+    await assignForm.locator('select[name="assigned"]').selectOption('true');
+    await assignForm.locator('button').click();
+    await assertToastClear(page, '[role="alert"]', 'assertive');
+    await checkAxeAndOverflow(page, '/admin/roles#conflict', 360);
+
+    await page.goto(origin + '/admin/people');
     const invitedCard = page.locator('li', {hasText: inviteEmail});
+    assert((await invitedCard.innerText()).includes('Coordinator'));
     await invitedCard.locator('details summary', {hasText: 'Deactivate'}).click();
     await invitedCard.locator('input[name=confirm]').check();
     await invitedCard.locator('form[action$="/deactivate"] button').click();
@@ -149,7 +200,7 @@ async function check() {
     ]);
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), systemDarkBg);
-    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/plugins', '/admin/activity', '/app/my_work']) {
+    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/plugins', '/admin/activity', '/app/my_work']) {
       await page.goto(origin + themedRoute);
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
       for (const width of [360, 1280]) {
@@ -177,6 +228,8 @@ async function check() {
     assert.equal(await page.locator('h1').innerText(), 'Activity log');
     const activityText = await page.locator('main').innerText();
     assert(activityText.includes('invited staff member'));
+    assert(activityText.includes('saved role'));
+    assert(activityText.includes('updated role membership for staff member'));
     assert(activityText.includes('deactivated staff member'));
     assert(activityText.includes('changed feature switch'));
     assert(!activityText.includes(inviteEmail));
