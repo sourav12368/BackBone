@@ -39,6 +39,9 @@ The company processing register can be downloaded by an All-scope `admin.setting
 | `core.role_save` | `admin.roles` (All) | Implemented in core. Creates or edits a role card and replaces its whole grid. Each cell is `off` (a refusal), `own`, `team` or `all`; a capability left out is unset. Capabilities must exist in the core list or a plugin manifest; names are unique ignoring case; the owner role cannot be edited | `role.changed` |
 | `core.role_assign` | `admin.roles` (All) | Implemented in core. Gives a person a role or takes it away, including an invited person. The owner role and erased people are refused; a repeat is a conflict | `person.role_changed` |
 | `core.roles_list` (read) | `admin.roles` (All) | Role cards with member counts and grids, owner role first; no audit row | (none) |
+| `core.group_save` | `admin.roles` (All) | Implemented in core. Creates a group or renames one; names are unique ignoring case. A group is a named set of people; it adds no grants or inheritance | `group.changed` |
+| `core.group_member_set` | `admin.roles` (All) | Implemented in core. Adds or removes one person; erased people and unknown groups are not found, a repeat is a conflict | `group.member_changed` |
+| `core.groups_list` (read) | `admin.roles` (All) | Groups with their members; no audit row | (none) |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
 | `core.plugin_role_set` | `superadmin` | Restricts or restores one plugin for one role (a `<plugin>.view` deny). Refuses owner roles; reports dependent plugins unless acknowledged | `plugin.role_changed` |
