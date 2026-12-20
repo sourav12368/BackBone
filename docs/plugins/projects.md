@@ -38,7 +38,7 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 
 - Table `projects_time_log` (migration `0005_time_logs.sql`): task, person, day worked and minutes (1 to 1440).
 - Capability `projects.view`, and the caller must be the task's assignee. Nobody logs time for someone else, not even the project owner; this is refused as denied with no writes.
-- The day may be today or earlier (one day of slack for timezones ahead of UTC). A person's logs for one day add up to at most 24 hours; going over is a conflict. Concurrent logs for the same person are serialised.
+- The day may be today or earlier in the company timezone. A person's logs for one day add up to at most 24 hours; going over is a conflict. Concurrent logs for the same person are serialised.
 - Event `time.logged`, one audit entry per call.
 
 ## `projects.task_move`

@@ -2,6 +2,8 @@ use super::*;
 
 mod activity;
 mod breach_register;
+mod dpia_register;
+mod events;
 
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
@@ -2814,6 +2816,18 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
     ),
     (
         "breach_incident_revision",
+        Disposition::Excluded(
+            "company-level register history; created_by is provenance, not a record about the person",
+        ),
+    ),
+    (
+        "dpia_record",
+        Disposition::Excluded(
+            "company-level register of categories; created_by, owner_id and approved_by are provenance, not records about a data subject",
+        ),
+    ),
+    (
+        "dpia_record_revision",
         Disposition::Excluded(
             "company-level register history; created_by is provenance, not a record about the person",
         ),

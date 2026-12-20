@@ -24,6 +24,8 @@ unicode-segmentation.workspace = true
 fluent-bundle.workspace = true
 unic-langid.workspace = true
 subtle.workspace = true
+krilla.workspace = true
+typst-assets.workspace = true
 
 [features]
 # Fixtures for HTTP-level tests in other crates. Never enabled for the app.
@@ -31,3 +33,4 @@ test-support = []
 
 [dev-dependencies]
 serde_json.workspace = true
+flate2.workspace = true
