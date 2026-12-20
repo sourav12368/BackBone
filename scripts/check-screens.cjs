@@ -432,11 +432,18 @@ async function check() {
     const gdprText = await page.locator('main').innerText();
     assert(gdprText.includes('8 processing activities recorded.'));
     assert(gdprText.includes('No breaches recorded yet.'));
+    assert(gdprText.includes('Impact assessments'));
+    assert(gdprText.includes('No impact assessments recorded yet.'));
     assert(gdprText.includes('8 data types configured (0 in force).'));
     assert(!gdprText.toLowerCase().includes('dpia'));
-    assert.equal(await page.locator('main a[href="/gdpr/breach-register.pdf"]').count(), 0);
     assert.equal(await page.locator('main a[href="/gdpr/processing-register.csv"]').count(), 1);
     assert.equal(await page.locator('main a[href="/gdpr/breach-register.csv"]').count(), 1);
+    const breachPdfLink = page.locator('main a[href="/gdpr/breach-register.pdf"]');
+    assert.equal(await breachPdfLink.count(), 1);
+    assert.equal(await breachPdfLink.innerText(), 'Download breach register (PDF)');
+    const dpiaLink = page.locator('main a[href="/gdpr/dpia-register.csv"]');
+    assert.equal(await dpiaLink.count(), 1);
+    assert.equal(await dpiaLink.innerText(), 'Download impact assessment register (CSV)');
     assert.equal(await page.locator('main a[href="/admin/gdpr/retention"]').count(), 1);
     assert.equal(await page.locator('main a[href="/admin/people"]').count(), 1);
     assert.equal(await page.locator('main a[href="/gdpr/consent"]').count(), 1);
@@ -448,6 +455,31 @@ async function check() {
     const breachCsvResp = await page.request.get(origin + '/gdpr/breach-register.csv');
     assert.equal(breachCsvResp.status(), 200);
     assert(breachCsvResp.headers()['content-type'].includes('text/csv'));
+    const [breachPdfResp, breachPdfDownload] = await Promise.all([
+      page.waitForResponse(
+        r => new URL(r.url()).pathname === '/gdpr/breach-register.pdf',
+      ),
+      page.waitForEvent('download'),
+      breachPdfLink.click(),
+    ]);
+    assert.equal(breachPdfResp.status(), 200);
+    assert.equal(breachPdfResp.headers()['content-type'], 'application/pdf');
+    assert.equal(breachPdfResp.headers()['cache-control'], 'no-store');
+    assert.equal(breachPdfResp.headers()['x-content-type-options'], 'nosniff');
+    assert.equal(
+      breachPdfResp.headers()['content-disposition'],
+      'attachment; filename="breach-register.pdf"',
+    );
+    assert.equal(breachPdfDownload.suggestedFilename(), 'breach-register.pdf');
+    const breachPdfPath = await breachPdfDownload.path();
+    assert(breachPdfPath);
+    const breachPdfBytes = fs.readFileSync(breachPdfPath);
+    assert(breachPdfBytes.subarray(0, 5).equals(Buffer.from('%PDF-')));
+    assert(breachPdfBytes.toString('latin1').trimEnd().endsWith('%%EOF'));
+    const dpiaCsvResp = await page.request.get(origin + '/gdpr/dpia-register.csv');
+    assert.equal(dpiaCsvResp.status(), 200);
+    assert(dpiaCsvResp.headers()['content-type'].includes('text/csv'));
+    assert((await dpiaCsvResp.text()).trim().length > 0);
 
     await page.locator('a[href="/admin/gdpr/retention"]').focus();
     assert.equal(
@@ -477,6 +509,126 @@ async function check() {
       page.keyboard.press('Enter'),
     ]);
     assert.equal(new URL(page.url()).pathname, '/admin/gdpr');
+
+    // Follow consent from GDPR tools at 360 px via keyboard, exercise synthetic consent & duplicate boundary, and return via Menu.
+    await page.locator('main a[href="/gdpr/consent"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/gdpr/consent',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/gdpr/consent');
+    assert.equal(await page.locator('h1').innerText(), 'Your consent');
+    await checkAxeAndOverflow(page, '/gdpr/consent#from-gdpr', 360);
+
+    await page.locator('form[action="/gdpr/consent"] [name=purpose]').fill('privacy_mobile_check');
+    await page.locator('form[action="/gdpr/consent"] [name=notice_version]').fill('2026-01-v1');
+    await page.locator('form[action="/gdpr/consent"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    const consentGivenText = await page.locator('main').innerText();
+    assert(consentGivenText.includes('Consent recorded.'));
+    assert(consentGivenText.includes('Privacy mobile check'));
+    assert(consentGivenText.includes('2026-01-v1'));
+    await checkAxeAndOverflow(page, '/gdpr/consent#given', 360);
+
+    await page.locator('form[action="/gdpr/consent"] [name=purpose]').fill('privacy_mobile_check');
+    await page.locator('form[action="/gdpr/consent"] [name=notice_version]').fill('2026-01-v1');
+    await page.locator('form[action="/gdpr/consent"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    assert((await page.locator('main').innerText()).includes('You have already given consent for that purpose.'));
+    await checkAxeAndOverflow(page, '/gdpr/consent#duplicate-boundary', 360);
+
+    await page.locator('form[action="/gdpr/consent/withdraw"] [name=purpose]').fill('privacy_mobile_check');
+    await page.locator('form[action="/gdpr/consent/withdraw"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    assert((await page.locator('main').innerText()).includes('Consent withdrawn.'));
+    await checkAxeAndOverflow(page, '/gdpr/consent#withdrawn', 360);
+
+    await page.locator('nav[aria-label="Quick links"] a[href="/menu"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/menu',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/menu');
+    await page.locator('main a[href="/admin/gdpr"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/admin/gdpr',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/admin/gdpr');
+    assert.equal(await page.locator('h1').innerText(), 'GDPR tools');
+
+    // Follow people/erasure from GDPR tools at 360 px via keyboard, inspect erasure entry point without erasing, and return via Menu.
+    await page.locator('main a[href="/admin/people"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/admin/people',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/admin/people');
+    assert.equal(await page.locator('h1').innerText(), 'People');
+    await checkAxeAndOverflow(page, '/admin/people#from-gdpr', 360);
+
+    const selfOwnerCard = page.locator('li', {hasText: 'You'}).first();
+    assert.equal(await selfOwnerCard.locator('form[action$="/erase"]').count(), 0);
+    const journeyEraseCard = page.locator('li', {hasText: journeyEmail});
+    const eraseSummary = journeyEraseCard.locator('details summary', {hasText: 'Erase personal data (GDPR)'});
+    await eraseSummary.focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.tagName),
+      'SUMMARY',
+    );
+    await page.keyboard.press('Enter');
+    const eraseForm = journeyEraseCard.locator('form[action$="/erase"]');
+    await eraseForm.waitFor({state: 'visible'});
+    await page.keyboard.press('Tab');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('name')),
+      'confirm_email',
+    );
+    assert.equal(await eraseForm.locator('input[name="confirm_email"]').count(), 1);
+    assert.equal(await eraseForm.locator('input[name="reason"]').count(), 1);
+    assert.equal(await eraseForm.locator('input[name="code"]').count(), 1);
+    assert.equal(await eraseForm.locator('button[type="submit"]').innerText(), 'Confirm permanent erasure');
+    await checkAxeAndOverflow(page, '/admin/people#erasure-entry', 360);
+    assert((await journeyEraseCard.innerText()).includes(journeyEmail));
+
+    await page.locator('nav[aria-label="Quick links"] a[href="/menu"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/menu',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/menu');
+    await page.locator('main a[href="/admin/gdpr"]').focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('href')),
+      '/admin/gdpr',
+    );
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/admin/gdpr');
+    assert.equal(await page.locator('h1').innerText(), 'GDPR tools');
+    await checkAxeAndOverflow(page, '/admin/gdpr#returned', 360);
   } finally {
     await browser.close();
   }

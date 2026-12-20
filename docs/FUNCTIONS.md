@@ -35,16 +35,25 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.processing_activity_history` | `admin.settings` (All) | Lists append-only snapshots for one processing activity | read only |
 | `core.processing_activity_export` | `admin.settings` (All) | Exports the company processing register as CSV (at most 5,000 activities, otherwise `action.too_large`) and audits the download | read only |
 
-The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`. `GET /admin/gdpr` surfaces only the privacy tools each administrator is allowed to use (`admin.settings` All for processing CSV, breach CSV and read-only retention rules; `admin.people` All for erasure in `/admin/people`; self-session `/gdpr/consent` for consent records).
+The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`. `GET /admin/gdpr` surfaces only the privacy tools each administrator is allowed to use (`admin.settings` All for processing CSV, breach CSV and PDF within the 5,000-row limit, impact assessment CSV and read-only retention rules; `admin.people` All for erasure in `/admin/people`; self-session `/gdpr/consent` for consent records).
 
 | Action | Needs | Does | Emits |
 | --- | --- | --- | --- |
 | `core.breach_record` | `admin.settings` (All) | Records a personal-data breach: awareness time, nature, categories and aggregate counts, role, notification decisions and follow-ups. Refuses individual identifiers | `breach.recorded` |
 | `core.breach_revise` | `admin.settings` (All) | Updates a breach record and appends a revision. The original awareness time stays; changing it also emits `breach.awareness_corrected` | `breach.revised` |
 | `core.breach_list` / `core.breach_history` | `admin.settings` (All) | Lists the company's incidents (with the 72-hour review time and late-entry flag) or one incident's revisions | read only |
-| `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV (at most 5,000 incidents, otherwise `action.too_large`) and audits the download | read only |
+| `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV or PDF (at most 5,000 incidents, otherwise `action.too_large`; PDFs render locally in memory with embedded fonts, bounded pages/bytes and no markup parser) and audits the download | read only |
 
-The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv`. Recording a breach never sends a notification; it only records whether the company decided to notify.
+The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv` and `GET /gdpr/breach-register.pdf`. Recording a breach never sends a notification; it only records whether the company decided to notify.
+
+| Action | Needs | Does | Emits |
+| --- | --- | --- | --- |
+| `core.dpia_record` | `admin.settings` (All) | Records a DPIA screening linked to a processing activity: triggers considered and present, outcome, and the assessment, decision and approval when a DPIA is required. Refuses individual identifiers | `dpia.recorded` |
+| `core.dpia_revise` | `admin.settings` (All) | Updates a DPIA record and appends a revision. Approval is stamped only when `approve` is set; otherwise any earlier approval is cleared | `dpia.revised` |
+| `core.dpia_list` / `core.dpia_history` | `admin.settings` (All) | Lists the company's DPIA records or one record's revisions | read only |
+| `core.dpia_export` | `admin.settings` (All) | Exports the DPIA register as CSV (at most 5,000 records, otherwise `action.too_large`) and audits the download | read only |
+
+The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the same access rules. A decision to proceed needs the full assessment and cannot be taken while residual risk is high.
 | `core.role_save` | `admin.roles` (All) | Implemented in core and `/admin/roles/save`. Creates or edits a role card in the actor's company and replaces its non-restricted grid cells. Each cell is `off` (a refusal), `own`, `team` or `all`; a capability left out is unset. Capabilities must exist in the core list or a plugin manifest; names are unique ignoring case; the owner role and other companies' roles are refused. Owner plugin restrictions (`core.plugin_role_set`) and their underlying grants — including ambiguous pre-0019 plugin-view denies conservatively upgraded to `owner_switch` to prevent inherited-access bypass — are preserved across renames, unrelated edits, and omitted or `off` inputs, and cannot be cleared or raised through `core.role_save`; legacy non-plugin denies and new grid edits stay editable | `role.changed` |
 | `core.role_assign` | `admin.roles` (All) | Implemented in core and `/admin/roles/assign`. Gives a person in the actor's company a same-company role or takes it away, including an invited person. The owner role, erased people, other companies' roles and other companies' people are refused; a repeat is a conflict | `person.role_changed` |
 | `core.roles_list` (read) | `admin.roles` (All) | Acting-company role cards with acting-company member counts, truthful effective grids (`off` overrides any shadowed grant), owner-restricted capabilities, and same-company staff choices for `/admin/roles`; no audit row | (none) |
@@ -63,7 +72,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | --- | --- | --- | --- |
 | `my_work.list` | self | Today, week, month, overdue for the caller | — |
 | `my_work.team_list` | `my_work.team` (Team/All) | Done, due and overdue counts per person | — |
-| `my_work.duty_save` | `my_work.duties` | Creates or edits a recurring duty | `duty.changed` |
+| `my_work.duty_save` | `my_work.duties` | Creates or edits a daily, weekly or monthly duty. The assignee must be inside the caller's scope | `duty.changed` |
 | `my_work.task_complete` | owner of task | Marks done | `task.completed` |
 
 ## projects
