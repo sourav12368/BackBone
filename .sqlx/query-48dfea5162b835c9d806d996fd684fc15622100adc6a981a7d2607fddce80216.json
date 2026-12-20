@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO my_work_duty\n                 (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on)\n                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::date,$9::text::date)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int2",
+        "Int2",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "48dfea5162b835c9d806d996fd684fc15622100adc6a981a7d2607fddce80216"
+}

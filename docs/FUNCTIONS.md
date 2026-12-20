@@ -63,7 +63,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | --- | --- | --- | --- |
 | `my_work.list` | self | Today, week, month, overdue for the caller | — |
 | `my_work.team_list` | `my_work.team` (Team/All) | Done, due and overdue counts per person | — |
-| `my_work.duty_save` | `my_work.duties` | Creates or edits a recurring duty | `duty.changed` |
+| `my_work.duty_save` | `my_work.duties` | Creates or edits a daily, weekly or monthly duty. The assignee must be inside the caller's scope | `duty.changed` |
 | `my_work.task_complete` | owner of task | Marks done | `task.completed` |
 
 ## projects
