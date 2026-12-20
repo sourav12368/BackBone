@@ -2834,3 +2834,155 @@ async fn the_owner_role_and_unknown_records_cannot_be_assigned(pool: PgPool) {
         Err(ActionError::NotFound)
     );
 }
+
+async fn make_group(ctx: &Ctx<'_>, name: &str) -> Uuid {
+    run::<groups::Save>(
+        ctx,
+        groups::GroupInput {
+            id: None,
+            name: name.to_owned(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn groups_are_created_renamed_and_membership_is_managed(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let empty = groups::list(&ctx).await.unwrap();
+    assert!(empty.is_empty());
+    let ops = make_group(&ctx, " Ops ").await;
+    let add = |person, member| groups::MemberInput {
+        group: ops,
+        person,
+        member,
+    };
+    run::<groups::SetMember>(&ctx, add(TARGET, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, add(TARGET, true)).await,
+        Err(ActionError::Conflict)
+    );
+    let rows = groups::list(&ctx).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Ops");
+    assert_eq!(rows[0].members.len(), 1);
+    assert_eq!(rows[0].members[0].id, TARGET);
+    run::<groups::Save>(
+        &ctx,
+        groups::GroupInput {
+            id: Some(ops),
+            name: "Operations".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<groups::SetMember>(&ctx, add(TARGET, false))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, add(TARGET, false)).await,
+        Err(ActionError::Conflict)
+    );
+    let rows = groups::list(&ctx).await.unwrap();
+    assert_eq!(
+        (rows[0].name.as_str(), rows[0].members.len()),
+        ("Operations", 0)
+    );
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind LIKE 'group.%'),
+                (SELECT count(*) FROM audit_entry WHERE action LIKE 'core.group_%')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (4, 4));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn group_changes_refuse_bad_input_unknown_records_and_outsiders(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    let ops = make_group(&ctx, "Ops").await;
+    let save = |id, name: &str| groups::GroupInput {
+        id,
+        name: name.to_owned(),
+    };
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(None, "  ")).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(None, &"x".repeat(61))).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(None, "ops")).await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(Some(Uuid::now_v7()), "Other")).await,
+        Err(ActionError::NotFound)
+    );
+    let member = |group, person| groups::MemberInput {
+        group,
+        person,
+        member: true,
+    };
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, member(ops, Uuid::now_v7())).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, member(Uuid::now_v7(), TARGET)).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<groups::SetMember>(&outsider, member(ops, TARGET)).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<groups::Save>(&outsider, save(None, "Sneaky")).await,
+        Err(ActionError::Denied)
+    );
+    assert!(matches!(
+        groups::list(&outsider).await,
+        Err(ActionError::Denied)
+    ));
+    let (made, members): (i64, i64) = sqlx::query_as(
+        r#"SELECT (SELECT count(*) FROM "group"),(SELECT count(*) FROM group_member)"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((made, members), (1, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn concurrent_membership_changes_leave_one_row(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let ops = make_group(&ctx, "Ops").await;
+    let add = groups::MemberInput {
+        group: ops,
+        person: TARGET,
+        member: true,
+    };
+    let (a, b) = tokio::join!(
+        run::<groups::SetMember>(&ctx, add),
+        run::<groups::SetMember>(&ctx, add)
+    );
+    let mut results = [a, b];
+    results.sort_by_key(|r| r.is_err());
+    assert!(results[0].is_ok());
+    assert_eq!(results[1], Err(ActionError::Conflict));
+    let rows = groups::list(&ctx).await.unwrap();
+    assert_eq!(rows[0].members.len(), 1);
+}

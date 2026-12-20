@@ -6,6 +6,7 @@ pub mod consent;
 mod deactivate;
 pub mod erase;
 pub mod gdpr;
+pub mod groups;
 pub mod install;
 pub mod people;
 pub mod plugins;
