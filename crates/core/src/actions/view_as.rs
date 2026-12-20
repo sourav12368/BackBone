@@ -1,0 +1,152 @@
+//! "View as": a read-only preview of what another person can reach.
+//!
+//! It computes the same answer the server gives that person (decision 0018),
+//! from the stored rows, and never signs in as them: no session, credential or
+//! action runs with their identity, so nothing can be changed through it. Each
+//! preview is an audited action with one event.
+
+use super::{roles::Level, *};
+use crate::plugin::registry;
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct PluginView {
+    pub plugin: String,
+    /// On for the company and not refused to this person.
+    pub available: bool,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub person: Uuid,
+    pub name: String,
+    pub status: String,
+    pub owner: bool,
+    pub roles: Vec<String>,
+    pub plugins: Vec<PluginView>,
+    /// Every capability with its effective level; `off` covers refused and unset.
+    pub capabilities: Vec<super::roles::Cell>,
+}
+
+pub struct ViewAs;
+
+impl Action for ViewAs {
+    const NAME: &'static str = "core.view_as";
+    const CAPABILITY: &'static str = "admin.roles";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = Uuid;
+    type Output = Preview;
+
+    async fn authorize(access: &Access, _: &Uuid, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        if access.scope != Scope::All {
+            return Err(ActionError::Denied);
+        }
+        Ok(Scope::All)
+    }
+
+    async fn execute(
+        _: &Access,
+        person: Uuid,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Preview, Vec<Event>), ActionError> {
+        let preview = build(person, tx).await?;
+        Ok((
+            preview,
+            vec![Event {
+                kind: "person.viewed_as",
+                subject: person,
+            }],
+        ))
+    }
+}
+
+/// Preview the app as `person` sees it. Needs All-scope `admin.roles`; audited.
+pub async fn preview(ctx: &Ctx<'_>, person: Uuid) -> Result<Preview, ActionError> {
+    run::<ViewAs>(ctx, person).await
+}
+
+async fn build(person: Uuid, tx: &mut Tx<'_>) -> Result<Preview, ActionError> {
+    let who = sqlx::query!(
+        "SELECT name, status FROM person WHERE id=$1 AND anonymized_at IS NULL",
+        person
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    let roles = sqlx::query!(
+        "SELECT r.name, r.superadmin FROM person_role pr JOIN role r ON r.id=pr.role_id
+         WHERE pr.person_id=$1 ORDER BY r.name",
+        person
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let rows = sqlx::query!(
+        "SELECT capability, scope FROM person_capability WHERE person_id=$1",
+        person
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let on: Vec<String> = sqlx::query_scalar!("SELECT plugin FROM plugin_state WHERE enabled")
+        .fetch_all(&mut **tx)
+        .await?;
+
+    let owner = roles.iter().any(|r| r.superadmin);
+    let mut by_cap: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for r in &rows {
+        if let (Some(capability), Some(scope)) = (&r.capability, &r.scope) {
+            by_cap.entry(capability).or_default().push(scope);
+        }
+    }
+    // Same rule as the server: owner sees everything, any refusal wins,
+    // otherwise the widest grant, otherwise nothing.
+    let effective = |cap: &str| -> Level {
+        if owner {
+            return Level::All;
+        }
+        let scopes = by_cap.get(cap).map_or(&[][..], Vec::as_slice);
+        if scopes.contains(&"off") {
+            return Level::Off;
+        }
+        [
+            ("all", Level::All),
+            ("team", Level::Team),
+            ("own", Level::Own),
+        ]
+        .into_iter()
+        .find(|(s, _)| scopes.contains(s))
+        .map_or(Level::Off, |(_, l)| l)
+    };
+    let refused = |plugin: &str| {
+        !owner
+            && by_cap
+                .get(format!("{plugin}.view").as_str())
+                .is_some_and(|s| s.contains(&"off"))
+    };
+    let plugins = registry()
+        .map_err(|_| ActionError::Storage)?
+        .values()
+        .map(|p| PluginView {
+            available: on.contains(&p.id)
+                && !refused(&p.id)
+                && effective(&format!("{}.view", p.id)) != Level::Off,
+            plugin: p.id.clone(),
+        })
+        .collect();
+    let capabilities = super::roles::catalogue()?
+        .into_iter()
+        .map(|capability| super::roles::Cell {
+            level: effective(&capability),
+            capability,
+        })
+        .collect();
+    Ok(Preview {
+        person,
+        name: who.name,
+        status: who.status,
+        owner,
+        roles: roles.into_iter().map(|r| r.name).collect(),
+        plugins,
+        capabilities,
+    })
+}

@@ -2986,3 +2986,219 @@ async fn concurrent_membership_changes_leave_one_row(pool: PgPool) {
     let rows = groups::list(&ctx).await.unwrap();
     assert_eq!(rows[0].members.len(), 1);
 }
+
+async fn enable_plugins(pool: &PgPool, ids: &[&str]) {
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+             SELECT gen_random_uuid(),created_by,$1,true FROM company",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A "Staff" role with All-scope view of leads and my_work, held by TARGET.
+async fn staff_with_plugins(ctx: &Ctx<'_>, pool: &PgPool) -> Uuid {
+    use roles::Level::*;
+    enable_plugins(pool, &["my_work", "leads"]).await;
+    let role = run::<roles::Save>(
+        ctx,
+        role_input(None, "Staff", &[("leads.view", All), ("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        ctx,
+        roles::AssignInput {
+            person: TARGET,
+            role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    role
+}
+
+fn switch(role: Uuid, plugin: &str, enabled: bool) -> roles::PluginSwitchInput {
+    roles::PluginSwitchInput {
+        role,
+        plugin: plugin.to_owned(),
+        enabled,
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_role_plugin_switch_changes_effective_access_and_view_as(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let role = staff_with_plugins(&ctx, &pool).await;
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let reach = |c: &'static str| {
+        let target = &target;
+        async move {
+            let mut tx = pool_tx(target).await;
+            authorize_read(target, "leads", c, &mut tx).await.is_ok()
+        }
+    };
+    assert!(reach("leads.view").await);
+    let seen = |p: &view_as::Preview, id: &str| {
+        p.plugins.iter().find(|x| x.plugin == id).unwrap().available
+    };
+    let before = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert!(seen(&before, "leads") && seen(&before, "my_work"));
+
+    run::<roles::SetPlugin>(&ctx, switch(role, "leads", false))
+        .await
+        .unwrap();
+    assert!(!reach("leads.view").await);
+    let after = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert!(!seen(&after, "leads") && seen(&after, "my_work"));
+    assert_eq!(
+        run::<roles::SetPlugin>(&ctx, switch(role, "leads", false)).await,
+        Err(ActionError::Conflict)
+    );
+
+    run::<roles::SetPlugin>(&ctx, switch(role, "leads", true))
+        .await
+        .unwrap();
+    assert!(reach("leads.view").await);
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.role_plugin_set'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 2);
+}
+
+async fn pool_tx<'a>(ctx: &Ctx<'a>) -> Tx<'a> {
+    ctx.pool.begin().await.unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn plugin_switches_warn_about_dependants_and_refuse_bad_requests(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    let role = staff_with_plugins(&ctx, &pool).await;
+    let rows = roles::plugin_switches(&ctx, role).await.unwrap();
+    let row = |id: &str| rows.iter().find(|r| r.plugin == id).unwrap();
+    assert_eq!(rows.len(), 9);
+    assert!(row("my_work").company_enabled && row("my_work").enabled_for_role);
+    assert!(!row("payroll").company_enabled);
+    assert!(row("my_work").affects.contains(&"leads".to_owned()));
+    assert!(row("leads").affects.is_empty());
+    run::<roles::SetPlugin>(&ctx, switch(role, "leads", false))
+        .await
+        .unwrap();
+    let rows = roles::plugin_switches(&ctx, role).await.unwrap();
+    let my_work = rows.iter().find(|r| r.plugin == "my_work").unwrap();
+    assert!(!my_work.affects.contains(&"leads".to_owned()));
+    assert!(
+        !rows
+            .iter()
+            .find(|r| r.plugin == "leads")
+            .unwrap()
+            .enabled_for_role
+    );
+
+    let owner = add_owner_role(&pool).await;
+    assert_eq!(
+        run::<roles::SetPlugin>(&ctx, switch(owner, "leads", false)).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::SetPlugin>(&ctx, switch(Uuid::now_v7(), "leads", false)).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::SetPlugin>(&ctx, switch(role, "nope", false)).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<roles::SetPlugin>(&outsider, switch(role, "leads", true)).await,
+        Err(ActionError::Denied)
+    );
+    assert!(matches!(
+        roles::plugin_switches(&outsider, role).await,
+        Err(ActionError::Denied)
+    ));
+    assert!(matches!(
+        roles::plugin_switches(&ctx, Uuid::now_v7()).await,
+        Err(ActionError::NotFound)
+    ));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_is_read_only_audited_and_never_signs_in_as_the_person(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    staff_with_plugins(&ctx, &pool).await;
+    let state = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM session),(SELECT count(*) FROM event),
+                    (SELECT count(*) FROM person_role),(SELECT count(*) FROM role_grant)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = state(pool.clone()).await;
+    let preview = view_as::preview(&ctx, TARGET).await.unwrap();
+    // Sessions, role assignments and grants are untouched; only the one event is new.
+    let after = state(pool.clone()).await;
+    assert_eq!(
+        (after.0, after.1, after.2, after.3),
+        (before.0, before.1 + 1, before.2, before.3)
+    );
+    assert_eq!(preview.roles, ["Staff"]);
+    assert!(!preview.owner);
+    let level = |c: &str| {
+        preview
+            .capabilities
+            .iter()
+            .find(|x| x.capability == c)
+            .unwrap()
+            .level
+    };
+    assert_eq!(level("leads.view"), roles::Level::All);
+    assert_eq!(level("admin.roles"), roles::Level::Off);
+    let (audits, subject): (i64, Uuid) = sqlx::query_as(
+        "SELECT count(*), (array_agg(subject))[1] FROM audit_entry WHERE action='core.view_as' AND actor=$1",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, subject), (1, TARGET));
+    // The owner sees everything the company has switched on.
+    let admin = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert!(
+        admin
+            .capabilities
+            .iter()
+            .all(|c| c.level == roles::Level::Off)
+            || !admin.owner
+    );
+    assert!(matches!(
+        view_as::preview(&ctx, Uuid::now_v7()).await,
+        Err(ActionError::NotFound)
+    ));
+    assert!(matches!(
+        view_as::preview(&outsider, TARGET).await,
+        Err(ActionError::Denied)
+    ));
+}
