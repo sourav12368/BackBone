@@ -2,6 +2,8 @@ use super::{shell, *};
 use axum::{body::Body, extract::multipart::MultipartRejection, http::Request};
 use backbone_core::{
     actions::{
+        Validate,
+        activity::{self, ActivityAction, ActivityEntry, ActivityPage, ActivityQuery, ActorRef},
         brand::{BrandUpdate, LogoUpdate},
         erase::EraseInput,
         people::{self, InviteInput, PersonRow},
@@ -58,6 +60,10 @@ enum Page {
         invite: InviteForm,
         notice: Option<(&'static str, bool)>,
     },
+    Activity {
+        page: ActivityPage,
+        has_previous: bool,
+    },
     Consent(
         Vec<backbone_core::actions::consent::ConsentRecord>,
         Option<&'static str>,
@@ -90,6 +96,95 @@ fn source_text(kit: &Kit, source: &str) -> String {
 /// A date part of a stored timestamp, so a person reads a day, not microseconds.
 fn date(value: &str) -> &str {
     value.get(..10).unwrap_or(value)
+}
+
+fn activity_actor_text(kit: &Kit, actor: ActorRef) -> String {
+    match actor {
+        ActorRef::System => kit.text("activity-actor-system").unwrap_or_else(|_| {
+            debug_assert!(false, "missing label: activity-actor-system");
+            "System".to_owned()
+        }),
+        ActorRef::Person(id) => {
+            let id_text = id.to_string();
+            kit.text_with("activity-actor-person", &[("id", &id_text)])
+                .unwrap_or_else(|_| {
+                    debug_assert!(false, "missing label: activity-actor-person");
+                    id_text
+                })
+        }
+    }
+}
+
+fn activity_action_key(action: ActivityAction) -> &'static str {
+    match action {
+        ActivityAction::CompanyInstalled => "activity-action-company-installed",
+        ActivityAction::SessionStarted => "activity-action-session-started",
+        ActivityAction::SessionEnded => "activity-action-session-ended",
+        ActivityAction::ResetRequested => "activity-action-reset-requested",
+        ActivityAction::ResetClaimed => "activity-action-reset-claimed",
+        ActivityAction::ResetDelivered => "activity-action-reset-delivered",
+        ActivityAction::ResetCleaned => "activity-action-reset-cleaned",
+        ActivityAction::PasswordChanged => "activity-action-password-changed",
+        ActivityAction::PersonExportedSelf => "activity-action-person-exported-self",
+        ActivityAction::PersonExportedAdmin => "activity-action-person-exported-admin",
+        ActivityAction::ConsentRecorded => "activity-action-consent-recorded",
+        ActivityAction::ConsentWithdrawn => "activity-action-consent-withdrawn",
+        ActivityAction::RegionalSaved => "activity-action-regional-saved",
+        ActivityAction::PersonInvited => "activity-action-person-invited",
+        ActivityAction::PersonDeactivated => "activity-action-person-deactivated",
+        ActivityAction::PersonErased => "activity-action-person-erased",
+        ActivityAction::PersonHoldChanged => "activity-action-person-hold-changed",
+        ActivityAction::RetentionSaved => "activity-action-retention-saved",
+        ActivityAction::ProcessingActivitySaved => "activity-action-processing-activity-saved",
+        ActivityAction::ProcessingRegisterExported => {
+            "activity-action-processing-register-exported"
+        }
+        ActivityAction::BreachRecorded => "activity-action-breach-recorded",
+        ActivityAction::BreachRevised => "activity-action-breach-revised",
+        ActivityAction::BreachRegisterExported => "activity-action-breach-register-exported",
+        ActivityAction::RoleSaved => "activity-action-role-saved",
+        ActivityAction::RoleAssigned => "activity-action-role-assigned",
+        ActivityAction::GroupSaved => "activity-action-group-saved",
+        ActivityAction::GroupMemberChanged => "activity-action-group-member-changed",
+        ActivityAction::ViewedAs => "activity-action-viewed-as",
+        ActivityAction::PluginToggled => "activity-action-plugin-toggled",
+        ActivityAction::PluginRoleChanged => "activity-action-plugin-role-changed",
+        ActivityAction::BrandUpdated => "activity-action-brand-updated",
+        ActivityAction::Unknown => "activity-action-unknown",
+    }
+}
+
+fn activity_sentence(kit: &Kit, entry: &ActivityEntry) -> String {
+    let key = activity_action_key(entry.action);
+    let actor = activity_actor_text(kit, entry.actor);
+    let subject = entry.subject.to_string();
+    kit.text_with(key, &[("actor", &actor), ("subject", &subject)])
+        .unwrap_or_else(|_| {
+            debug_assert!(false, "missing label: {key}");
+            format!("{actor} ({subject})")
+        })
+}
+
+fn activity_time(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 20
+        && bytes[10] == b'T'
+        && bytes.ends_with(b"Z")
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b':'
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && bytes[16] == b':'
+        && bytes[17..19].iter().all(u8::is_ascii_digit)
+    {
+        format!("{} {} UTC", &value[..10], &value[11..19])
+    } else {
+        value.to_owned()
+    }
 }
 
 fn document(
@@ -126,6 +221,7 @@ fn document(
         Page::Region(..) => t("regional"),
         Page::Brand(..) => t("admin-brand"),
         Page::People { .. } => t("admin-people"),
+        Page::Activity { .. } => t("admin-activity"),
         Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
     };
@@ -133,6 +229,7 @@ fn document(
         Page::Region(..) => "/settings/region".to_owned(),
         Page::Brand(..) => "/admin/brand".to_owned(),
         Page::People { .. } => "/admin/people".to_owned(),
+        Page::Activity { .. } => "/admin/activity".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
         Page::Plugin(id) => format!("/app/{id}"),
         Page::Menu => "/menu".to_owned(),
@@ -347,6 +444,68 @@ fn document(
                     {directory}
                 </section>
             }.into_any()
+        },
+        Page::Activity { page, has_previous } => {
+            let entries = if page.items.is_empty() {
+                let (empty_title, empty_text) = if has_previous {
+                    (
+                        t("activity-empty-older-title"),
+                        t("activity-empty-older-text"),
+                    )
+                } else {
+                    (t("activity-empty-title"), t("activity-empty-text"))
+                };
+                shell::empty_state(empty_title, empty_text).into_any()
+            } else {
+                let items = page
+                    .items
+                    .iter()
+                    .map(|entry| {
+                        let sentence = activity_sentence(kit, entry);
+                        let actor_ref = match entry.actor {
+                            ActorRef::System => t("activity-actor-system"),
+                            ActorRef::Person(id) => id.to_string(),
+                        };
+                        let occurred_text = activity_time(&entry.occurred_at);
+                        let subject_ref = entry.subject.to_string();
+                        view! {
+                            <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-2">
+                                <p class="font-medium wrap-anywhere">{sentence}</p>
+                                <dl class="grid min-w-0 gap-1 text-sm text-base-content/80">
+                                    <div class="flex flex-wrap items-baseline gap-x-2">
+                                        <dt class="font-semibold">{t("activity-time-label")}</dt>
+                                        <dd><time datetime=entry.occurred_at.clone()>{occurred_text}</time></dd>
+                                    </div>
+                                    <div class="flex flex-wrap items-baseline gap-x-2">
+                                        <dt class="font-semibold">{t("activity-actor-label")}</dt>
+                                        <dd class="min-w-0 wrap-anywhere font-mono text-xs">{actor_ref}</dd>
+                                    </div>
+                                    <div class="flex flex-wrap items-baseline gap-x-2">
+                                        <dt class="font-semibold">{t("activity-target-label")}</dt>
+                                        <dd class="min-w-0 wrap-anywhere font-mono text-xs">{subject_ref}</dd>
+                                    </div>
+                                </dl>
+                            </li>
+                        }
+                    })
+                    .collect_view();
+                view! { <ol class="grid min-w-0 gap-3">{items}</ol> }.into_any()
+            };
+            view! {
+                <p class="text-base-content/80">{t("activity-info")}</p>
+                {entries}
+                {(has_previous || page.next_before.is_some()).then(|| view! {
+                    <nav aria-label=t("activity-pagination") class="flex flex-wrap items-center justify-between gap-3">
+                        {has_previous.then(|| view! {
+                            <a class="btn btn-outline btn-sm min-h-11" href="/admin/activity">{t("activity-newest")}</a>
+                        })}
+                        {page.next_before.map(|cursor| view! {
+                            <a class="btn btn-outline btn-sm min-h-11 ml-auto" href=format!("/admin/activity?before={cursor}")>{t("activity-older")}</a>
+                        })}
+                    </nav>
+                })}
+            }
+            .into_any()
         },
         Page::Consent(records,message)=>{
             let rows=records.iter().map(|record|view!{
@@ -1553,6 +1712,155 @@ pub(super) async fn save(
     settings_response(auth, headers, Some(input)).await
 }
 
+fn parse_activity_query(query: Option<&str>) -> Result<ActivityQuery, ()> {
+    let mut parsed = ActivityQuery::default();
+    let Some(raw) = query.filter(|q| !q.is_empty()) else {
+        return Ok(parsed);
+    };
+    let mut seen_before = false;
+    let mut seen_limit = false;
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(());
+        };
+        match key {
+            "before" if !seen_before => {
+                seen_before = true;
+                parsed.before = Some(value.parse::<Uuid>().map_err(|_| ())?);
+            }
+            "limit" if !seen_limit => {
+                seen_limit = true;
+                parsed.limit = Some(value.parse::<usize>().map_err(|_| ())?);
+            }
+            _ => return Err(()),
+        }
+    }
+    parsed.validate().map_err(|_| ())?;
+    Ok(parsed)
+}
+
+pub(super) async fn activity(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let theme = theme_cookie(&headers);
+    let enabled = match session_menu(&auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return refusal,
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    let Ok(query) = parse_activity_query(uri.query()) else {
+        return match activity::list(
+            &ctx,
+            ActivityQuery {
+                before: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        {
+            Err(ActionError::Denied) => {
+                render_themed(
+                    auth,
+                    Some(&hash),
+                    theme,
+                    Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+                    StatusCode::FORBIDDEN,
+                )
+                .await
+            }
+            Err(ActionError::Storage) => {
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Error("activity-retry"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await
+            }
+            _ => {
+                render_themed(
+                    auth,
+                    Some(&hash),
+                    theme,
+                    Page::Signed(enabled, Box::new(Page::Error("activity-invalid"))),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await
+            }
+        };
+    };
+    match activity::list(&ctx, query).await {
+        Ok(page) => {
+            render_themed(
+                auth,
+                Some(&hash),
+                theme,
+                Page::Signed(
+                    enabled,
+                    Box::new(Page::Activity {
+                        page,
+                        has_previous: query.before.is_some(),
+                    }),
+                ),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&hash),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_themed(
+                auth,
+                Some(&hash),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error("activity-not-found"))),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_themed(
+                auth,
+                Some(&hash),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error("activity-invalid"))),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("activity-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
 fn consent_status(error: &ActionError) -> StatusCode {
     match error {
         ActionError::Invalid => StatusCode::BAD_REQUEST,
@@ -1904,6 +2212,9 @@ async fn every_screen_renders_with_every_label_present() {
         "export-too-large",
         "brand-retry",
         "people-retry",
+        "activity-retry",
+        "activity-invalid",
+        "activity-not-found",
     ] {
         pages.push(Page::Error(key));
     }
@@ -1982,6 +2293,35 @@ async fn every_screen_renders_with_every_label_present() {
             invite: InviteForm::default(),
             notice: Some(("people-erased-ok", false)),
         },
+        Page::Activity {
+            page: ActivityPage {
+                items: vec![],
+                next_before: None,
+            },
+            has_previous: false,
+        },
+        Page::Activity {
+            page: ActivityPage {
+                items: vec![
+                    ActivityEntry {
+                        id: Uuid::from_u128(10),
+                        actor: ActorRef::Person(Uuid::from_u128(1)),
+                        action: ActivityAction::PersonInvited,
+                        subject: Uuid::from_u128(2),
+                        occurred_at: "2026-12-20T12:00:00.000000Z".to_owned(),
+                    },
+                    ActivityEntry {
+                        id: Uuid::from_u128(9),
+                        actor: ActorRef::System,
+                        action: ActivityAction::Unknown,
+                        subject: Uuid::from_u128(3),
+                        occurred_at: "2026-12-20T11:59:00.000000Z".to_owned(),
+                    },
+                ],
+                next_before: Some(Uuid::from_u128(9)),
+            },
+            has_previous: true,
+        },
         Page::Consent(Vec::new(), Some("consent-given-ok")),
         Page::Plugin("leads"),
         Page::Error("page-missing"),
@@ -2057,11 +2397,11 @@ async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
     assert_eq!(body.matches("<h1").count(), 1);
     assert!(body.contains(r#"href="/admin/people""#));
     assert!(body.contains(r#"href="/admin/brand""#));
+    assert!(body.contains(r#"href="/admin/activity""#));
     for unfinished in [
         "/admin/roles",
         "/admin/groups",
         "/admin/plugins",
-        "/admin/activity",
         "/admin/gdpr",
     ] {
         assert!(
@@ -2133,4 +2473,181 @@ async fn the_regional_form_shows_non_default_settings() {
         assert!(body.contains(selected), "form does not show {selected}");
     }
     assert!(!body.contains(r#"value="GBP" selected"#));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn activity_sentences_cover_every_action_and_safe_fallbacks() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
+    let actor_id = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    let subject_id = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111);
+    let all_actions = [
+        ActivityAction::CompanyInstalled,
+        ActivityAction::SessionStarted,
+        ActivityAction::SessionEnded,
+        ActivityAction::ResetRequested,
+        ActivityAction::ResetClaimed,
+        ActivityAction::ResetDelivered,
+        ActivityAction::ResetCleaned,
+        ActivityAction::PasswordChanged,
+        ActivityAction::PersonExportedSelf,
+        ActivityAction::PersonExportedAdmin,
+        ActivityAction::ConsentRecorded,
+        ActivityAction::ConsentWithdrawn,
+        ActivityAction::RegionalSaved,
+        ActivityAction::PersonInvited,
+        ActivityAction::PersonDeactivated,
+        ActivityAction::PersonErased,
+        ActivityAction::PersonHoldChanged,
+        ActivityAction::RetentionSaved,
+        ActivityAction::ProcessingActivitySaved,
+        ActivityAction::ProcessingRegisterExported,
+        ActivityAction::BreachRecorded,
+        ActivityAction::BreachRevised,
+        ActivityAction::BreachRegisterExported,
+        ActivityAction::RoleSaved,
+        ActivityAction::RoleAssigned,
+        ActivityAction::GroupSaved,
+        ActivityAction::GroupMemberChanged,
+        ActivityAction::ViewedAs,
+        ActivityAction::PluginToggled,
+        ActivityAction::PluginRoleChanged,
+        ActivityAction::BrandUpdated,
+        ActivityAction::Unknown,
+    ];
+    for action in all_actions {
+        for actor in [ActorRef::Person(actor_id), ActorRef::System] {
+            let entry = ActivityEntry {
+                id: Uuid::from_u128(42),
+                actor,
+                action,
+                subject: subject_id,
+                occurred_at: "2026-12-20T18:30:05.123456Z".to_owned(),
+            };
+            let sentence = activity_sentence(&kit, &entry);
+            assert!(!sentence.is_empty(), "empty sentence for {action:?}");
+            assert!(
+                sentence.contains(&subject_id.to_string()),
+                "sentence missing subject ref for {action:?}: {sentence}"
+            );
+            assert!(
+                !sentence.contains("core.") && !sentence.contains('{') && !sentence.contains('}'),
+                "raw action or template leaked for {action:?}: {sentence}"
+            );
+        }
+    }
+
+    // Direction-ambiguous actions must not claim add vs remove / enable vs disable / place vs release.
+    let role_assign = activity_sentence(
+        &kit,
+        &ActivityEntry {
+            id: Uuid::from_u128(1),
+            actor: ActorRef::Person(actor_id),
+            action: ActivityAction::RoleAssigned,
+            subject: subject_id,
+            occurred_at: "2026-12-20T18:30:05.123456Z".to_owned(),
+        },
+    );
+    let lower_role = role_assign.to_ascii_lowercase();
+    assert!(
+        !lower_role.contains("added")
+            && !lower_role.contains("removed")
+            && !lower_role.contains("assigned role")
+            && !lower_role.contains("unassigned"),
+        "role assignment sentence claimed direction: {role_assign}"
+    );
+
+    let plugin_role = activity_sentence(
+        &kit,
+        &ActivityEntry {
+            id: Uuid::from_u128(2),
+            actor: ActorRef::Person(actor_id),
+            action: ActivityAction::PluginRoleChanged,
+            subject: subject_id,
+            occurred_at: "2026-12-20T18:30:05.123456Z".to_owned(),
+        },
+    );
+    let lower_plugin_role = plugin_role.to_ascii_lowercase();
+    assert!(
+        !lower_plugin_role.contains("restricted")
+            && !lower_plugin_role.contains("restored")
+            && !lower_plugin_role.contains("allowed"),
+        "plugin role sentence claimed direction: {plugin_role}"
+    );
+
+    // Unknown action collapses safely and rendered page contains no raw JSON, secrets, or personal data.
+    let page_html = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::Activity {
+            page: ActivityPage {
+                items: vec![
+                    ActivityEntry {
+                        id: Uuid::from_u128(10),
+                        actor: ActorRef::Person(actor_id),
+                        action: ActivityAction::from_action_name(
+                            "custom.secret: Alice <alice@example.invalid> code=999111",
+                        ),
+                        subject: subject_id,
+                        occurred_at: "2026-12-20T18:30:05.123456Z".to_owned(),
+                    },
+                    ActivityEntry {
+                        id: Uuid::from_u128(9),
+                        actor: ActorRef::System,
+                        action: ActivityAction::ResetRequested,
+                        subject: subject_id,
+                        occurred_at: "2026-12-20T18:29:00Z".to_owned(),
+                    },
+                ],
+                next_before: Some(Uuid::from_u128(9)),
+            },
+            has_previous: true,
+        }),
+    ))
+    .await;
+    assert!(page_html.contains("2026-12-20 18:30:05 UTC"));
+    assert!(page_html.contains("2026-12-20 18:29:00 UTC"));
+    assert!(page_html.contains(r#"href="/admin/activity""#));
+    assert!(page_html.contains(&format!(
+        r#"href="/admin/activity?before={}""#,
+        Uuid::from_u128(9)
+    )));
+    assert!(page_html.contains("Back to latest"));
+    assert!(page_html.contains("Older entries"));
+    assert!(page_html.contains("wrap-anywhere"));
+    assert!(page_html.contains("min-h-11"));
+    assert!(!page_html.contains("Alice"));
+    assert!(!page_html.contains("alice@example.invalid"));
+    assert!(!page_html.contains("999111"));
+    assert!(!page_html.contains("custom.secret"));
+    let main_start = page_html.find("<main").unwrap();
+    let main_end = page_html.find("</main>").unwrap();
+    assert!(!page_html[main_start..main_end].contains("<form"));
+    assert_eq!(page_html.matches("<h1").count(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn activity_query_parser_handles_valid_and_invalid_inputs() {
+    let cursor = Uuid::from_u128(7);
+    assert_eq!(parse_activity_query(None), Ok(ActivityQuery::default()));
+    assert_eq!(parse_activity_query(Some("")), Ok(ActivityQuery::default()));
+    assert_eq!(
+        parse_activity_query(Some(&format!("before={cursor}&limit=25"))),
+        Ok(ActivityQuery {
+            before: Some(cursor),
+            limit: Some(25),
+        })
+    );
+    for bad in [
+        "before=not-a-uuid",
+        &format!("before={}", Uuid::nil()),
+        "limit=0",
+        "limit=101",
+        &format!("before={cursor}&before={cursor}"),
+        "extra=1",
+        "barekey",
+    ] {
+        assert!(parse_activity_query(Some(bad)).is_err(), "accepted {bad}");
+    }
 }

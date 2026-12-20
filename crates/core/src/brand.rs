@@ -410,6 +410,7 @@ impl Kit {
                 .parse::<unic_langid::LanguageIdentifier>()
                 .map_err(|_| "brand-label")?,
         ]);
+        messages.set_use_isolating(false);
         messages
             .add_resource(FluentResource::try_new(dictionary.into()).map_err(|_| "brand-label")?)
             .map_err(|_| "brand-label")?;
@@ -479,7 +480,14 @@ impl Kit {
     }
 
     pub fn text(&self, key: &str) -> Result<String> {
-        if let Some(value) = self.labels.get(key) {
+        self.text_with(key, &[])
+    }
+
+    /// Resolve a translated label, interpolating any Fluent arguments in `vars`.
+    pub fn text_with(&self, key: &str, vars: &[(&str, &str)]) -> Result<String> {
+        if vars.is_empty()
+            && let Some(value) = self.labels.get(key)
+        {
             return Ok(value.clone());
         }
         let pattern = self
@@ -489,6 +497,9 @@ impl Kit {
             .ok_or("brand-label")?;
         let mut args = FluentArgs::new();
         args.set("vendor", self.vendor.name.as_str());
+        for &(name, value) in vars {
+            args.set(name, value);
+        }
         let mut errors = vec![];
         let result = self
             .messages

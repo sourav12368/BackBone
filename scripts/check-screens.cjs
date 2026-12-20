@@ -36,7 +36,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/activity']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({
@@ -149,7 +149,7 @@ async function check() {
     ]);
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), systemDarkBg);
-    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/app/my_work']) {
+    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/activity', '/app/my_work']) {
       await page.goto(origin + themedRoute);
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
       for (const width of [360, 1280]) {
@@ -169,6 +169,20 @@ async function check() {
     });
     assert.equal(disableResp.status(), 204);
     assert.equal((await page.goto(origin + '/app/my_work')).status(), 404);
+
+    // Verify M2 activity log sentences at 360 px: readable, reference-only, and accessible.
+    await page.setViewportSize({width: 360, height: 850});
+    const activityResp = await page.goto(origin + '/admin/activity');
+    assert.equal(activityResp.status(), 200);
+    assert.equal(await page.locator('h1').innerText(), 'Activity log');
+    const activityText = await page.locator('main').innerText();
+    assert(activityText.includes('invited staff member'));
+    assert(activityText.includes('deactivated staff member'));
+    assert(activityText.includes('changed feature switch'));
+    assert(!activityText.includes(inviteEmail));
+    assert(!activityText.includes('Smoke Staff'));
+    assert(!activityText.includes('core.'));
+    await checkAxeAndOverflow(page, '/admin/activity#populated', 360);
   } finally {
     await browser.close();
   }
