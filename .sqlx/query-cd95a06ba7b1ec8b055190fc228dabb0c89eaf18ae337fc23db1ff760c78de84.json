@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM person_role WHERE person_id=$1 AND role_id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd95a06ba7b1ec8b055190fc228dabb0c89eaf18ae337fc23db1ff760c78de84"
+}

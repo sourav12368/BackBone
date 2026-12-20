@@ -107,6 +107,50 @@ still require the staging host.
 - **Rollback**: switch traffic back to the previous image. If a migration must be undone, restore the pre-update backup (rare, because of expand-then-contract).
 - **Waves**: staging, then one pilot client, then the rest.
 
+### Publish and switch a release
+
+1. Protect the production-release environment, tags and main branch.
+   Confirm the container package is private. Keep an Ed25519 signing key
+   in the environment secret RELEASE_ED25519. Pin its independently
+   authenticated public PEM at `/etc/install/release.pub` on the VPS.
+   Require OpenSSL 3, a read-only registry login and the expected repository
+   without a tag in IMAGE_REPOSITORY in the private site configuration.
+2. After all required checks pass, tag that main commit with a version such
+   as `v1.2.3`. Run the private release workflow from main for that tag.
+   It checks main CI, builds the image and signs a manifest binding the tag,
+   immutable registry digest and database grant script. Keep the signed
+   artifact with the release. Never choose the signer from the download.
+3. Test the actual previous and candidate releases on isolated staging.
+   Confirm old and new restricted-role queries and worker behaviour on the
+   expanded schema. The current Compose services run cleanup only. Keep
+   outbound delivery disabled during overlap. If workers have external
+   effects, stop rollout until single-worker operation is verified.
+4. Use the reviewed production Compose file and installer with persistent
+   proxy configuration. Before the first upgrade of an existing blue install,
+   recreate just the edge with the new resume command and check HTTPS.
+   Keep the root-owned deploy directory in place. Extract the signed bundle
+   to a separate directory. Freeze file writes and run
+   `sudo /opt/install/deploy/update.sh upgrade /secure/release v1.2.3`.
+   Check the backup result, active slot, public readiness and a normal
+   signed-in workflow. Record the digest and elapsed time. Proceed to one
+   pilot and subsequent waves only after owner approval.
+5. On regression run `sudo /opt/install/deploy/update.sh rollback`.
+   This checks the retained container identity and health, reloads the
+   proxy and leaves the expanded schema intact. Confirm traffic and data.
+   Preserve both containers and the proxy configuration volume. After the
+   first switch, use the updater for subsequent releases. A fresh Compose
+   up or a manual proxy reload with defaults can route to the wrong slot.
+   If interrupted, compare the active marker under `/var/lib/install` with
+   the saved proxy upstream and inspect both containers before retrying.
+   If neither release is safe, isolate traffic and workers and follow the
+   recovery runbook below. Never apply a reverse migration to live data.
+
+The installer CI drill starts with the revision before migration 0016.
+It tests rejection of unsigned and modified manifests, failed backup,
+both retention columns under the restricted role, proxy restart, refusal
+of an unhealthy rollback target and switch-back with the company intact.
+It uses a disposable registry and keys. Always repeat for the actual pair.
+
 ## Backups
 
 Nightly encrypted database and file backups copied off the server; 30 daily and 12 monthly kept. A weekly automated restore into a scratch database reports pass or fail. Targets: lose at most 24 hours (minutes with WAL archiving), back within 2 hours.

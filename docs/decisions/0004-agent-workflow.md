@@ -4,6 +4,8 @@
 - Date: 2026-12-14
 - Decided by: Owner (approved)
 
+[Decision 0030](0030-milestone-workflow.md) supersedes the role assignments in this decision.
+
 ## Context
 
 Several AI agents and the owner work on the same code. Without clear roles and one shared record, work gets duplicated or lost.
