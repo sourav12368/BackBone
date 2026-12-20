@@ -5,6 +5,7 @@ use uuid::Uuid;
 pub mod activity;
 pub mod brand;
 pub mod breach;
+mod breach_pdf;
 pub mod consent;
 mod deactivate;
 pub mod dpia;

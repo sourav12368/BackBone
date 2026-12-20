@@ -32,6 +32,14 @@ pub struct BrandOverride {
     pub logo_removed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrintPalette {
+    pub ink: [u8; 3],
+    pub muted_ink: [u8; 3],
+    pub rule_dark: [u8; 3],
+    pub rule_light: [u8; 3],
+}
+
 pub struct Kit {
     pub name: String,
     pub vendor: Vendor,
@@ -456,6 +464,86 @@ impl Kit {
         validate_accent_tokens(&self.tokens, &self.font, colour).map(|(hex, _)| hex)
     }
 
+    /// Derive print colours for white paper from the kit's validated tokens
+    /// (and optional company accent override) with guaranteed WCAG contrast.
+    pub fn print_palette(&self, accent_override: Option<&str>) -> Result<PrintPalette> {
+        let white = [255, 255, 255];
+        let white_lum = rgb_luminance(white);
+        let base_100 = parse_rgb(self.tokens.get("base-100").ok_or("brand-colour")?)?;
+        let base_300 = parse_rgb(self.tokens.get("base-300").ok_or("brand-colour")?)?;
+        let base_content = parse_rgb(self.tokens.get("base-content").ok_or("brand-colour")?)?;
+        let base_ink = if rgb_luminance(base_content) <= rgb_luminance(base_100) {
+            base_content
+        } else {
+            base_100
+        };
+
+        let ink = if contrast_ratio(rgb_luminance(base_ink), white_lum) >= 7.0 {
+            base_ink
+        } else {
+            let mut lo = 0.0_f64;
+            let mut hi = 1.0_f64;
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if contrast_ratio(rgb_luminance(scale_rgb(base_ink, mid)), white_lum) >= 7.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            scale_rgb(base_ink, lo)
+        };
+
+        // Lighten `ink` toward white paper while keeping >= 4.6:1 readable AA contrast.
+        let muted_ink = {
+            let mut lo = 0.0_f64;
+            let mut hi = 1.0_f64;
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if contrast_ratio(rgb_luminance(mix_rgb(ink, white, mid)), white_lum) >= 4.6 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            mix_rgb(ink, white, lo)
+        };
+
+        let primary_hex = match accent_override {
+            Some(colour) => self.validate_accent(colour)?,
+            None => self.tokens.get("primary").ok_or("brand-colour")?.clone(),
+        };
+        let base_rule_dark = parse_rgb(&primary_hex)?;
+        let rule_dark = if contrast_ratio(rgb_luminance(base_rule_dark), white_lum) >= 3.0 {
+            base_rule_dark
+        } else {
+            ink
+        };
+
+        let rule_light = if contrast_ratio(rgb_luminance(base_300), white_lum) >= 1.3 {
+            base_300
+        } else {
+            let mut lo = 0.0_f64;
+            let mut hi = 1.0_f64;
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if contrast_ratio(rgb_luminance(mix_rgb(base_300, ink, mid)), white_lum) >= 1.3 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            mix_rgb(base_300, ink, hi)
+        };
+
+        Ok(PrintPalette {
+            ink,
+            muted_ink,
+            rule_dark,
+            rule_light,
+        })
+    }
+
     pub fn theme_css(&self, accent_colour: Option<&str>) -> Result<String> {
         match accent_colour {
             Some(colour) => {
@@ -708,5 +796,23 @@ error-content = "#fffaf5"
         assert!(overridden_css.contains("--color-primary:#1e4b7a;"));
         assert!(overridden_css.contains("--color-base-100:#241621;"));
         assert!(overridden_css.contains("--color-base-content:#f2ebe0;"));
+
+        let default_kit = Kit::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand"),
+            "default",
+            include_str!("../../web/locales/en-GB.ftl"),
+        )
+        .unwrap();
+        let default_print = default_kit.print_palette(None).unwrap();
+        let plum_print = kit.print_palette(Some("#1e4b7a")).unwrap();
+        assert_ne!(default_print, plum_print);
+        let white_lum = rgb_luminance([255, 255, 255]);
+        for palette in [default_print, plum_print] {
+            assert!(contrast_ratio(rgb_luminance(palette.ink), white_lum) >= 7.0);
+            assert!(contrast_ratio(rgb_luminance(palette.muted_ink), white_lum) >= 4.5);
+            assert!(contrast_ratio(rgb_luminance(palette.rule_dark), white_lum) >= 3.0);
+            assert!(contrast_ratio(rgb_luminance(palette.rule_light), white_lum) >= 1.25);
+        }
+        assert_eq!(plum_print.rule_dark, [0x1e, 0x4b, 0x7a]);
     }
 }

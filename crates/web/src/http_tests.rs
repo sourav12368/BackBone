@@ -70,6 +70,11 @@ fn post<'a>(
 }
 
 async fn send(app: &Router, call: Call<'_>) -> (StatusCode, HeaderMap) {
+    let (status, headers, _) = send_bytes(app, call).await;
+    (status, headers)
+}
+
+async fn send_bytes(app: &Router, call: Call<'_>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut request = Request::builder().method(call.method).uri(call.path);
     if let Some(cookie) = call.cookie {
         request = request.header(header::COOKIE, cookie);
@@ -82,7 +87,13 @@ async fn send(app: &Router, call: Call<'_>) -> (StatusCode, HeaderMap) {
         .body(Body::from(call.body.to_owned()))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
-    (response.status(), response.headers().clone())
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 2_000_000)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, bytes)
 }
 
 async fn send_multipart(
@@ -253,6 +264,8 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::OK);
     let (status, _) = send(&app, get("/admin/activity", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, get("/gdpr/breach-register.pdf", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
     let (status, _) = send(&app, get("/admin/gdpr", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = send(&app, get("/admin/gdpr/retention", Some(&cookie))).await;
@@ -330,7 +343,10 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::FORBIDDEN, "gdpr tools read");
     let (status, _) = send(&app, get("/admin/gdpr/retention", Some(&cookie))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "gdpr retention read");
-    for path in ["/people/00000000-0000-0000-0000-000000000009/export"] {
+    for path in [
+        "/people/00000000-0000-0000-0000-000000000009/export",
+        "/gdpr/breach-register.pdf",
+    ] {
         let (status, _) = send(&app, get(path, Some(&cookie))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
@@ -396,6 +412,7 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         get("/gdpr/export", None),
         get("/gdpr/processing-register.csv", None),
         get("/gdpr/breach-register.csv", None),
+        get("/gdpr/breach-register.pdf", None),
         get("/gdpr/dpia-register.csv", None),
     ];
     for call in calls {
@@ -545,6 +562,190 @@ async fn owner_downloads_the_breach_register_as_a_no_store_attachment(pool: PgPo
         headers[header::CONTENT_DISPOSITION],
         "attachment; filename=\"breach-register.csv\""
     );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn owner_downloads_the_breach_register_pdf_with_scope_audit_and_rate_limit(pool: PgPool) {
+    use backbone_core::actions::{
+        Ctx,
+        breach::{self, BreachFields, FollowUp},
+    };
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let app = app(&app_pool);
+    let cookie = sign_in(&app, &owner, None).await;
+    let raw_token = cookie.strip_prefix("__Host-session=").unwrap();
+    let owner_hash = backbone_core::actions::sessions::digest(raw_token).unwrap();
+    let ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    let (actor_id, company_id): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT id, company_id FROM person WHERE email='owner@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Seed a realistic synthetic non-ASCII breach in the owner's company and a
+    // second company's breach to prove company scope holds over HTTP.
+    let fields = BreachFields {
+        aware_at: "2026-12-19T10:00:00Z".to_owned(),
+        incident_started_at: Some("2026-12-19T08:00:00Z".to_owned()),
+        incident_ended_at: None,
+        title: "Paie Müller — Łódź (£12 500 / €14 200)".to_owned(),
+        nature: vec!["confidentiality".to_owned()],
+        description: "Accès erroné aux relevés de congés à München & Zürich.".to_owned(),
+        systems_affected: vec!["paie".to_owned()],
+        data_categories: vec!["données de rémunération".to_owned()],
+        approx_data_subjects: Some(18),
+        approx_records: Some(18),
+        likely_consequences: "Exposition limitée aux équipes internes.".to_owned(),
+        containment: "Accès révoqué et mots de passe réinitialisés.".to_owned(),
+        remediation: Some("Revue trimestrielle des rôles.".to_owned()),
+        processing_role: "controller".to_owned(),
+        controller_contact: None,
+        privacy_contact: "dpo@example.invalid".to_owned(),
+        risk_assessment: "risk".to_owned(),
+        authority_decision: "notify".to_owned(),
+        authority_rationale: Some("Risque potentiel pour la confidentialité.".to_owned()),
+        authority_notified_at: Some("2026-12-20T05:00:00Z".to_owned()),
+        authority_reference: Some("CNIL-REF-42".to_owned()),
+        individuals_decision: "no_notify".to_owned(),
+        individuals_rationale: Some("Risque élevé écarté après révocation immédiate.".to_owned()),
+        individuals_notified_at: None,
+        individuals_reference: None,
+        status: "under_review".to_owned(),
+        owner_id: actor_id,
+        review_due_on: Some("2026-12-23".to_owned()),
+        follow_ups: vec![FollowUp {
+            action: "Vérifier les accès paie".to_owned(),
+            due_on: "2026-12-30".to_owned(),
+            done: false,
+        }],
+    };
+    breach::record(&ctx, fields).await.unwrap();
+
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES (gen_random_uuid(),$1,'Foreign Co','UTC','GBP',1,'GB') RETURNING id",
+    )
+    .bind(actor_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO breach_incident (id,created_by,company_id,aware_at_original,aware_at,title,
+            nature,description,systems_affected,data_categories,likely_consequences,containment,
+            processing_role,privacy_contact,risk_assessment,authority_decision,
+            individuals_decision,status,owner_id)
+         VALUES ($1,$2,$3,now(),now(),'Foreign breach',ARRAY['integrity'],'d',ARRAY['s'],
+            ARRAY['c'],'l','c','controller','p@example.invalid','unlikely','pending','pending',
+            'open',$2)",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(actor_id)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, headers, body) =
+        send_bytes(&app, get("/gdpr/breach-register.pdf", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"breach-register.pdf\""
+    );
+    assert!(body.starts_with(b"%PDF-"));
+    assert!(String::from_utf8_lossy(&body).trim_end().ends_with("%%EOF"));
+
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.breach_export'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 1);
+
+    // A team-scoped admin.settings user is refused with 403 and writes no audit entry.
+    let staff_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$3,'Team Admin','team.settings@example.invalid','active')",
+    )
+    .bind(staff_id)
+    .bind(company_id)
+    .bind(actor_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let role_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO role (id,created_by,name,superadmin) VALUES ($1,$2,'Team Admin',false)",
+    )
+    .bind(role_id)
+    .bind(actor_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         VALUES ($1,$2,$3,'admin.settings','team')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(actor_id)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO person_role (id,created_by,person_id,role_id) VALUES ($1,$2,$3,$4)")
+        .bind(uuid::Uuid::now_v7())
+        .bind(actor_id)
+        .bind(staff_id)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let team_raw = "22".repeat(32);
+    let team_hash = backbone_core::actions::sessions::digest(&team_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES ($1,$2,$2,$3,clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(staff_id)
+    .bind(&team_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let team_cookie = format!("__Host-session={team_raw}");
+    let (denied_status, _, denied_body) =
+        send_bytes(&app, get("/gdpr/breach-register.pdf", Some(&team_cookie))).await;
+    assert_eq!(denied_status, StatusCode::FORBIDDEN);
+    assert!(denied_body.is_empty());
+
+    // Rate limit: 8 downloads per session per minute succeed, the 9th returns 429.
+    for attempt in 2..=8 {
+        let (st, _, _) = send_bytes(&app, get("/gdpr/breach-register.pdf", Some(&cookie))).await;
+        assert_eq!(st, StatusCode::OK, "attempt {attempt}");
+    }
+    let (limited, _, _) = send_bytes(&app, get("/gdpr/breach-register.pdf", Some(&cookie))).await;
+    assert_eq!(limited, StatusCode::TOO_MANY_REQUESTS);
+
+    let audits_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.breach_export'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits_after, 8);
 }
 
 async fn body_text(app: &Router, path: &str, cookie: Option<&str>) -> (StatusCode, String) {
@@ -3872,6 +4073,8 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         "GDPR tools",
         r#"href="/gdpr/processing-register.csv""#,
         r#"href="/gdpr/breach-register.csv""#,
+        r#"href="/gdpr/breach-register.pdf""#,
+        "Download breach register (PDF)",
         r#"href="/gdpr/dpia-register.csv""#,
         r#"href="/admin/gdpr/retention""#,
         r#"href="/admin/people""#,
@@ -3885,7 +4088,6 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     ] {
         assert!(tools_html.contains(needle), "missing {needle}");
     }
-    assert!(!tools_html.contains("breach-register.pdf"));
 
     let (ret_status, ret_html) =
         body_text(&router, "/admin/gdpr/retention", Some(&owner_cookie)).await;
@@ -3926,6 +4128,19 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     )
     .await;
     assert_eq!(breach_csv_status, StatusCode::OK);
+    let (breach_pdf_status, breach_pdf_headers, breach_pdf_bytes) = send_bytes(
+        &router,
+        get("/gdpr/breach-register.pdf", Some(&owner_cookie)),
+    )
+    .await;
+    assert_eq!(breach_pdf_status, StatusCode::OK);
+    assert_eq!(breach_pdf_headers[header::CONTENT_TYPE], "application/pdf");
+    assert!(breach_pdf_bytes.starts_with(b"%PDF-"));
+    assert!(
+        String::from_utf8_lossy(&breach_pdf_bytes)
+            .trim_end()
+            .ends_with("%%EOF")
+    );
     let (dpia_csv_status, _) =
         send(&router, get("/gdpr/dpia-register.csv", Some(&owner_cookie))).await;
     assert_eq!(dpia_csv_status, StatusCode::OK);
@@ -4136,10 +4351,13 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
             assert_eq!(status, StatusCode::FORBIDDEN, "{label} {path}");
             assert!(!html.contains("/gdpr/processing-register.csv"));
             assert!(!html.contains("/gdpr/breach-register.csv"));
+            assert!(!html.contains("/gdpr/breach-register.pdf"));
             assert!(!html.contains("/gdpr/dpia-register.csv"));
             assert!(!html.contains("/admin/gdpr/retention"));
             assert!(!html.contains("non-owner staff accounts"));
         }
+        let (pdf_status, _) = send(&router, get("/gdpr/breach-register.pdf", Some(cookie))).await;
+        assert_eq!(pdf_status, StatusCode::FORBIDDEN, "{label} breach pdf");
     }
 
     // admin.settings (All) sees registers + retention + self consent, never People/erasure.
@@ -4148,11 +4366,20 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     let so_main = &so_html[so_html.find("<main").unwrap()..so_html.find("</main>").unwrap()];
     assert!(so_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(so_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(so_main.contains(r#"href="/gdpr/breach-register.pdf""#));
     assert!(so_main.contains(r#"href="/gdpr/dpia-register.csv""#));
     assert!(so_main.contains(r#"href="/admin/gdpr/retention""#));
     assert!(so_main.contains(r#"href="/gdpr/consent""#));
     assert!(!so_main.contains(r#"href="/admin/people""#));
     assert!(!so_main.contains("non-owner staff accounts"));
+    let (so_pdf_status, so_pdf_headers, so_pdf_bytes) = send_bytes(
+        &router,
+        get("/gdpr/breach-register.pdf", Some(&settings_only_cookie)),
+    )
+    .await;
+    assert_eq!(so_pdf_status, StatusCode::OK);
+    assert_eq!(so_pdf_headers[header::CONTENT_TYPE], "application/pdf");
+    assert!(so_pdf_bytes.starts_with(b"%PDF-"));
     let (so_ret_status, _) = body_text(
         &router,
         "/admin/gdpr/retention",
@@ -4169,12 +4396,14 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     assert!(po_main.contains(r#"href="/gdpr/consent""#));
     assert!(!po_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(!po_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!po_main.contains(r#"href="/gdpr/breach-register.pdf""#));
     assert!(!po_main.contains(r#"href="/gdpr/dpia-register.csv""#));
     assert!(!po_main.contains(r#"href="/admin/gdpr/retention""#));
     for path in [
         "/admin/gdpr/retention",
         "/gdpr/processing-register.csv",
         "/gdpr/breach-register.csv",
+        "/gdpr/breach-register.pdf",
         "/gdpr/dpia-register.csv",
     ] {
         let (st, _) = body_text(&router, path, Some(&people_only_cookie)).await;
@@ -4190,4 +4419,65 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         let (status, _) = body_text(&router, path, Some(&owner_cookie)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "expired {path}");
     }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn gdpr_tools_hides_oversized_breach_downloads_and_refuses_pdf_over_limit(pool: PgPool) {
+    use backbone_core::actions::breach;
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+    let owner_cookie = sign_in(&router, &owner, None).await;
+
+    let (owner_id, company_id): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT id, company_id FROM person WHERE email = 'owner@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO breach_incident (
+            id, created_by, company_id, aware_at_original, aware_at, title,
+            nature, description, systems_affected, data_categories,
+            likely_consequences, containment, processing_role, privacy_contact,
+            risk_assessment, authority_decision, individuals_decision, status, owner_id
+         )
+         SELECT gen_random_uuid(), $1, $2, now(), now(), 'Incident ' || n,
+                ARRAY['confidentiality'], 'Synthetic bulk breach', ARRAY['mail'], ARRAY['names'],
+                'Low exposure', 'Contained', 'controller', 'privacy@example.invalid',
+                'unlikely', 'pending', 'pending', 'open', $1
+         FROM generate_series(1, $3) AS n",
+    )
+    .bind(owner_id)
+    .bind(company_id)
+    .bind(breach::REGISTER_ROW_CAP as i64 + 1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, html) = body_text(&router, "/admin/gdpr", Some(&owner_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let main = &html[html.find("<main").unwrap()..html.find("</main>").unwrap()];
+    assert!(main.contains("5,000-row single-download limit"));
+    assert!(main.contains(r#"href="/gdpr/processing-register.csv""#));
+    assert!(main.contains(r#"href="/gdpr/dpia-register.csv""#));
+    assert!(!main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!main.contains(r#"href="/gdpr/breach-register.pdf""#));
+
+    let before_audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action = 'core.breach_export'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for path in ["/gdpr/breach-register.csv", "/gdpr/breach-register.pdf"] {
+        let (dl_status, dl_body) = body_text(&router, path, Some(&owner_cookie)).await;
+        assert_eq!(dl_status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        assert!(dl_body.contains("too large"));
+    }
+    let after_audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action = 'core.breach_export'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_audits, before_audits);
 }

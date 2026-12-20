@@ -676,17 +676,24 @@ async fn company_for_read(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Uuid, Action
     actor_company(access.actor, tx).await
 }
 
-pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<BreachIncident>, ActionError> {
-    let mut tx = ctx.pool.begin().await?;
-    let company = company_for_read(ctx, &mut tx).await?;
-    let rows = sqlx::query_as::<_, BreachIncident>(
+async fn list_for_company(
+    company: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<Vec<BreachIncident>, ActionError> {
+    Ok(sqlx::query_as::<_, BreachIncident>(
         "SELECT * FROM breach_incident_read WHERE company_id=$1
          ORDER BY sort_at DESC, id DESC LIMIT $2",
     )
     .bind(company)
     .bind(REGISTER_ROW_CAP as i64 + 1)
-    .fetch_all(&mut *tx)
-    .await?;
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<BreachIncident>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let company = company_for_read(ctx, &mut tx).await?;
+    let rows = list_for_company(company, &mut tx).await?;
     tx.commit().await?;
     Ok(rows)
 }
@@ -714,7 +721,7 @@ pub async fn history(ctx: &Ctx<'_>, id: Uuid) -> Result<Vec<BreachRevision>, Act
     Ok(revisions)
 }
 
-fn follow_ups_text(json: &str) -> String {
+pub(crate) fn follow_ups_text(json: &str) -> String {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str(json) else {
         return String::new();
     };
@@ -810,9 +817,16 @@ fn csv_for(incidents: Vec<BreachIncident>) -> String {
     output
 }
 
+fn pdf_render_slots() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExportInput {
+    company_id: Uuid,
     row_count: i32,
 }
 
@@ -846,23 +860,204 @@ impl Action for Export {
     }
 
     async fn execute(
-        _: &Access,
-        _: ExportInput,
-        _: &mut Tx<'_>,
+        access: &Access,
+        input: ExportInput,
+        tx: &mut Tx<'_>,
     ) -> Result<((), Vec<Event>), ActionError> {
+        let current_company = actor_company(access.actor, tx).await?;
+        if current_company != input.company_id {
+            return Err(ActionError::Denied);
+        }
         Ok(((), Vec::new()))
     }
 }
 
-/// The accountability record as CSV. Nothing is sent to anyone.
-pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
-    let incidents = list(ctx).await?;
+struct ExportSnapshot {
+    company_id: Uuid,
+    incidents: Vec<BreachIncident>,
+    company_name: String,
+    accent_colour: Option<String>,
+    generated_at: String,
+}
+
+async fn authorize_export_read(ctx: &Ctx<'_>) -> Result<Uuid, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let company_id = company_for_read(ctx, &mut tx).await?;
+    tx.commit().await?;
+    Ok(company_id)
+}
+
+async fn load_for_export(ctx: &Ctx<'_>) -> Result<ExportSnapshot, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let company_id = company_for_read(ctx, &mut tx).await?;
+    let incidents = list_for_company(company_id, &mut tx).await?;
     if incidents.len() > REGISTER_ROW_CAP {
         return Err(ActionError::TooLarge);
     }
-    let row_count = i32::try_from(incidents.len()).map_err(|_| ActionError::Invalid)?;
-    run::<Export>(ctx, ExportInput { row_count }).await?;
-    Ok(csv_for(incidents))
+    let (company_name, accent_colour, generated_at): (String, Option<String>, String) =
+        sqlx::query_as(
+            "SELECT COALESCE(bo.display_name, c.name),
+                    bo.accent_colour,
+                    to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+             FROM company c
+             LEFT JOIN brand_override bo ON bo.company_id = c.id
+             WHERE c.id = $1",
+        )
+        .bind(company_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ExportSnapshot {
+        company_id,
+        incidents,
+        company_name,
+        accent_colour,
+        generated_at,
+    })
+}
+
+/// The accountability record as CSV. Nothing is sent to anyone.
+pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
+    let snapshot = load_for_export(ctx).await?;
+    let row_count = i32::try_from(snapshot.incidents.len()).map_err(|_| ActionError::Invalid)?;
+    let csv = csv_for(snapshot.incidents);
+    run::<Export>(
+        ctx,
+        ExportInput {
+            company_id: snapshot.company_id,
+            row_count,
+        },
+    )
+    .await?;
+    Ok(csv)
+}
+
+/// The accountability record as a locally rendered PDF. Nothing is sent to anyone.
+pub async fn export_pdf(ctx: &Ctx<'_>, kit: &crate::brand::Kit) -> Result<Vec<u8>, ActionError> {
+    export_pdf_with_limits(
+        ctx,
+        kit,
+        super::breach_pdf::MAX_PDF_PAGES,
+        super::breach_pdf::MAX_PDF_BYTES,
+    )
+    .await
+}
+
+pub(crate) async fn export_pdf_with_limits(
+    ctx: &Ctx<'_>,
+    kit: &crate::brand::Kit,
+    max_pages: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ActionError> {
+    export_pdf_inner(
+        ctx,
+        kit,
+        pdf_render_slots(),
+        max_pages,
+        max_bytes,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn export_pdf_with_semaphore(
+    ctx: &Ctx<'_>,
+    kit: &crate::brand::Kit,
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    before_render: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Vec<u8>, ActionError> {
+    export_pdf_inner(
+        ctx,
+        kit,
+        slots,
+        super::breach_pdf::MAX_PDF_PAGES,
+        super::breach_pdf::MAX_PDF_BYTES,
+        before_render,
+    )
+    .await
+}
+
+async fn export_pdf_inner(
+    ctx: &Ctx<'_>,
+    kit: &crate::brand::Kit,
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    max_pages: usize,
+    max_bytes: usize,
+    #[cfg(test)] before_render: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Vec<u8>, ActionError> {
+    // Refuse unauthorized callers before waiting on or holding render capacity.
+    authorize_export_read(ctx).await?;
+    // Hold the render permit across both record materialization and blocking PDF
+    // generation, moving ownership into `spawn_blocking` so future cancellation
+    // cannot release capacity while blocking work is still running.
+    let permit = std::sync::Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| ActionError::Storage)?;
+    let snapshot = load_for_export(ctx).await?;
+    let display_name = if snapshot.company_name.trim().is_empty() {
+        kit.effective_name(None).to_owned()
+    } else {
+        snapshot.company_name
+    };
+    let row_count = i32::try_from(snapshot.incidents.len()).map_err(|_| ActionError::Invalid)?;
+    let labels = super::breach_pdf::PdfLabels::from_kit(
+        kit,
+        &snapshot.generated_at,
+        snapshot.incidents.len(),
+    )?;
+    let palette = kit
+        .print_palette(snapshot.accent_colour.as_deref())
+        .or_else(|_| kit.print_palette(None))
+        .map_err(|_| ActionError::Storage)?;
+    let job = super::breach_pdf::RenderJob {
+        company_name: display_name,
+        incidents: snapshot.incidents,
+        labels,
+        palette,
+        max_pages,
+        max_bytes,
+    };
+    let pdf = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(test)]
+        if let Some(hook) = before_render {
+            hook();
+        }
+        super::breach_pdf::render_job(job)
+    })
+    .await
+    .map_err(|_| ActionError::Storage)??;
+
+    // Record the export only after rendering succeeds, re-checking live
+    // authorization and source company before releasing bytes.
+    run::<Export>(
+        ctx,
+        ExportInput {
+            company_id: snapshot.company_id,
+            row_count,
+        },
+    )
+    .await?;
+    Ok(pdf)
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_export_action(
+    ctx: &Ctx<'_>,
+    company_id: Uuid,
+    row_count: i32,
+) -> Result<(), ActionError> {
+    run::<Export>(
+        ctx,
+        ExportInput {
+            company_id,
+            row_count,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
