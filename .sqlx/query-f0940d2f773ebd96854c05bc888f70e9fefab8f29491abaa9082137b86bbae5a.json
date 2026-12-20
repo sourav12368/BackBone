@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM company ORDER BY created_at ASC LIMIT 1",
+  "query": "SELECT id FROM company LIMIT 2",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "1f4ba749beb5126f933a95b4c2044d1d84d4113fd3b5dfdfa53b898b01f96e00"
+  "hash": "f0940d2f773ebd96854c05bc888f70e9fefab8f29491abaa9082137b86bbae5a"
 }

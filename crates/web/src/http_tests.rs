@@ -736,3 +736,122 @@ async fn brand_settings_update_reflects_in_shell_theme_and_logo_without_partial_
     .unwrap();
     assert_eq!((events, audits), (3, 3));
 }
+
+async fn deployed_app_pool(pool: &PgPool) -> PgPool {
+    use sqlx::postgres::PgPoolOptions;
+    let script = include_str!("../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    let statements: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--") && !l.starts_with('\\'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for statement in statements.split(';') {
+        let statement = statement.trim();
+        if statement.starts_with("GRANT") || statement.starts_with("REVOKE") {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn brand_routes_work_as_deployed_app_role_for_anonymous_expired_and_authenticated_requests(
+    pool: PgPool,
+) {
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+
+    // Anonymous requests succeed with kit defaults under SET ROLE app.
+    let (status, html) = body_text(&router, "/sign-in", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Workspace"));
+    let (css_status, _, css_bytes) = get_bytes(&router, "/assets/theme.css", None).await;
+    assert_eq!(css_status, StatusCode::OK);
+    assert!(
+        std::str::from_utf8(&css_bytes)
+            .unwrap()
+            .contains("--color-primary:#005b50;")
+    );
+    let (logo_status, _, _) = get_bytes(&router, "/assets/logo.png", None).await;
+    assert_eq!(logo_status, StatusCode::NOT_FOUND);
+
+    // Authenticated owner signs in and saves a brand override under SET ROLE app.
+    let cookie = sign_in(&router, &owner, None).await;
+    let (status, _) = send(&router, get("/admin/brand", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    let save_body = multipart_brand_body(
+        "app-role-boundary",
+        "Deployed Web Co",
+        "#1d4ed8",
+        Some(("logo.png", &test_png_with_metadata())),
+        false,
+    );
+    let (save_status, _, _) = send_multipart(
+        &router,
+        "/admin/brand",
+        Some(&cookie),
+        vec![ORIGIN],
+        "app-role-boundary",
+        save_body,
+    )
+    .await;
+    assert_eq!(save_status, StatusCode::OK);
+
+    // Authenticated rendering reflects the saved override.
+    let (menu_status, menu_html) = body_text(&router, "/menu", Some(&cookie)).await;
+    assert_eq!(menu_status, StatusCode::OK);
+    assert!(menu_html.contains("Deployed Web Co"));
+    assert!(menu_html.contains(r#"src="/assets/logo.png""#));
+
+    // Anonymous rendering after save reflects the override without ungranted columns.
+    let (anon_status, anon_html) = body_text(&router, "/sign-in", None).await;
+    assert_eq!(anon_status, StatusCode::OK);
+    assert!(anon_html.contains("Deployed Web Co"));
+    let (css_status, _, css_bytes) = get_bytes(&router, "/assets/theme.css", None).await;
+    assert_eq!(css_status, StatusCode::OK);
+    assert!(
+        std::str::from_utf8(&css_bytes)
+            .unwrap()
+            .contains("--color-primary:#1d4ed8;")
+    );
+    let (logo_status, _, _) = get_bytes(&router, "/assets/logo.png", None).await;
+    assert_eq!(logo_status, StatusCode::OK);
+
+    // Expired session rendering succeeds under SET ROLE app and shows the sign-in screen.
+    sqlx::query("UPDATE session SET expires_at = clock_timestamp() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (exp_status, exp_html) = body_text(&router, "/menu", Some(&cookie)).await;
+    assert_eq!(exp_status, StatusCode::UNAUTHORIZED);
+    assert!(exp_html.contains("Deployed Web Co"));
+    let (exp_css_status, _, _) = get_bytes(&router, "/assets/theme.css", Some(&cookie)).await;
+    assert_eq!(exp_css_status, StatusCode::OK);
+    let (exp_logo_status, _, _) = get_bytes(&router, "/assets/logo.png", Some(&cookie)).await;
+    assert_eq!(exp_logo_status, StatusCode::OK);
+}

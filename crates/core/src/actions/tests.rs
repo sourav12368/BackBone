@@ -3981,6 +3981,7 @@ async fn brand_update_works_as_deployed_app_role(pool: PgPool) {
     use brand::{BrandUpdate, LogoUpdate, Update, effective, read};
     let _owner = fixture(&pool).await;
     let super_role = add_owner_role(&pool).await;
+    let expired_hash = [8u8; 32];
     sqlx::query(
         "INSERT INTO person_role (id,created_by,person_id,role_id)
          VALUES (gen_random_uuid(),$1,$1,$2)",
@@ -3990,11 +3991,28 @@ async fn brand_update_works_as_deployed_app_role(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()-interval '1 hour')",
+    )
+    .bind(ACTOR)
+    .bind(&expired_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
     let app = deployed_app_pool(&pool).await;
     let ctx = Ctx {
         pool: &app,
         session_hash: &[1; 32],
     };
+    assert_eq!(
+        effective(&app, None).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    assert_eq!(
+        effective(&app, Some(&expired_hash)).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
     assert_eq!(
         read(&ctx).await.unwrap(),
         crate::brand::BrandOverride::default()
@@ -4009,6 +4027,18 @@ async fn brand_update_works_as_deployed_app_role(pool: PgPool) {
     )
     .await
     .unwrap();
+    assert_eq!(
+        effective(&app, None).await.unwrap().display_name.as_deref(),
+        Some("Deployed Brand")
+    );
+    assert_eq!(
+        effective(&app, Some(&expired_hash))
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Deployed Brand")
+    );
     run::<Update>(
         &ctx,
         BrandUpdate {
@@ -4050,4 +4080,69 @@ async fn brand_update_works_as_deployed_app_role(pool: PgPool) {
             "{forbidden} must be denied for app role"
         );
     }
+
+    // When more than one company exists, anonymous/expired queries stay unambiguous and expose neither.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let other_owner = Uuid::now_v7();
+    let other_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Second Co','UTC','GBP',1,'GB');",
+    )
+    .bind(other_company)
+    .bind(other_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Second Owner','second@example.invalid','active');",
+    )
+    .bind(other_owner)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2);",
+    )
+    .bind(other_owner)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour');",
+    )
+    .bind(other_owner)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        effective(&app, None).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    assert_eq!(
+        effective(&app, Some(&expired_hash)).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    assert_eq!(
+        effective(&app, Some(&[1; 32]))
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Deployed Brand Two")
+    );
+    assert_eq!(
+        effective(&app, Some(&other_hash)).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
 }

@@ -261,7 +261,7 @@ pub(super) fn frame(
             </form>
         </header>
         <main id="main" class="p-4 pb-24 sm:p-8 lg:ml-64 lg:pb-8">
-            <div class="mx-auto grid max-w-3xl gap-6">
+            <div class="mx-auto grid w-full min-w-0 max-w-3xl gap-6">
                 <h1 class="text-3xl font-semibold tracking-tight wrap-anywhere">{title}</h1>
                 {content}
             </div>

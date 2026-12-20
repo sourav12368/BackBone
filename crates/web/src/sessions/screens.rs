@@ -184,31 +184,31 @@ fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView +
         Page::Brand(form, notice) => view! {
             <p class="text-base-content/80">{t("brand-info")}</p>
             {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
-            <form action="/admin/brand" method="post" enctype="multipart/form-data" class="grid gap-5">
-                <label class="grid gap-2 text-sm font-semibold">{t("brand-name")}
-                    <input class="input w-full" name="display_name" type="text" value=form.display_name required/>
+            <form action="/admin/brand" method="post" enctype="multipart/form-data" class="grid min-w-0 gap-5">
+                <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("brand-name")}
+                    <input class="input w-full min-w-0" name="display_name" type="text" value=form.display_name required/>
                     <span class="font-normal text-base-content/80">{t("brand-name-hint")}</span>
                 </label>
-                <label class="grid gap-2 text-sm font-semibold">
+                <label class="grid min-w-0 gap-2 text-sm font-semibold">
                     <span class="flex items-center gap-2">
                         <span class="inline-block size-5 shrink-0 rounded border border-base-300 bg-primary" aria-hidden="true"></span>
                         <span>{t("brand-accent")}</span>
                     </span>
-                    <input class="input w-full font-mono" name="accent_colour" type="text" value=form.accent_colour maxlength="7" pattern="#[0-9a-fA-F]{6}" required/>
+                    <input class="input w-full min-w-0 font-mono" name="accent_colour" type="text" value=form.accent_colour maxlength="7" pattern="#[0-9a-fA-F]{6}" required/>
                     <span class="font-normal text-base-content/80">{t("brand-accent-hint")}</span>
                 </label>
-                <div class="grid gap-3">
-                    <label class="grid gap-2 text-sm font-semibold">{t("brand-logo")}
-                        <input class="file-input w-full" name="logo" type="file" accept="image/png,.png"/>
+                <div class="grid min-w-0 gap-3">
+                    <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("brand-logo")}
+                        <input class="file-input w-full max-w-full min-w-0 overflow-hidden" name="logo" type="file" accept="image/png,.png"/>
                         <span class="font-normal text-base-content/80">{t("brand-logo-hint")}</span>
                     </label>
                     {if form.has_logo {
                         view! {
-                            <div class="grid gap-3 rounded-box border border-base-300 bg-base-100 p-3">
+                            <div class="grid min-w-0 gap-3 rounded-box border border-base-300 bg-base-100 p-3">
                                 <img class="max-h-12 max-w-full self-start" src="/assets/logo.png" alt=brand.clone()/>
                                 <label class="flex items-start gap-3 text-sm font-normal cursor-pointer">
                                     <input class="checkbox checkbox-sm mt-0.5 shrink-0" type="checkbox" name="remove_logo" value="1"/>
-                                    <span>{t("brand-logo-remove")}</span>
+                                    <span class="min-w-0 wrap-anywhere">{t("brand-logo-remove")}</span>
                                 </label>
                             </div>
                         }.into_any()
@@ -344,9 +344,17 @@ async fn render_with_session(
     page: Page,
     status: StatusCode,
 ) -> Response {
-    let overrides = actions::brand::effective(&auth.pool, session_hash)
-        .await
-        .unwrap_or_default();
+    let is_error_page = matches!(&page, Page::Error(_));
+    let (page, status, overrides) = match actions::brand::effective(&auth.pool, session_hash).await
+    {
+        Ok(overrides) => (page, status, overrides),
+        Err(_) if is_error_page => (page, status, BrandOverride::default()),
+        Err(_) => (
+            Page::Error("settings-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            BrandOverride::default(),
+        ),
+    };
     let mut response = render_document(auth.kit.clone(), overrides, page).await;
     *response.status_mut() = status;
     let h = response.headers_mut();

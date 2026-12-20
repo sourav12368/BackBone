@@ -81,8 +81,16 @@ pub async fn read(ctx: &Ctx<'_>) -> Result<BrandOverride, ActionError> {
         .unwrap_or_default())
 }
 
+async fn single_company_id(pool: &PgPool) -> Result<Option<Uuid>, ActionError> {
+    let ids = sqlx::query_scalar!("SELECT id FROM company LIMIT 2")
+        .fetch_all(pool)
+        .await?;
+    Ok((ids.len() == 1).then(|| ids[0]))
+}
+
 /// Read effective brand overrides for rendering the shell and public assets.
-/// Scoped to the active session's company when present, or the install's company.
+/// Scoped to the active session's company when present, or the single install company
+/// when unambiguous (never exposes another company when multiple companies exist).
 pub async fn effective(
     pool: &PgPool,
     session_hash: Option<&[u8; 32]>,
@@ -98,18 +106,10 @@ pub async fn effective(
             .await?;
             match from_session {
                 Some(id) => Some(id),
-                None => {
-                    sqlx::query_scalar!("SELECT id FROM company ORDER BY created_at ASC LIMIT 1")
-                        .fetch_optional(pool)
-                        .await?
-                }
+                None => single_company_id(pool).await?,
             }
         }
-        None => {
-            sqlx::query_scalar!("SELECT id FROM company ORDER BY created_at ASC LIMIT 1")
-                .fetch_optional(pool)
-                .await?
-        }
+        None => single_company_id(pool).await?,
     };
     let Some(company_id) = company_id else {
         return Ok(BrandOverride::default());

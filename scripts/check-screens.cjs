@@ -37,6 +37,7 @@ async function check() {
         console.log(route, width, 'layout and axe passed');
       }
     }
+    await page.goto(origin + '/settings/region');
     await page.locator('[name=currency]').selectOption('EUR');
     await page.locator('[name=timezone]').selectOption('Europe/Paris');
     await page.locator('[name=week_start]').selectOption('7');
