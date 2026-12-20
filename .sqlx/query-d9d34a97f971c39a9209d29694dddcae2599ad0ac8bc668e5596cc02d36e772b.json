@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, kind\n            FROM event\n            WHERE company_id = $1\n              AND fanned_out_at IS NULL\n            ORDER BY created_at, id\n            LIMIT $2\n            FOR UPDATE SKIP LOCKED\n            ",
+  "query": "\n        SELECT id, kind\n        FROM event\n        WHERE company_id = $1\n          AND fanned_out_at IS NULL\n        ORDER BY created_at, id\n        LIMIT $2\n        FOR UPDATE SKIP LOCKED\n        ",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       false
     ]
   },
-  "hash": "d8a6d6bc93cedcad7e8584dc4e8f8e53d0500b85bb4ad7fd90a947bf3a5cc350"
+  "hash": "d9d34a97f971c39a9209d29694dddcae2599ad0ac8bc668e5596cc02d36e772b"
 }

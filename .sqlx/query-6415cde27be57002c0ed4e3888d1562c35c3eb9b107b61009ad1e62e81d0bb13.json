@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT company_id, status, lease_token,\n               (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()) AS active_lease\n        FROM event_delivery\n        WHERE id = $1\n        FOR UPDATE\n        ",
+  "query": "\n        SELECT company_id, status, attempts, lease_token,\n               (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()) AS active_lease\n        FROM event_delivery\n        WHERE id = $1\n        FOR UPDATE\n        ",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "attempts",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "lease_token",
         "type_info": "Uuid",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "active_lease",
         "type_info": "Bool",
         "origin": "Expression"
@@ -51,9 +62,10 @@
     "nullable": [
       false,
       false,
+      false,
       true,
       null
     ]
   },
-  "hash": "1bf1f14b8805f03db36b6e53c24184faf2536522931e5e1a32b35c340f3aa6b8"
+  "hash": "6415cde27be57002c0ed4e3888d1562c35c3eb9b107b61009ad1e62e81d0bb13"
 }

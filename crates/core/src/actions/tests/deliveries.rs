@@ -1,11 +1,14 @@
 use super::super::deliveries::{
-    self, ClaimInput, EventDeliveryClaim, EventDeliveryRelease, EventDeliveryRenew, EventFanOut,
-    FanOutInput, FanOutOutcome, MAX_CLAIM_LIMIT, MAX_DELIVERY_ATTEMPTS, MAX_FAN_OUT_LIMIT,
-    MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS, ReleaseInput, RenewInput, Subscriber,
-    registered_subscribers,
+    self, ClaimInput, ERROR_ATTEMPTS_EXHAUSTED, ERROR_LEASE_EXPIRED_EXHAUSTED, EventDeliveryClaim,
+    EventDeliveryRelease, EventDeliveryRenew, EventFanOut, FanOutInput, FanOutOutcome,
+    MAX_CLAIM_LIMIT, MAX_DELIVERY_ATTEMPTS, MAX_FAN_OUT_LIMIT, MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS,
+    ReleaseInput, ReleaseOutcome, RenewInput, Subscriber, claim_synthetic,
+    fan_out_checked_against_registry, fan_out_synthetic, registered_subscribers,
+    subscribers_from_registry_for_test,
 };
 use super::super::{ActionError, Authority, Ctx, dispatch, run};
 use super::{ACTOR, as_app, counts, fixture};
+use crate::plugin;
 use serde_json::json;
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -60,32 +63,160 @@ async fn seed_foreign_company(pool: &PgPool) {
 
 #[test]
 fn subscriber_validation_and_feedback_suppression() {
-    assert!(Subscriber::new("", "core", ["task.updated"]).is_err());
-    assert!(Subscriber::new("Bad_Upper", "core", ["task.updated"]).is_err());
-    assert!(Subscriber::new("sub", "unknown_plugin", ["task.updated"]).is_err());
-    assert!(Subscriber::new("sub", "core", Vec::<&str>::new()).is_err());
-    assert!(Subscriber::new("sub", "core", ["invalid"]).is_err());
-    assert!(Subscriber::new("sub", "core", ["task.updated", "task.updated"]).is_err());
+    assert!(Subscriber::synthetic("", "core", ["task.updated"]).is_err());
+    assert!(Subscriber::synthetic("Bad_Upper", "core", ["task.updated"]).is_err());
+    assert!(Subscriber::synthetic("sub", "unknown_plugin", ["task.updated"]).is_err());
+    assert!(Subscriber::synthetic("sub", "core", Vec::<&str>::new()).is_err());
+    assert!(Subscriber::synthetic("sub", "core", ["invalid"]).is_err());
+    assert!(Subscriber::synthetic("sub", "core", ["task.updated", "task.updated"]).is_err());
 
     // Feedback suppression: a plugin may not subscribe to an event kind it publishes.
     assert_eq!(
-        Subscriber::new("my_work", "my_work", ["task.completed"]),
+        Subscriber::synthetic("my_work", "my_work", ["task.completed"]),
         Err(ActionError::Invalid)
     );
     assert_eq!(
-        Subscriber::new("projects", "projects", ["task.updated"]),
+        Subscriber::synthetic("projects", "projects", ["task.updated"]),
         Err(ActionError::Invalid)
     );
 
-    assert!(Subscriber::new("my_work", "my_work", ["task.updated"]).is_ok());
-    assert!(Subscriber::new("core_audit", "core", ["task.updated"]).is_ok());
+    assert!(Subscriber::synthetic("my_work", "my_work", ["task.updated"]).is_ok());
+    assert!(Subscriber::synthetic("core_audit", "core", ["task.updated"]).is_ok());
 
     let registered = registered_subscribers().unwrap();
     assert!(
         registered
             .iter()
-            .any(|s| s.id == "leads" && s.kinds == vec!["whatsapp.message_received".to_owned()])
+            .any(|s| s.id() == "leads" && s.kinds() == ["whatsapp.message_received"])
     );
+    assert!(
+        subscribers_from_registry_for_test(&plugin::Registry::new())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn production_fan_out_derives_trusted_registry_and_refuses_invented_omitted_or_empty(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    let company = company_id(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ev_wa = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        Uuid::now_v7(),
+        json!({}),
+    )
+    .await;
+    let app = as_app(&pool).await;
+    let registry = plugin::registry().unwrap();
+
+    // 1. Invented listeners (including `core`, unknown plugin, or undeclared kind) are refused
+    //    without marking any event fanned out or writing deliveries/audits.
+    for invented in [
+        vec![
+            Subscriber::synthetic("leads", "leads", ["whatsapp.message_received"]).unwrap(),
+            Subscriber::synthetic("core_sink", "core", ["whatsapp.message_received"]).unwrap(),
+        ],
+        vec![
+            Subscriber::synthetic("leads", "leads", ["whatsapp.message_received"]).unwrap(),
+            Subscriber::synthetic("my_work", "my_work", ["task.updated"]).unwrap(),
+        ],
+        vec![Subscriber::synthetic("leads_alias", "leads", ["whatsapp.message_received"]).unwrap()],
+    ] {
+        assert_eq!(
+            fan_out_checked_against_registry(&app, company, invented, registry, None).await,
+            Err(ActionError::Invalid)
+        );
+    }
+
+    // 2. Omitted real listeners are refused without marking any event fanned out.
+    assert_eq!(
+        fan_out_checked_against_registry(&app, company, Vec::new(), registry, None).await,
+        Err(ActionError::Invalid)
+    );
+
+    // 3. Empty registry never marks events fanned out, so zero events are lost.
+    let empty_registry = plugin::Registry::new();
+    let empty_outcome =
+        fan_out_checked_against_registry(&app, company, Vec::new(), &empty_registry, None)
+            .await
+            .unwrap();
+    assert_eq!(
+        empty_outcome,
+        FanOutOutcome {
+            company_id: company,
+            events_fanned_out: 0,
+            deliveries_created: 0,
+        }
+    );
+
+    let still_unfanned: bool =
+        sqlx::query_scalar("SELECT fanned_out_at IS NULL FROM event WHERE id=$1")
+            .bind(ev_wa)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(still_unfanned);
+    assert_eq!(counts(&pool).await.3, 0);
+
+    // 4. Production `fan_out` derives the full registry subscriber list directly on the server.
+    let prod_outcome = deliveries::fan_out(
+        &app,
+        FanOutInput {
+            company_id: company,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        prod_outcome,
+        FanOutOutcome {
+            company_id: company,
+            events_fanned_out: 1,
+            deliveries_created: 1,
+        }
+    );
+
+    // Production `claim` rejects invented subscriber filters and accepts registered ones.
+    assert_eq!(
+        deliveries::claim(
+            &app,
+            ClaimInput {
+                company_id: company,
+                subscribers: Some(vec!["invented".into()]),
+                limit: None,
+                lease_ttl_ms: None,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let claimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(5),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].event_id, ev_wa);
+    assert_eq!(claimed[0].subscriber, "leads");
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -126,21 +257,14 @@ async fn atomic_fan_out_creates_one_delivery_per_subscriber_and_unique_pair_keys
     .await;
 
     let subscribers = vec![
-        Subscriber::new("core_proj", "core", ["task.updated"]).unwrap(),
-        Subscriber::new("my_work", "my_work", ["task.updated"]).unwrap(),
+        Subscriber::synthetic("core_proj", "core", ["task.updated"]).unwrap(),
+        Subscriber::synthetic("my_work", "my_work", ["task.updated"]).unwrap(),
     ];
 
     let app = as_app(&pool).await;
-    let outcome = deliveries::fan_out(
-        &app,
-        FanOutInput {
-            company_id: company,
-            subscribers: subscribers.clone(),
-            limit: None,
-        },
-    )
-    .await
-    .unwrap();
+    let outcome = fan_out_synthetic(&app, company, subscribers.clone(), None)
+        .await
+        .unwrap();
     assert_eq!(
         outcome,
         FanOutOutcome {
@@ -190,16 +314,9 @@ async fn atomic_fan_out_creates_one_delivery_per_subscriber_and_unique_pair_keys
     );
 
     // Re-running fan-out on already-fanned events is a silent no-op (no duplicate deliveries or audits).
-    let second = deliveries::fan_out(
-        &app,
-        FanOutInput {
-            company_id: company,
-            subscribers: subscribers.clone(),
-            limit: None,
-        },
-    )
-    .await
-    .unwrap();
+    let second = fan_out_synthetic(&app, company, subscribers.clone(), None)
+        .await
+        .unwrap();
     assert_eq!(
         second,
         FanOutOutcome {
@@ -250,16 +367,9 @@ async fn atomic_fan_out_creates_one_delivery_per_subscriber_and_unique_pair_keys
     .await
     .unwrap();
 
-    let partial = deliveries::fan_out(
-        &app,
-        FanOutInput {
-            company_id: company,
-            subscribers,
-            limit: None,
-        },
-    )
-    .await
-    .unwrap();
+    let partial = fan_out_synthetic(&app, company, subscribers, None)
+        .await
+        .unwrap();
     assert_eq!(
         partial,
         FanOutOutcome {
@@ -297,21 +407,14 @@ async fn concurrent_claims_use_skip_locked_and_respect_disabled_plugins_and_max_
     }
 
     let subscribers = vec![
-        Subscriber::new("core_proj", "core", ["task.updated"]).unwrap(),
-        Subscriber::new("my_work", "my_work", ["task.updated"]).unwrap(),
+        Subscriber::synthetic("core_proj", "core", ["task.updated"]).unwrap(),
+        Subscriber::synthetic("my_work", "my_work", ["task.updated"]).unwrap(),
     ];
 
     let app = as_app(&pool).await;
-    let fanned = deliveries::fan_out(
-        &app,
-        FanOutInput {
-            company_id: company,
-            subscribers,
-            limit: None,
-        },
-    )
-    .await
-    .unwrap();
+    let fanned = fan_out_synthetic(&app, company, subscribers, None)
+        .await
+        .unwrap();
     assert_eq!(fanned.deliveries_created, 8);
 
     // Concurrent claims of size 2 each split the 4 enabled `core_proj` deliveries cleanly;
@@ -383,7 +486,7 @@ async fn concurrent_claims_use_skip_locked_and_respect_disabled_plugins_and_max_
         .execute(&pool)
         .await
         .unwrap();
-    let my_work_batch = deliveries::claim(
+    let my_work_batch = claim_synthetic(
         &app,
         ClaimInput {
             company_id: company,
@@ -397,7 +500,7 @@ async fn concurrent_claims_use_skip_locked_and_respect_disabled_plugins_and_max_
     assert_eq!(my_work_batch.len(), 4);
     assert!(my_work_batch.iter().all(|d| d.subscriber == "my_work"));
 
-    // Deliveries that have reached MAX_DELIVERY_ATTEMPTS are not claimed again.
+    // Unleased deliveries already at MAX_DELIVERY_ATTEMPTS are not claimed again.
     let exhausted = my_work_batch[0].id;
     sqlx::query(
         "UPDATE event_delivery
@@ -424,6 +527,261 @@ async fn concurrent_claims_use_skip_locked_and_respect_disabled_plugins_and_max_
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn exhausted_release_and_expired_final_leases_quarantine_atomically_with_concurrency(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    let company = company_id(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','my_work',true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for rev in 1..=6 {
+        insert_event(
+            &pool,
+            ACTOR,
+            "task.updated",
+            Uuid::now_v7(),
+            json!({"version": 1, "company_id": company, "revision": rev}),
+        )
+        .await;
+    }
+
+    let app = as_app(&pool).await;
+    fan_out_synthetic(
+        &app,
+        company,
+        vec![Subscriber::synthetic("my_work", "my_work", ["task.updated"]).unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Claim 4 deliveries with 25ms TTL and set them to final attempt (attempts = 8).
+    let batch = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(4),
+            lease_ttl_ms: Some(25),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.len(), 4);
+    let ids: Vec<Uuid> = batch.iter().map(|d| d.id).collect();
+    sqlx::query("UPDATE event_delivery SET attempts=$2 WHERE id = ANY($1)")
+        .bind(&ids)
+        .bind(MAX_DELIVERY_ATTEMPTS)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Path A: Releasing an active final-attempt delivery quarantines it with code-only error state.
+    // Non-code error text (personal data / spaces / uppercase) is refused without changes.
+    let counts_before_bad_code = counts(&pool).await;
+    assert_eq!(
+        deliveries::release(
+            &app,
+            ReleaseInput {
+                company_id: company,
+                delivery_id: batch[0].id,
+                lease_token: batch[0].lease_token,
+                error_code: Some("Alice Smith <alice@example.invalid>".into()),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(counts(&pool).await, counts_before_bad_code);
+
+    let rel_outcome = deliveries::release(
+        &app,
+        ReleaseInput {
+            company_id: company,
+            delivery_id: batch[0].id,
+            lease_token: batch[0].lease_token,
+            error_code: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rel_outcome,
+        ReleaseOutcome {
+            delivery_id: batch[0].id,
+            company_id: company,
+            quarantined: true,
+        }
+    );
+    let q0: (String, Option<Uuid>, Option<String>, bool) = sqlx::query_as(
+        "SELECT status, lease_token, error_code, quarantined_at IS NOT NULL
+         FROM event_delivery WHERE id=$1",
+    )
+    .bind(batch[0].id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        q0,
+        (
+            "quarantined".into(),
+            None,
+            Some(ERROR_ATTEMPTS_EXHAUSTED.into()),
+            true,
+        )
+    );
+
+    // Wait past the 25ms TTL for batch[1..=3] (attempts = 8).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Disable `my_work` temporarily for batch[3] by leaving batch[1..=2] on `core` plugin and
+    // keeping batch[3] on `my_work` (disabled): disabled plugin stays pending!
+    sqlx::query("UPDATE event_delivery SET plugin='core' WHERE id = ANY($1)")
+        .bind(&ids[1..=2])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='my_work'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Path B + Concurrency: two concurrent `claim` calls recover expired final leases on `core`
+    // atomically while claiming the 2 remaining fresh `my_work`? Wait: `my_work` is disabled so
+    // only the 2 remaining deliveries if switched to `core` are claimable; let's move the 2 fresh
+    // deliveries (ids not in `batch`) to `core` so concurrent claims both recover AND claim!
+    sqlx::query("UPDATE event_delivery SET plugin='core' WHERE NOT (id = ANY($1))")
+        .bind(&ids)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (res_a, res_b) = tokio::join!(
+        deliveries::claim(
+            &app,
+            ClaimInput {
+                company_id: company,
+                subscribers: None,
+                limit: Some(1),
+                lease_ttl_ms: Some(60_000),
+            },
+        ),
+        deliveries::claim(
+            &app,
+            ClaimInput {
+                company_id: company,
+                subscribers: None,
+                limit: Some(1),
+                lease_ttl_ms: Some(60_000),
+            },
+        )
+    );
+    let claimed_a = res_a.unwrap();
+    let claimed_b = res_b.unwrap();
+    assert_eq!(claimed_a.len(), 1);
+    assert_eq!(claimed_b.len(), 1);
+    assert_ne!(claimed_a[0].id, claimed_b[0].id);
+
+    // Expired final `core` leases batch[1] and batch[2] were both atomically quarantined.
+    let q_final: Vec<(String, Option<Uuid>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT status, lease_token, error_code, quarantined_at IS NOT NULL
+         FROM event_delivery WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(&ids[1..=2])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        q_final,
+        vec![
+            (
+                "quarantined".into(),
+                None,
+                Some(ERROR_LEASE_EXPIRED_EXHAUSTED.into()),
+                true,
+            ),
+            (
+                "quarantined".into(),
+                None,
+                Some(ERROR_LEASE_EXPIRED_EXHAUSTED.into()),
+                true,
+            ),
+        ]
+    );
+
+    // Disabled `my_work` expired final lease batch[3] stayed pending while disabled.
+    let disabled_final: (String, i16, Option<String>) =
+        sqlx::query_as("SELECT status, attempts, error_code FROM event_delivery WHERE id=$1")
+            .bind(batch[3].id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        disabled_final,
+        ("pending".into(), MAX_DELIVERY_ATTEMPTS, None)
+    );
+
+    // Once `my_work` is re-enabled, a claim with zero other claimable rows still recovers batch[3]
+    // into `quarantined` and records 1 audit entry.
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='my_work'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let audits_before_recover = counts(&pool).await.3;
+    let recovered_only = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(recovered_only.is_empty());
+    assert_eq!(counts(&pool).await.3, audits_before_recover + 1);
+
+    let reenabled_final: (String, Option<Uuid>, Option<String>) =
+        sqlx::query_as("SELECT status, lease_token, error_code FROM event_delivery WHERE id=$1")
+            .bind(batch[3].id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        reenabled_final,
+        (
+            "quarantined".into(),
+            None,
+            Some(ERROR_LEASE_EXPIRED_EXHAUSTED.into()),
+        )
+    );
+
+    // Stale token for the now-quarantined delivery is refused without changes or audits.
+    let audits_before_stale = counts(&pool).await.3;
+    assert_eq!(
+        deliveries::release(
+            &app,
+            ReleaseInput {
+                company_id: company,
+                delivery_id: batch[3].id,
+                lease_token: batch[3].lease_token,
+                error_code: None,
+            },
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(counts(&pool).await.3, audits_before_stale);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: PgPool) {
     fixture(&pool).await;
     let company = company_id(&pool).await;
@@ -438,13 +796,11 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
     .await;
 
     let app = as_app(&pool).await;
-    deliveries::fan_out(
+    fan_out_synthetic(
         &app,
-        FanOutInput {
-            company_id: company,
-            subscribers: vec![Subscriber::new("core_proj", "core", ["task.updated"]).unwrap()],
-            limit: None,
-        },
+        company,
+        vec![Subscriber::synthetic("core_proj", "core", ["task.updated"]).unwrap()],
+        None,
     )
     .await
     .unwrap();
@@ -490,6 +846,7 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
                 company_id: company,
                 delivery_id,
                 lease_token: lease_1,
+                error_code: None,
             },
         )
         .await,
@@ -536,6 +893,7 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
                 company_id: company,
                 delivery_id,
                 lease_token: lease_1,
+                error_code: None,
             },
         )
         .await,
@@ -584,16 +942,18 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
             .unwrap();
     assert_eq!(stale_payload, None);
 
-    deliveries::release(
+    let released = deliveries::release(
         &app,
         ReleaseInput {
             company_id: company,
             delivery_id,
             lease_token: lease_2,
+            error_code: None,
         },
     )
     .await
     .unwrap();
+    assert!(!released.quarantined);
 
     let after_release: (String, Option<Uuid>, i16) =
         sqlx::query_as("SELECT status, lease_token, attempts FROM event_delivery WHERE id=$1")
@@ -634,31 +994,31 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
                 "core.event_delivery_claim".into(),
                 "system".into(),
                 None,
-                company
+                company,
             ),
             (
                 "core.event_delivery_claim".into(),
                 "system".into(),
                 None,
-                company
+                company,
             ),
             (
                 "core.event_delivery_renew".into(),
                 "system".into(),
                 None,
-                company
+                company,
             ),
             (
                 "core.event_delivery_release".into(),
                 "system".into(),
                 None,
-                company
+                company,
             ),
             (
                 "core.event_delivery_claim".into(),
                 "system".into(),
                 None,
-                company
+                company,
             ),
         ]
     );
@@ -699,7 +1059,7 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
         session_hash: &[1; 32],
     };
 
-    let subs = vec![Subscriber::new("core_proj", "core", ["task.updated"]).unwrap()];
+    let subs = vec![Subscriber::synthetic("core_proj", "core", ["task.updated"]).unwrap()];
     let (_, _, events_before, audits_before) = counts(&pool).await;
     assert_eq!((events_before, audits_before), (2, 0));
 
@@ -710,7 +1070,6 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
             Authority::ResetSystem,
             FanOutInput {
                 company_id: company,
-                subscribers: subs.clone(),
                 limit: None,
             },
         )
@@ -722,7 +1081,6 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
             &session_ctx,
             FanOutInput {
                 company_id: company,
-                subscribers: subs.clone(),
                 limit: None,
             },
         )
@@ -762,6 +1120,7 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
                 company_id: company,
                 delivery_id: Uuid::now_v7(),
                 lease_token: Uuid::now_v7(),
+                error_code: None,
             },
         )
         .await,
@@ -775,7 +1134,6 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
             &app,
             FanOutInput {
                 company_id: missing_company,
-                subscribers: subs.clone(),
                 limit: None,
             },
         )
@@ -800,19 +1158,6 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
             &app,
             FanOutInput {
                 company_id: company,
-                subscribers: Vec::new(),
-                limit: None,
-            },
-        )
-        .await,
-        Err(ActionError::Invalid)
-    );
-    assert_eq!(
-        deliveries::fan_out(
-            &app,
-            FanOutInput {
-                company_id: company,
-                subscribers: subs.clone(),
                 limit: Some(MAX_FAN_OUT_LIMIT + 1),
             },
         )
@@ -868,16 +1213,9 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
     assert_eq!((events_after_refusal, audits_after_refusal), (2, 0));
 
     // 3. Cross-company lease operations are refused without changes or audits.
-    deliveries::fan_out(
-        &app,
-        FanOutInput {
-            company_id: FOREIGN_COMPANY,
-            subscribers: subs,
-            limit: None,
-        },
-    )
-    .await
-    .unwrap();
+    fan_out_synthetic(&app, FOREIGN_COMPANY, subs, None)
+        .await
+        .unwrap();
     let foreign_claimed = deliveries::claim(
         &app,
         ClaimInput {
@@ -936,6 +1274,7 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
                 company_id: company,
                 delivery_id: foreign_claimed[0].id,
                 lease_token: foreign_claimed[0].lease_token,
+                error_code: None,
             },
         )
         .await,

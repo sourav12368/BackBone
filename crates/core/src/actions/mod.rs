@@ -148,7 +148,7 @@ pub trait Action {
             ))
         }
     }
-    fn audit_subject(_access: &Access, _output: &Self::Output) -> Option<Uuid> {
+    fn audit_subject(_access: &Access, _input: &Self::Input) -> Option<Uuid> {
         None
     }
 }
@@ -350,11 +350,12 @@ async fn dispatch<A: Action>(
         return Err(ActionError::Denied);
     }
     actor.scope = requested;
+    let planned_subject = A::audit_subject(&actor, &input);
     let (output, events) = A::execute_events(&actor, input, &mut tx).await?;
     let subject = events
         .first()
         .map(|e| e.subject)
-        .or_else(|| A::audit_subject(&actor, &output))
+        .or(planned_subject)
         .unwrap_or(actor.actor);
     let mut actor_company_id = None;
     for event in events {

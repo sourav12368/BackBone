@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            WITH picked AS (\n                SELECT id, lease_token, ord\n                FROM unnest($1::uuid[], $2::uuid[]) WITH ORDINALITY AS p(id, lease_token, ord)\n            )\n            UPDATE event_delivery d\n            SET lease_token = picked.lease_token,\n                lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 millisecond'),\n                attempts = d.attempts + 1,\n                updated_at = clock_timestamp()\n            FROM picked, event e\n            WHERE d.id = picked.id\n              AND e.id = d.event_id\n              AND d.company_id = $4\n              AND d.status = 'pending'\n              AND d.attempts < $5\n              AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= clock_timestamp())\n            RETURNING\n                d.id,\n                d.company_id,\n                d.event_id,\n                e.kind,\n                e.subject,\n                d.subscriber,\n                d.plugin,\n                d.attempts,\n                d.lease_token AS \"lease_token!\",\n                to_char(d.lease_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS \"lease_expires_at!\"\n            ",
+  "query": "\n        WITH picked AS (\n            SELECT id, lease_token, ord\n            FROM unnest($1::uuid[], $2::uuid[]) WITH ORDINALITY AS p(id, lease_token, ord)\n        )\n        UPDATE event_delivery d\n        SET lease_token = picked.lease_token,\n            lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 millisecond'),\n            attempts = d.attempts + 1,\n            updated_at = clock_timestamp()\n        FROM picked, event e\n        WHERE d.id = picked.id\n          AND e.id = d.event_id\n          AND d.company_id = $4\n          AND d.status = 'pending'\n          AND d.attempts < $5\n          AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= clock_timestamp())\n        RETURNING\n            d.id,\n            d.company_id,\n            d.event_id,\n            e.kind,\n            e.subject,\n            d.subscriber,\n            d.plugin,\n            d.attempts,\n            d.lease_token AS \"lease_token!\",\n            to_char(d.lease_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS \"lease_expires_at!\"\n        ",
   "describe": {
     "columns": [
       {
@@ -131,5 +131,5 @@
       null
     ]
   },
-  "hash": "e01105eb593ab5f5f3d8a0986be7403b30b07bcf864cc985e0c9d30f7a08feb6"
+  "hash": "973a3e6517cd39afa60a9d1a2dd6e499d4de7e77f845eb1e893808fa1729f361"
 }
