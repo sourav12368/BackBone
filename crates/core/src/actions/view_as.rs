@@ -9,14 +9,14 @@ use super::{roles::Level, *};
 use crate::plugin::registry;
 use std::collections::BTreeMap;
 
-#[derive(Serialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Serialize, Debug, PartialEq, Eq)]
 pub struct PluginView {
     pub plugin: String,
     /// On for the company and not refused to this person.
     pub available: bool,
 }
 
-#[derive(Serialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Serialize, Debug, PartialEq, Eq)]
 pub struct Preview {
     pub person: Uuid,
     pub name: String,

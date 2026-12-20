@@ -14,6 +14,7 @@ use backbone_core::{
             RoleMember, RolesBoard,
         },
         settings::{self, Regional},
+        view_as::{self, PluginView, Preview as ViewAsPreview},
     },
     brand::{BrandOverride, Kit},
 };
@@ -160,6 +161,12 @@ enum Page {
         selected_role: Option<RoleChoice>,
         rows: Vec<PluginRowView>,
         warning: Option<PluginDependencyWarning>,
+        notice: Option<(&'static str, bool)>,
+    },
+    ViewAs {
+        people: Vec<RoleMember>,
+        preview: Option<ViewAsPreview>,
+        selected: Option<Uuid>,
         notice: Option<(&'static str, bool)>,
     },
     Activity {
@@ -432,6 +439,7 @@ fn document(
         Page::Roles { .. } => t("admin-roles"),
         Page::Groups { .. } => t("admin-groups"),
         Page::Plugins { .. } => t("admin-plugins"),
+        Page::ViewAs { .. } => t("admin-view-as"),
         Page::Activity { .. } => t("admin-activity"),
         Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
@@ -443,6 +451,7 @@ fn document(
         Page::Roles { .. } => "/admin/roles".to_owned(),
         Page::Groups { .. } => "/admin/groups".to_owned(),
         Page::Plugins { .. } => "/admin/plugins".to_owned(),
+        Page::ViewAs { .. } => "/admin/view-as".to_owned(),
         Page::Activity { .. } => "/admin/activity".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
         Page::Plugin(id) => format!("/app/{id}"),
@@ -1335,6 +1344,183 @@ fn document(
                 <p class="text-base-content/80">{t("plugins-info")}</p>
                 {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
                 {body}
+            }
+            .into_any()
+        },
+        Page::ViewAs {
+            people,
+            preview,
+            selected,
+            notice,
+        } => {
+            let selector = if people.is_empty() {
+                shell::empty_state(t("view-as-empty-title"), t("view-as-empty-text")).into_any()
+            } else {
+                let options = people
+                    .iter()
+                    .map(|person| {
+                        let status = person_status_label(kit, &person.status);
+                        let label = format!("{} ({status})", person.name);
+                        view! {
+                            <option value=person.id.to_string() selected=selected == Some(person.id)>
+                                {label}
+                            </option>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
+                        <h2 class="text-xl font-semibold">{t("view-as-select-title")}</h2>
+                        <form method="post" action="/admin/view-as" class="grid min-w-0 gap-3 sm:flex sm:items-end">
+                            <label class="grid min-w-0 flex-1 gap-2 text-sm font-semibold">{t("view-as-person-label")}
+                                <select name="person" class="select w-full min-w-0">{options}</select>
+                            </label>
+                            <button class="btn btn-primary w-full sm:w-auto" type="submit">{t("view-as-submit")}</button>
+                        </form>
+                    </section>
+                }
+                .into_any()
+            };
+            let preview_body = preview.map(|p| {
+                let banner_title = kit
+                    .text_with("view-as-banner-title", &[("name", &p.name)])
+                    .unwrap_or_else(|_| {
+                        debug_assert!(false, "missing label: view-as-banner-title");
+                        p.name.clone()
+                    });
+                let status_label = person_status_label(kit, &p.status);
+                let roles_text = if p.roles.is_empty() {
+                    t("view-as-roles-none")
+                } else {
+                    p.roles.join(", ")
+                };
+                let status_note = match p.status.as_str() {
+                    "invited" => Some(t("view-as-status-invited")),
+                    "active" => None,
+                    _ => Some(t("view-as-status-inactive")),
+                };
+                let available_plugins: Vec<&PluginView> =
+                    p.plugins.iter().filter(|item| item.available).collect();
+                let nav_items = if available_plugins.is_empty() {
+                    shell::empty_state(t("view-as-nav-empty-title"), t("view-as-nav-empty-text"))
+                        .into_any()
+                } else {
+                    let pills = available_plugins
+                        .into_iter()
+                        .map(|item| {
+                            view! {
+                                <li class="badge badge-outline h-auto max-w-full whitespace-normal py-1.5 px-3 font-medium">
+                                    {plugin_label(kit, &item.plugin)}
+                                </li>
+                            }
+                        })
+                        .collect_view();
+                    view! { <ul class="flex flex-wrap gap-2">{pills}</ul> }.into_any()
+                };
+                let plugin_rows = p
+                    .plugins
+                    .iter()
+                    .map(|item| {
+                        let badge_class = if item.available {
+                            "badge badge-primary h-auto max-w-full whitespace-normal py-1"
+                        } else {
+                            "badge badge-outline h-auto max-w-full whitespace-normal py-1"
+                        };
+                        let badge_text = if item.available {
+                            t("view-as-plugin-available")
+                        } else {
+                            t("view-as-plugin-unavailable")
+                        };
+                        view! {
+                            <li class="rounded-box border border-base-300 bg-base-100 p-4 flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-semibold wrap-anywhere">{plugin_label(kit, &item.plugin)}</span>
+                                <span class=badge_class>{badge_text}</span>
+                            </li>
+                        }
+                    })
+                    .collect_view();
+                let cap_groups = capability_groups(kit)
+                    .into_iter()
+                    .map(|(group_title, caps)| {
+                        let cells = caps
+                            .into_iter()
+                            .map(|cap| {
+                                let level = p
+                                    .capabilities
+                                    .iter()
+                                    .find(|c| c.capability == cap)
+                                    .map_or(RoleLevel::Off, |c| c.level);
+                                let cap_text = role_capability_label(kit, &cap);
+                                let level_text = match level {
+                                    RoleLevel::Off => t("view-as-level-off"),
+                                    other => role_level_label(kit, other),
+                                };
+                                let summary = kit
+                                    .text_with(
+                                        "roles-cell-summary",
+                                        &[("capability", &cap_text), ("level", &level_text)],
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        debug_assert!(false, "missing label: roles-cell-summary");
+                                        format!("{cap_text}: {level_text}")
+                                    });
+                                view! {
+                                    <li class="badge badge-outline h-auto max-w-full whitespace-normal py-1 text-left">
+                                        {summary}
+                                    </li>
+                                }
+                            })
+                            .collect_view();
+                        view! {
+                            <div class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                                <h3 class="text-lg font-semibold wrap-anywhere">{group_title}</h3>
+                                <ul class="flex flex-wrap gap-2">{cells}</ul>
+                            </div>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <section role="region" aria-labelledby="view-as-banner-title" class="rounded-box border-2 border-primary bg-base-100 p-4 grid min-w-0 gap-3">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="badge badge-primary h-auto max-w-full whitespace-normal py-1">{t("view-as-banner-badge")}</span>
+                            <span class="badge badge-outline">{status_label}</span>
+                            {p.owner.then(|| view! {
+                                <span class="badge badge-outline">{t("roles-badge-owner")}</span>
+                            })}
+                        </div>
+                        <h2 id="view-as-banner-title" class="text-xl font-semibold wrap-anywhere">{banner_title}</h2>
+                        <p class="text-sm text-base-content/90 wrap-anywhere">
+                            <span class="font-semibold">{t("view-as-roles-label")}{": "}</span>
+                            {roles_text}
+                        </p>
+                        <p class="text-sm text-base-content/90">{t("view-as-readonly-note")}</p>
+                        {status_note.map(|note| view! {
+                            <p class="text-sm text-base-content/80">{note}</p>
+                        })}
+                        <div class="flex flex-wrap gap-2">
+                            <a class="btn btn-outline btn-sm w-full sm:w-auto" href="/admin/view-as">{t("view-as-exit")}</a>
+                        </div>
+                    </section>
+                    <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                        <h2 class="text-xl font-semibold">{t("view-as-nav-title")}</h2>
+                        <p class="text-sm text-base-content/80">{t("view-as-nav-info")}</p>
+                        {nav_items}
+                    </section>
+                    <section class="grid min-w-0 gap-3">
+                        <h2 class="text-xl font-semibold">{t("view-as-plugins-title")}</h2>
+                        <ul class="grid min-w-0 gap-2">{plugin_rows}</ul>
+                    </section>
+                    <section class="grid min-w-0 gap-4">
+                        <h2 class="text-xl font-semibold">{t("view-as-capabilities-title")}</h2>
+                        {cap_groups}
+                    </section>
+                }
+            });
+            view! {
+                <p class="text-base-content/80">{t("view-as-info")}</p>
+                {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
+                {preview_body}
+                {selector}
             }
             .into_any()
         },
@@ -3283,7 +3469,11 @@ struct RolesContext {
     board: RolesBoard,
 }
 
-async fn roles_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<RolesContext, Response> {
+async fn roles_board_context(
+    auth: &Arc<Auth>,
+    headers: &HeaderMap,
+    retry_key: &'static str,
+) -> Result<RolesContext, Response> {
     let Ok(hash) = session_hash(headers) else {
         return Err(render(
             auth.clone(),
@@ -3319,11 +3509,15 @@ async fn roles_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<RolesCon
         Err(_) => Err(render_with_session(
             auth.clone(),
             Some(&hash),
-            Page::Error("roles-retry"),
+            Page::Error(retry_key),
             StatusCode::SERVICE_UNAVAILABLE,
         )
         .await),
     }
+}
+
+async fn roles_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<RolesContext, Response> {
+    roles_board_context(auth, headers, "roles-retry").await
 }
 
 async fn render_roles(
@@ -4258,6 +4452,165 @@ pub(super) async fn set_group_member(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ViewAsForm {
+    person: String,
+}
+
+async fn render_view_as(
+    auth: Arc<Auth>,
+    state: RolesContext,
+    preview: Option<ViewAsPreview>,
+    selected: Option<Uuid>,
+    notice: Option<(&'static str, bool)>,
+    status: StatusCode,
+) -> Response {
+    render_themed(
+        auth,
+        Some(&state.hash),
+        state.theme,
+        Page::Signed(
+            state.enabled,
+            Box::new(Page::ViewAs {
+                people: state.board.people,
+                preview,
+                selected,
+                notice,
+            }),
+        ),
+        status,
+    )
+    .await
+}
+
+pub(super) async fn view_as_screen(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let state = match roles_board_context(&auth, &headers, "view-as-retry").await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    if uri.query().is_some_and(|q| !q.is_empty()) {
+        return render_themed(
+            auth,
+            Some(&state.hash),
+            state.theme,
+            Page::Signed(state.enabled, Box::new(Page::Error("view-as-invalid"))),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    render_view_as(auth, state, None, None, None, StatusCode::OK).await
+}
+
+pub(super) async fn preview_view_as(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<ViewAsForm>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match roles_board_context(&auth, &headers, "view-as-retry").await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(Form(form)) = form else {
+        return render_view_as(
+            auth,
+            state,
+            None,
+            None,
+            Some(("view-as-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(person_id) = form.person.trim().parse::<Uuid>() else {
+        return render_view_as(
+            auth,
+            state,
+            None,
+            None,
+            Some(("view-as-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    if person_id.is_nil() {
+        return render_view_as(
+            auth,
+            state,
+            None,
+            None,
+            Some(("view-as-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match view_as::preview(&ctx, person_id).await {
+        Ok(preview) => {
+            render_view_as(
+                auth,
+                state,
+                Some(preview),
+                Some(person_id),
+                None,
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_view_as(
+                auth,
+                state,
+                None,
+                None,
+                Some(("view-as-not-found", true)),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_view_as(
+                auth,
+                state,
+                None,
+                None,
+                Some(("view-as-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("view-as-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
 fn consent_status(error: &ActionError) -> StatusCode {
     match error {
         ActionError::Invalid => StatusCode::BAD_REQUEST,
@@ -4875,6 +5228,82 @@ async fn every_screen_renders_with_every_label_present() {
             }),
             notice: Some(("plugins-saved-restored", false)),
         },
+        Page::ViewAs {
+            people: vec![],
+            preview: None,
+            selected: None,
+            notice: None,
+        },
+        Page::ViewAs {
+            people: vec![
+                RoleMember {
+                    id: Uuid::from_u128(1),
+                    name: "Owner Person".to_owned(),
+                    status: "active".to_owned(),
+                    is_owner: true,
+                    role_ids: vec![],
+                },
+                RoleMember {
+                    id: Uuid::from_u128(2),
+                    name: "Invited Person".to_owned(),
+                    status: "invited".to_owned(),
+                    is_owner: false,
+                    role_ids: vec![],
+                },
+            ],
+            preview: Some(ViewAsPreview {
+                person: Uuid::from_u128(2),
+                name: "Invited Person".to_owned(),
+                status: "invited".to_owned(),
+                owner: false,
+                roles: vec!["Coordinator".to_owned()],
+                plugins: vec![
+                    PluginView {
+                        plugin: "my_work".to_owned(),
+                        available: true,
+                    },
+                    PluginView {
+                        plugin: "leads".to_owned(),
+                        available: false,
+                    },
+                ],
+                capabilities: vec![
+                    RoleCell {
+                        capability: "my_work.view".to_owned(),
+                        level: RoleLevel::All,
+                    },
+                    RoleCell {
+                        capability: "leads.view".to_owned(),
+                        level: RoleLevel::Off,
+                    },
+                ],
+            }),
+            selected: Some(Uuid::from_u128(2)),
+            notice: None,
+        },
+        Page::ViewAs {
+            people: vec![RoleMember {
+                id: Uuid::from_u128(3),
+                name: "Inactive Person".to_owned(),
+                status: "inactive".to_owned(),
+                is_owner: false,
+                role_ids: vec![],
+            }],
+            preview: Some(ViewAsPreview {
+                person: Uuid::from_u128(3),
+                name: "Inactive Person".to_owned(),
+                status: "inactive".to_owned(),
+                owner: true,
+                roles: vec![],
+                plugins: vec![PluginView {
+                    plugin: "my_work".to_owned(),
+                    available: false,
+                }],
+                capabilities: vec![],
+            }),
+            selected: Some(Uuid::from_u128(3)),
+            notice: Some(("view-as-not-found", true)),
+        },
         Page::Activity {
             page: ActivityPage {
                 items: vec![],
@@ -4947,6 +5376,17 @@ async fn every_screen_renders_with_every_label_present() {
                 people: vec![],
                 editor: GroupEditorForm::default(),
                 notice: Some((notice_key, notice_key != "groups-member-saved-ok")),
+            }),
+        ));
+    }
+    for notice_key in ["view-as-invalid", "view-as-not-found"] {
+        pages.push(Page::Signed(
+            enabled.clone(),
+            Box::new(Page::ViewAs {
+                people: vec![],
+                preview: None,
+                selected: None,
+                notice: Some((notice_key, true)),
             }),
         ));
     }
@@ -5616,6 +6056,85 @@ async fn groups_screen_renders_group_list_detail_and_membership_forms() {
         "Remove from group",
     ] {
         assert!(html.contains(needle), "groups screen missing {needle}");
+    }
+    assert_eq!(html.matches("<h1").count(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn view_as_screen_renders_banner_exit_and_effective_experience() {
+    let person_id = Uuid::from_u128(51);
+    let html = body_of(Page::Signed(
+        vec!["my_work", "leads"],
+        Box::new(Page::ViewAs {
+            people: vec![
+                RoleMember {
+                    id: Uuid::from_u128(50),
+                    name: "Owner Person".to_owned(),
+                    status: "active".to_owned(),
+                    is_owner: true,
+                    role_ids: vec![],
+                },
+                RoleMember {
+                    id: person_id,
+                    name: "Asha Rao".to_owned(),
+                    status: "invited".to_owned(),
+                    is_owner: false,
+                    role_ids: vec![],
+                },
+            ],
+            preview: Some(ViewAsPreview {
+                person: person_id,
+                name: "Asha Rao".to_owned(),
+                status: "invited".to_owned(),
+                owner: false,
+                roles: vec!["Coordinator".to_owned()],
+                plugins: vec![
+                    PluginView {
+                        plugin: "my_work".to_owned(),
+                        available: true,
+                    },
+                    PluginView {
+                        plugin: "leads".to_owned(),
+                        available: false,
+                    },
+                ],
+                capabilities: vec![
+                    RoleCell {
+                        capability: "my_work.view".to_owned(),
+                        level: RoleLevel::All,
+                    },
+                    RoleCell {
+                        capability: "leads.view".to_owned(),
+                        level: RoleLevel::Off,
+                    },
+                ],
+            }),
+            selected: Some(person_id),
+            notice: None,
+        }),
+    ))
+    .await;
+    for needle in [
+        "View as",
+        "Read-only preview",
+        "Viewing as Asha Rao",
+        "Invited",
+        "Coordinator",
+        "You are still signed in as yourself.",
+        "This staff member is invited and cannot sign in yet.",
+        r#"href="/admin/view-as""#,
+        "Exit view-as",
+        "Menu preview",
+        "My work",
+        "Available",
+        "Leads",
+        "Not available",
+        "Open My work: All",
+        "View leads: No access",
+        r#"action="/admin/view-as""#,
+    ] {
+        assert!(html.contains(needle), "view-as screen missing {needle}");
     }
     assert_eq!(html.matches("<h1").count(), 1);
 }

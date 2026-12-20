@@ -36,7 +36,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/activity']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({
@@ -280,7 +280,7 @@ async function check() {
     ]);
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), systemDarkBg);
-    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/activity', '/app/my_work']) {
+    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity', '/app/my_work']) {
       await page.goto(origin + themedRoute);
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
       for (const width of [360, 1280]) {
@@ -301,6 +301,103 @@ async function check() {
     assert.equal(disableResp.status(), 204);
     assert.equal((await page.goto(origin + '/app/my_work')).status(), 404);
 
+    // Full #130 mobile owner journey at 360 px: invite, create role with enabled plugin grant,
+    // assign, view-as preview, restrict for role, re-preview verification, and activity sentences + references.
+    await page.setViewportSize({width: 360, height: 850});
+    for (const plugin of ['my_work', 'leads']) {
+      const resp = await page.request.post(origin + '/api/plugins', {
+        headers: {Origin: origin},
+        form: {plugin, enabled: 'true'},
+      });
+      assert.equal(resp.status(), 204);
+    }
+
+    await page.goto(origin + '/admin/people');
+    const journeyEmail = `journey-${Date.now()}@example.invalid`;
+    await page.locator('form[action="/admin/people/invite"] [name=name]').fill('Journey Staff');
+    await page.locator('form[action="/admin/people/invite"] [name=email]').fill(journeyEmail);
+    await page.locator('form[action="/admin/people/invite"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    assert((await page.locator('main').innerText()).includes(journeyEmail));
+    await checkAxeAndOverflow(page, '/admin/people#journey-invited', 360);
+
+    await page.goto(origin + '/admin/roles');
+    await page.locator('form[action="/admin/roles/save"] [name=name]').fill('Journey Role');
+    await page.locator('form[action="/admin/roles/save"] select[name="perm:my_work.view"]').selectOption('all');
+    await page.locator('form[action="/admin/roles/save"] select[name="perm:leads.view"]').selectOption('all');
+    await page.locator('form[action="/admin/roles/save"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    assert((await page.locator('main').innerText()).includes('Journey Role'));
+    await checkAxeAndOverflow(page, '/admin/roles#journey-role', 360);
+
+    const journeyAssignForm = page.locator('form[action="/admin/roles/assign"]:has(select[name="person"])');
+    const journeyPersonId = await journeyAssignForm
+      .locator('select[name="person"] option', {hasText: 'Journey Staff'})
+      .first()
+      .getAttribute('value');
+    const journeyRoleId = await journeyAssignForm
+      .locator('select[name="role"] option', {hasText: 'Journey Role'})
+      .first()
+      .getAttribute('value');
+    assert(journeyPersonId && journeyRoleId);
+    await journeyAssignForm.locator('select[name="person"]').selectOption(journeyPersonId);
+    await journeyAssignForm.locator('select[name="role"]').selectOption(journeyRoleId);
+    await journeyAssignForm.locator('select[name="assigned"]').selectOption('true');
+    await journeyAssignForm.locator('button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    assert((await page.locator('li', {hasText: 'Journey Role'}).first().innerText()).includes('Journey Staff (Invited)'));
+    await checkAxeAndOverflow(page, '/admin/roles#journey-assigned', 360);
+
+    await page.goto(origin + '/admin/view-as');
+    await page.locator('form[action="/admin/view-as"] select[name="person"]').selectOption(journeyPersonId);
+    await page.locator('form[action="/admin/view-as"] button').click();
+    const previewMain = await page.locator('main').innerText();
+    assert(previewMain.includes('Read-only preview'));
+    assert(previewMain.includes('Viewing as Journey Staff'));
+    assert(previewMain.includes('Invited'));
+    assert(previewMain.includes('Journey Role'));
+    assert(previewMain.includes('Open My work: All'));
+    assert(previewMain.includes('View leads: All'));
+    const previewNavText = await page.locator('main section', {hasText: 'Menu preview'}).innerText();
+    assert(previewNavText.includes('My work'));
+    assert(previewNavText.includes('Leads'));
+    for (const width of [360, 768, 1280]) {
+      await checkAxeAndOverflow(page, '/admin/view-as#preview', width);
+    }
+    await page.setViewportSize({width: 360, height: 850});
+    await page.locator('a[href="/admin/view-as"]', {hasText: 'Exit view-as'}).click();
+    assert(!(await page.locator('main').innerText()).includes('Viewing as Journey Staff'));
+    await checkAxeAndOverflow(page, '/admin/view-as#exited', 360);
+
+    await page.goto(origin + `/admin/plugins?role=${journeyRoleId}`);
+    await page.locator('li', {hasText: 'Leads'}).locator('button', {hasText: 'Restrict Leads'}).click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    await checkAxeAndOverflow(page, '/admin/plugins#journey-restricted', 360);
+
+    await page.goto(origin + '/admin/view-as');
+    await page.locator('form[action="/admin/view-as"] select[name="person"]').selectOption(journeyPersonId);
+    await page.locator('form[action="/admin/view-as"] button').click();
+    const restrictedPreviewMain = await page.locator('main').innerText();
+    assert(restrictedPreviewMain.includes('Viewing as Journey Staff'));
+    assert(restrictedPreviewMain.includes('Open My work: All'));
+    assert(restrictedPreviewMain.includes('View leads: No access'));
+    const restrictedNavText = await page.locator('main section', {hasText: 'Menu preview'}).innerText();
+    assert(restrictedNavText.includes('My work'));
+    assert(!restrictedNavText.includes('Leads'));
+    for (const width of [360, 768, 1280]) {
+      await checkAxeAndOverflow(page, '/admin/view-as#repreview-restricted', width);
+    }
+    await page.setViewportSize({width: 360, height: 850});
+    await page.locator('a[href="/admin/view-as"]', {hasText: 'Exit view-as'}).click();
+
+    for (const plugin of ['leads', 'my_work']) {
+      const resp = await page.request.post(origin + '/api/plugins', {
+        headers: {Origin: origin},
+        form: {plugin, enabled: 'false'},
+      });
+      assert.equal(resp.status(), 204);
+    }
+
     // Verify M2 activity log sentences at 360 px: readable, reference-only, and accessible.
     await page.setViewportSize({width: 360, height: 850});
     const activityResp = await page.goto(origin + '/admin/activity');
@@ -314,8 +411,15 @@ async function check() {
     assert(activityText.includes('updated membership for group'));
     assert(activityText.includes('deactivated staff member'));
     assert(activityText.includes('changed feature switch'));
+    assert(activityText.includes(`invited staff member ${journeyPersonId}`));
+    assert(activityText.includes(`saved role ${journeyRoleId}`));
+    assert(activityText.includes(`updated role membership for staff member ${journeyPersonId}`));
+    assert(activityText.includes(`updated feature access for role ${journeyRoleId}`));
+    assert.equal(activityText.split(`previewed access as staff member ${journeyPersonId}`).length - 1, 2);
     assert(!activityText.includes(inviteEmail));
+    assert(!activityText.includes(journeyEmail));
     assert(!activityText.includes('Smoke Staff'));
+    assert(!activityText.includes('Journey Staff'));
     assert(!activityText.includes('Ops Team'));
     assert(!activityText.includes('core.'));
     await checkAxeAndOverflow(page, '/admin/activity#populated', 360);
