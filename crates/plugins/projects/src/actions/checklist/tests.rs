@@ -224,7 +224,10 @@ async fn scope_all_never_ticks_an_item_of_another_company(pool: PgPool) {
     assert_eq!(
         run::<Complete>(
             &ctx(&pool, &OWNER_HASH),
-            CompleteInput { item: Uuid::from_u128(0xf2), done: true }
+            CompleteInput {
+                item: Uuid::from_u128(0xf2),
+                done: true
+            }
         )
         .await,
         Err(ActionError::NotFound)

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.project_id FROM projects_task t\n         JOIN projects_project p ON p.id = t.project_id\n         WHERE t.id=$1 AND p.company_id=$2 FOR SHARE OF t",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "projects_task",
+            "name": "project_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cebaed178a773ce8de3ed4d1fa2c3ca173c3718031b9f87864a096ad41dec4a7"
+}
