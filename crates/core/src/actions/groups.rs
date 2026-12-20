@@ -26,6 +26,16 @@ impl Validate for GroupInput {
     }
 }
 
+async fn actor_company(actor: Uuid, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+    sqlx::query_scalar!(
+        "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        actor
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::Denied)
+}
+
 pub struct Save;
 
 impl Action for Save {
@@ -38,11 +48,26 @@ impl Action for Save {
 
     async fn authorize(
         access: &Access,
-        _: &GroupInput,
-        _: &mut Tx<'_>,
+        input: &GroupInput,
+        tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
         if access.scope != Scope::All {
             return Err(ActionError::Denied);
+        }
+        let company_id = actor_company(access.actor, tx).await?;
+        if let Some(id) = input.id {
+            sqlx::query_scalar!(
+                r#"SELECT g.id
+                   FROM "group" g
+                   JOIN person creator ON creator.id = g.created_by
+                   WHERE g.id = $1 AND creator.company_id = $2
+                   FOR UPDATE OF g"#,
+                id,
+                company_id
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(ActionError::NotFound)?;
         }
         Ok(Scope::All)
     }
@@ -131,15 +156,13 @@ impl Action for SetMember {
         if access.scope != Scope::All {
             return Err(ActionError::Denied);
         }
-        let actor_company = sqlx::query_scalar!(
-            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
-            access.actor
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ActionError::Denied)?;
+        let actor_company = actor_company(access.actor, tx).await?;
         let known = sqlx::query!(
-            r#"SELECT EXISTS(SELECT 1 FROM "group" WHERE id=$1) AS "group!",
+            r#"SELECT EXISTS(
+                          SELECT 1 FROM "group" g
+                          JOIN person creator ON creator.id = g.created_by
+                          WHERE g.id=$1 AND creator.company_id=$3
+                      ) AS "group!",
                       EXISTS(
                           SELECT 1 FROM person WHERE id=$2 AND company_id=$3 AND anonymized_at IS NULL
                       ) AS "person!""#,
@@ -193,46 +216,56 @@ impl Action for SetMember {
     }
 }
 
-#[derive(Serialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub id: Uuid,
     pub name: String,
+    pub status: String,
 }
 
-#[derive(Serialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct GroupRow {
     pub id: Uuid,
     pub name: String,
     pub members: Vec<Member>,
 }
 
-/// All groups with their members, by name. Erased people are left out.
-pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<GroupRow>, ActionError> {
-    let mut tx = ctx.pool.begin().await?;
-    let access = authorize_read(ctx, "core", Save::CAPABILITY, &mut tx).await?;
-    if access.scope != Scope::All {
-        return Err(ActionError::Denied);
-    }
-    let actor_company = sqlx::query_scalar!(
-        "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
-        access.actor
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct GroupPerson {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct GroupsBoard {
+    pub groups: Vec<GroupRow>,
+    pub people: Vec<GroupPerson>,
+}
+
+async fn load_groups(company_id: Uuid, tx: &mut Tx<'_>) -> Result<Vec<GroupRow>, ActionError> {
+    let groups = sqlx::query!(
+        r#"SELECT g.id, g.name
+           FROM "group" g
+           JOIN person creator ON creator.id=g.created_by
+           WHERE creator.company_id=$1
+           ORDER BY lower(g.name), g.id"#,
+        company_id
     )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ActionError::Denied)?;
-    let groups = sqlx::query!(r#"SELECT id, name FROM "group" ORDER BY lower(name), id"#)
-        .fetch_all(&mut *tx)
-        .await?;
-    let members = sqlx::query!(
-        "SELECT m.group_id, p.id, p.name FROM group_member m
-         JOIN person p ON p.id=m.person_id
-         WHERE p.company_id=$1 AND p.anonymized_at IS NULL
-         ORDER BY lower(p.name), p.id",
-        actor_company
-    )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
-    tx.commit().await?;
+    let group_ids: Vec<Uuid> = groups.iter().map(|g| g.id).collect();
+    let members = sqlx::query!(
+        "SELECT m.group_id, p.id, p.name, p.status
+         FROM group_member m
+         JOIN person p ON p.id=m.person_id
+         WHERE m.group_id=ANY($1) AND p.company_id=$2 AND p.anonymized_at IS NULL
+         ORDER BY lower(p.name), p.id",
+        &group_ids,
+        company_id
+    )
+    .fetch_all(&mut **tx)
+    .await?;
     Ok(groups
         .into_iter()
         .map(|g| GroupRow {
@@ -242,10 +275,59 @@ pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<GroupRow>, ActionError> {
                 .map(|m| Member {
                     id: m.id,
                     name: m.name.clone(),
+                    status: m.status.clone(),
                 })
                 .collect(),
             id: g.id,
             name: g.name,
         })
         .collect())
+}
+
+async fn load_people(company_id: Uuid, tx: &mut Tx<'_>) -> Result<Vec<GroupPerson>, ActionError> {
+    let rows = sqlx::query!(
+        "SELECT id, name, status
+         FROM person
+         WHERE company_id=$1 AND anonymized_at IS NULL
+         ORDER BY lower(name), id
+         LIMIT 1000",
+        company_id
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| GroupPerson {
+            id: r.id,
+            name: r.name,
+            status: r.status,
+        })
+        .collect())
+}
+
+/// Same-company groups with their same-company non-erased members, by name.
+pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<GroupRow>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "core", Save::CAPABILITY, &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let company_id = actor_company(access.actor, &mut tx).await?;
+    let rows = load_groups(company_id, &mut tx).await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
+/// Same-company groups and same-company non-erased staff choices for `/admin/groups`.
+pub async fn board(ctx: &Ctx<'_>) -> Result<GroupsBoard, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "core", Save::CAPABILITY, &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let company_id = actor_company(access.actor, &mut tx).await?;
+    let groups = load_groups(company_id, &mut tx).await?;
+    let people = load_people(company_id, &mut tx).await?;
+    tx.commit().await?;
+    Ok(GroupsBoard { groups, people })
 }

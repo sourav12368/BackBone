@@ -149,6 +149,9 @@ pub(crate) fn build(
         .route("/admin/roles", get(screens::roles_screen))
         .route("/admin/roles/save", post(screens::save_role))
         .route("/admin/roles/assign", post(screens::assign_role))
+        .route("/admin/groups", get(screens::groups_screen))
+        .route("/admin/groups/save", post(screens::save_group))
+        .route("/admin/groups/member", post(screens::set_group_member))
         .route(
             "/admin/plugins",
             get(screens::plugins_screen).post(screens::switch_role_plugin),

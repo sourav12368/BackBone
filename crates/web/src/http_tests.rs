@@ -3020,3 +3020,438 @@ async fn owner_plugin_restriction_is_preserved_across_roles_ui_edits_and_restore
     assert!(restored_roles_html.contains("View leads: Own"));
     assert!(!restored_roles_html.contains("View leads: Off (owner switch)"));
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn groups_ui_and_actions_enforce_permissions_validation_and_company_isolation(pool: PgPool) {
+    use backbone_core::actions::{self, Ctx, people, plugins, roles, sessions};
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+    let owner_cookie = sign_in(&router, &owner, None).await;
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    let send_post = |path: &str, cookie: &str, body: &str| {
+        let router = router.clone();
+        let path = path.to_owned();
+        let cookie = cookie.to_owned();
+        let body = body.to_owned();
+        async move {
+            let request = Request::post(path)
+                .header(header::ACCEPT, "text/html")
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+
+    // Unauthenticated GET/POST refused 401/403.
+    let (anon_get, _) = body_text(&router, "/admin/groups", None).await;
+    assert_eq!(anon_get, StatusCode::UNAUTHORIZED);
+    let (no_origin_save, _) = send(
+        &router,
+        post(
+            "/admin/groups/save",
+            Some(&owner_cookie),
+            vec![],
+            "group_id=&name=Nope",
+        ),
+    )
+    .await;
+    assert_eq!(no_origin_save, StatusCode::FORBIDDEN);
+    let (no_origin_member, _) = send(
+        &router,
+        post(
+            "/admin/groups/member",
+            Some(&owner_cookie),
+            vec![],
+            "group=x&person=y&member=true",
+        ),
+    )
+    .await;
+    assert_eq!(no_origin_member, StatusCode::FORBIDDEN);
+
+    actions::run::<plugins::Toggle>(
+        &owner_ctx,
+        plugins::Switch {
+            plugin: "my_work".to_owned(),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Invite Asha (invited) and create active staff Bo with a session.
+    let invited_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Asha Rao".to_owned(),
+            email: "asha@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let staff_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Bo Patel".to_owned(),
+            email: "bo@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let staff_raw = "44".repeat(32);
+    let staff_hash = sessions::digest(&staff_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(staff_id)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_cookie = format!("__Host-session={staff_raw}");
+
+    let snapshot = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+            r#"SELECT (SELECT count(*) FROM "group"),
+                      (SELECT count(*) FROM group_member),
+                      (SELECT count(*) FROM group_grant),
+                      (SELECT count(*) FROM event WHERE kind LIKE 'group.%'),
+                      (SELECT count(*) FROM audit_entry WHERE action LIKE 'core.group_%')"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Unauthorized staff Bo and Team-scope admin.roles Bo get 403 on GET/POST without DB writes.
+    let before_unauth = snapshot().await;
+    assert_eq!(
+        body_text(&router, "/admin/groups", Some(&staff_cookie))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_post(
+            "/admin/groups/save",
+            &staff_cookie,
+            "group_id=&name=Unauthorized",
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let team_role = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Team Roles Admin".to_owned(),
+            grid: vec![roles::Cell {
+                capability: "admin.roles".to_owned(),
+                level: roles::Level::Team,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<roles::Assign>(
+        &owner_ctx,
+        roles::AssignInput {
+            person: staff_id,
+            role: team_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        body_text(&router, "/admin/groups", Some(&staff_cookie))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_post(
+            "/admin/groups/member",
+            &staff_cookie,
+            &format!(
+                "group={}&person={}&member=true",
+                uuid::Uuid::now_v7(),
+                staff_id
+            ),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(snapshot().await, before_unauth);
+
+    // Owner sees empty state on GET /admin/groups.
+    let (empty_status, empty_html) = body_text(&router, "/admin/groups", Some(&owner_cookie)).await;
+    assert_eq!(empty_status, StatusCode::OK);
+    assert!(empty_html.contains("No groups yet"));
+
+    // Create a group via POST /admin/groups/save, inspect detail, and rename it.
+    let (create_status, create_html) = send_post(
+        "/admin/groups/save",
+        &owner_cookie,
+        "group_id=&name=Operations",
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::OK);
+    assert!(create_html.contains("Group saved."));
+    assert!(create_html.contains("Operations"));
+    assert!(create_html.contains("0 staff"));
+    let ops_id: uuid::Uuid =
+        sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = 'Operations'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let (detail_status, detail_html) = body_text(
+        &router,
+        &format!("/admin/groups?group={ops_id}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(detail_status, StatusCode::OK);
+    assert!(detail_html.contains("Edit group: Operations"));
+    assert!(detail_html.contains("Editing now"));
+
+    let (rename_status, rename_html) = send_post(
+        "/admin/groups/save",
+        &owner_cookie,
+        &format!("group_id={ops_id}&name=Ops+Team"),
+    )
+    .await;
+    assert_eq!(rename_status, StatusCode::OK);
+    assert!(rename_html.contains("Ops Team"));
+
+    // Add invited Asha and active Bo; verify no privilege inheritance occurs and repeat is 409.
+    let (add_asha_status, add_asha_html) = send_post(
+        "/admin/groups/member",
+        &owner_cookie,
+        &format!("group={ops_id}&person={invited_id}&member=true"),
+    )
+    .await;
+    assert_eq!(add_asha_status, StatusCode::OK);
+    assert!(add_asha_html.contains("Group membership updated."));
+    assert!(add_asha_html.contains("Asha Rao (Invited)"));
+    assert!(add_asha_html.contains("1 staff"));
+
+    let (add_bo_status, add_bo_html) = send_post(
+        "/admin/groups/member",
+        &owner_cookie,
+        &format!("group={ops_id}&person={staff_id}&member=true"),
+    )
+    .await;
+    assert_eq!(add_bo_status, StatusCode::OK);
+    assert!(add_bo_html.contains("Bo Patel (Active)"));
+    assert!(add_bo_html.contains("2 staff"));
+    assert_eq!(
+        body_text(&router, "/app/my_work", Some(&staff_cookie))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (dup_member_status, dup_member_html) = send_post(
+        "/admin/groups/member",
+        &owner_cookie,
+        &format!("group={ops_id}&person={staff_id}&member=true"),
+    )
+    .await;
+    assert_eq!(dup_member_status, StatusCode::CONFLICT);
+    assert!(dup_member_html.contains("already has that group membership state"));
+
+    let (dup_name_status, dup_name_html) = send_post(
+        "/admin/groups/save",
+        &owner_cookie,
+        "group_id=&name=ops+team",
+    )
+    .await;
+    assert_eq!(dup_name_status, StatusCode::CONFLICT);
+    assert!(dup_name_html.contains("already exists"));
+
+    let (remove_bo_status, remove_bo_html) = send_post(
+        "/admin/groups/member",
+        &owner_cookie,
+        &format!("group={ops_id}&person={staff_id}&member=false"),
+    )
+    .await;
+    assert_eq!(remove_bo_status, StatusCode::OK);
+    assert!(remove_bo_html.contains("1 staff"));
+    assert!(!remove_bo_html.contains("Bo Patel (Active)</li>"));
+
+    // Forged / malformed submissions are refused 400 without DB writes.
+    let before_forged = snapshot().await;
+    assert_eq!(
+        body_text(
+            &router,
+            "/admin/groups?group=not-a-uuid",
+            Some(&owner_cookie)
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        body_text(
+            &router,
+            &format!("/admin/groups?group={ops_id}&extra=1"),
+            Some(&owner_cookie),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    for forged_save in [
+        "group_id=&name=",
+        "group_id=not-a-uuid&name=Bad",
+        &format!("group_id={}&name=Nil", uuid::Uuid::nil()),
+        "group_id=&name=Extra&extra=field",
+        "name=MissingGroupId",
+    ] {
+        assert_eq!(
+            send_post("/admin/groups/save", &owner_cookie, forged_save)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for forged_member in [
+        &format!("group=bad&person={staff_id}&member=true"),
+        &format!("group={}&person={staff_id}&member=true", uuid::Uuid::nil()),
+        &format!("group={ops_id}&person=bad&member=true"),
+        &format!("group={ops_id}&person={}&member=true", uuid::Uuid::nil()),
+        &format!("group={ops_id}&person={staff_id}&member=maybe"),
+        &format!("group={ops_id}&person={staff_id}&member=true&extra=1"),
+        &format!("group={ops_id}&person={staff_id}"),
+    ] {
+        assert_eq!(
+            send_post("/admin/groups/member", &owner_cookie, forged_member)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(snapshot().await, before_forged);
+
+    // Cross-company isolation on GET and POST /admin/groups* including foreign group IDs.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = uuid::Uuid::now_v7();
+    let foreign_owner = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+         VALUES ($1, $2, 'Foreign Co', 'UTC', 'GBP', 1, 'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $1, 'Foreign Owner', 'foreign-owner@example.invalid', 'active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_group: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "group" (id, created_by, name)
+           VALUES (gen_random_uuid(), $1, 'Foreign Secret Group') RETURNING id"#,
+    )
+    .bind(foreign_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO group_member (id, created_by, group_id, person_id)
+         VALUES (gen_random_uuid(), $1, $2, $1)",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_group)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (page_status, page_html) = body_text(&router, "/admin/groups", Some(&owner_cookie)).await;
+    assert_eq!(page_status, StatusCode::OK);
+    assert!(!page_html.contains("Foreign Secret Group"));
+    assert!(!page_html.contains("Foreign Owner"));
+
+    assert_eq!(
+        body_text(
+            &router,
+            &format!("/admin/groups?group={foreign_group}"),
+            Some(&owner_cookie),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let before_cross = snapshot().await;
+    assert_eq!(
+        send_post(
+            "/admin/groups/save",
+            &owner_cookie,
+            &format!("group_id={foreign_group}&name=Stolen+Group"),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    for (group, person) in [
+        (foreign_group, staff_id),
+        (ops_id, foreign_owner),
+        (foreign_group, foreign_owner),
+    ] {
+        for member in ["true", "false"] {
+            assert_eq!(
+                send_post(
+                    "/admin/groups/member",
+                    &owner_cookie,
+                    &format!("group={group}&person={person}&member={member}"),
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    assert_eq!(snapshot().await, before_cross);
+    let foreign_group_name: String =
+        sqlx::query_scalar(r#"SELECT name FROM "group" WHERE id = $1"#)
+            .bind(foreign_group)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(foreign_group_name, "Foreign Secret Group");
+}

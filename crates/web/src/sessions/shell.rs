@@ -80,7 +80,7 @@ pub(super) const DESTINATIONS: &[Destination] = &[
         href: "/admin/groups",
         label: "admin-groups",
         section: Section::Admin,
-        live: false,
+        live: true,
     },
     Destination {
         href: "/admin/plugins",
@@ -401,14 +401,15 @@ mod tests {
         assert_eq!(menu.apps[0].label, "Leads");
         assert_eq!(menu.apps[1].href, "/app/my_work");
         assert_eq!(menu.apps[1].label, "My work");
-        assert_eq!(menu.admin.len(), 5);
+        assert_eq!(menu.admin.len(), 6);
         assert_eq!(menu.admin[0].href, "/admin/people");
         assert_eq!(menu.admin[1].href, "/admin/roles");
-        assert_eq!(menu.admin[2].href, "/admin/plugins");
-        assert_eq!(menu.admin[3].href, "/admin/brand");
-        assert_eq!(menu.admin[4].href, "/admin/activity");
+        assert_eq!(menu.admin[2].href, "/admin/groups");
+        assert_eq!(menu.admin[3].href, "/admin/plugins");
+        assert_eq!(menu.admin[4].href, "/admin/brand");
+        assert_eq!(menu.admin[5].href, "/admin/activity");
         assert!(
-            !menu.admin.iter().any(|link| link.href == "/admin/groups"),
+            !menu.admin.iter().any(|link| link.href == "/admin/gdpr"),
             "screens that do not exist yet stay out of the menu"
         );
         assert!(super::menu(&kit, &[]).apps.is_empty());
