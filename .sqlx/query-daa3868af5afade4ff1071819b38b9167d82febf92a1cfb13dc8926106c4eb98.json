@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.owner_id FROM projects_project p\n                 JOIN person o ON o.id = p.owner_id\n                 WHERE p.id=$1 AND o.company_id=$2 FOR UPDATE OF p",
+  "query": "SELECT owner_id FROM projects_project WHERE id=$1 AND company_id=$2 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -25,5 +25,5 @@
       false
     ]
   },
-  "hash": "51a203fe32afce1bf63c53590b20cc294a7f925d4e92e79097cee1aee359d4ad"
+  "hash": "daa3868af5afade4ff1071819b38b9167d82febf92a1cfb13dc8926106c4eb98"
 }

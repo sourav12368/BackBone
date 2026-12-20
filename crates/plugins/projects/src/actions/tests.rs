@@ -300,9 +300,9 @@ async fn foreign_company(pool: &PgPool) {
         INSERT INTO person (id,company_id,created_by,name,email,status)
         VALUES ('00000000-0000-0000-0000-000000000021','00000000-0000-0000-0000-0000000000a2',
                 '00000000-0000-0000-0000-000000000011','Foreign','f@example.invalid','active');
-        INSERT INTO projects_project (id,created_by,owner_id,name)
+        INSERT INTO projects_project (id,created_by,company_id,owner_id,name)
         VALUES ('00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000021',
-                '00000000-0000-0000-0000-000000000021','Foreign project');
+                '00000000-0000-0000-0000-0000000000a2','00000000-0000-0000-0000-000000000021','Foreign project');
         INSERT INTO projects_member (id,created_by,project_id,person_id)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000021',
                 '00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000021');
@@ -311,4 +311,18 @@ async fn foreign_company(pool: &PgPool) {
     .execute(pool)
     .await
     .unwrap();
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_same_project_name_is_allowed_in_another_company_but_not_twice_in_one(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    run::<Save>(&c, input("Foreign project", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<Save>(&c, input("FOREIGN PROJECT", vec![])).await,
+        Err(ActionError::Conflict)
+    );
 }
