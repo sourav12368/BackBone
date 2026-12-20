@@ -3,11 +3,14 @@ use axum::{body::Body, extract::multipart::MultipartRejection, http::Request};
 use backbone_core::{
     actions::{
         brand::{BrandUpdate, LogoUpdate},
+        erase::EraseInput,
+        people::{self, InviteInput, PersonRow},
         settings::{self, Regional},
     },
     brand::{BrandOverride, Kit},
 };
 use leptos::prelude::*;
+use uuid::Uuid;
 
 fn html(headers: &HeaderMap) -> bool {
     headers
@@ -37,12 +40,24 @@ struct BrandForm {
     has_logo: bool,
 }
 
+#[derive(Clone, Default)]
+struct InviteForm {
+    name: String,
+    email: String,
+}
+
 #[derive(Clone)]
 enum Page {
     Login(Option<&'static str>),
     Reset(bool, bool),
     Region(Regional, bool),
     Brand(BrandForm, Option<(&'static str, bool)>),
+    People {
+        actor: Uuid,
+        rows: Vec<PersonRow>,
+        invite: InviteForm,
+        notice: Option<(&'static str, bool)>,
+    },
     Consent(
         Vec<backbone_core::actions::consent::ConsentRecord>,
         Option<&'static str>,
@@ -105,12 +120,14 @@ fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView +
         Page::Reset(..) => t("reset-title"),
         Page::Region(..) => t("regional"),
         Page::Brand(..) => t("admin-brand"),
+        Page::People { .. } => t("admin-people"),
         Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
     };
     let active = match &page {
         Page::Region(..) => "/settings/region".to_owned(),
         Page::Brand(..) => "/admin/brand".to_owned(),
+        Page::People { .. } => "/admin/people".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
         Page::Plugin(id) => format!("/app/{id}"),
         Page::Menu => "/menu".to_owned(),
@@ -221,6 +238,111 @@ fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView +
                 <button class="btn btn-primary w-full" type="submit">{t("save")}</button>
             </form>
         }.into_any(),
+        Page::People { actor, rows, invite, notice } => {
+            let directory = if rows.is_empty() {
+                shell::empty_state(t("people-empty-title"), t("people-empty-text")).into_any()
+            } else {
+                let cards = rows.iter().map(|person| {
+                    let status_key = match person.status.as_str() {
+                        "active" => "people-status-active",
+                        "invited" => "people-status-invited",
+                        _ => "people-status-inactive",
+                    };
+                    let is_self = person.id == actor;
+                    let roles_text = if person.roles.is_empty() {
+                        t("people-roles-none")
+                    } else {
+                        person.roles.join(", ")
+                    };
+                    let deactivate_action = format!("/admin/people/{}/deactivate", person.id);
+                    let erase_action = format!("/admin/people/{}/erase", person.id);
+                    view! {
+                        <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                            <div class="grid min-w-0 gap-1">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <h3 class="text-lg font-semibold wrap-anywhere">{person.name.clone()}</h3>
+                                    <span class="badge badge-outline">{t(status_key)}</span>
+                                    {person.is_owner.then(|| view!{<span class="badge badge-outline">{t("people-badge-owner")}</span>})}
+                                    {person.held.then(|| view!{<span class="badge badge-outline">{t("people-badge-hold")}</span>})}
+                                    {is_self.then(|| view!{<span class="badge badge-outline">{t("people-badge-you")}</span>})}
+                                </div>
+                                <p class="text-sm text-base-content/80 wrap-anywhere">{person.email.clone()}</p>
+                                <p class="text-sm text-base-content/80 wrap-anywhere">
+                                    <span class="font-semibold">{t("people-roles-label")}{": "}</span>
+                                    {roles_text}
+                                </p>
+                            </div>
+                            {(!is_self).then(|| view! {
+                                <div class="grid min-w-0 gap-2">
+                                    {(person.status != "inactive").then(|| view! {
+                                        <details class="min-w-0">
+                                            <summary class="btn btn-outline btn-sm">{t("people-deactivate")}</summary>
+                                            <form action=deactivate_action method="post" class="mt-3 rounded-box border border-base-300 bg-base-200 p-3 grid min-w-0 gap-3">
+                                                <p class="text-sm text-base-content/80">{t("people-deactivate-info")}</p>
+                                                {person.is_owner.then(|| view!{<p class="text-sm font-semibold">{t("people-deactivate-owner-note")}</p>})}
+                                                <label class="flex items-start gap-2 text-sm cursor-pointer">
+                                                    <input class="checkbox checkbox-sm mt-0.5 shrink-0" type="checkbox" name="confirm" value="1" required/>
+                                                    <span class="min-w-0 wrap-anywhere">{t("people-deactivate-confirm")}</span>
+                                                </label>
+                                                <button class="btn btn-warning btn-sm w-full sm:w-auto" type="submit">{t("people-deactivate-submit")}</button>
+                                            </form>
+                                        </details>
+                                    })}
+                                    {if person.is_owner {
+                                        view! {
+                                            <p class="text-xs text-base-content/80">{t("people-owner-protected")}</p>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <details class="min-w-0">
+                                                <summary class="btn btn-outline btn-error btn-sm">{t("people-erase")}</summary>
+                                                <form action=erase_action method="post" class="mt-3 rounded-box border border-base-300 bg-base-200 p-3 grid min-w-0 gap-3">
+                                                    <p class="text-sm text-base-content/80">{t("people-erase-info")}</p>
+                                                    {person.held.then(|| view!{<p class="text-sm font-semibold">{t("people-erase-held-note")}</p>})}
+                                                    <label class="grid min-w-0 gap-1 text-sm font-semibold">{t("people-erase-confirm-email")}
+                                                        <input class="input input-sm w-full min-w-0" name="confirm_email" type="email" maxlength="254" autocomplete="off" required/>
+                                                    </label>
+                                                    <label class="grid min-w-0 gap-1 text-sm font-semibold">{t("people-erase-reason-label")}
+                                                        <input class="input input-sm w-full min-w-0" name="reason" type="text" minlength="3" maxlength="500" required/>
+                                                    </label>
+                                                    <label class="grid min-w-0 gap-1 text-sm font-semibold">{t("authenticator-code")}
+                                                        <input class="input input-sm w-full min-w-0 tracking-widest" name="code" inputmode="numeric" autocomplete="one-time-code" minlength="6" maxlength="6" pattern="[0-9]{6}" required/>
+                                                        <span class="font-normal text-base-content/80">{t("code-hint")}</span>
+                                                    </label>
+                                                    <button class="btn btn-error btn-sm w-full sm:w-auto" type="submit">{t("people-erase-submit")}</button>
+                                                </form>
+                                            </details>
+                                        }.into_any()
+                                    }}
+                                </div>
+                            })}
+                        </li>
+                    }
+                }).collect_view();
+                view! { <ul class="grid min-w-0 gap-4">{cards}</ul> }.into_any()
+            };
+            view! {
+                <p class="text-base-content/80">{t("people-info")}</p>
+                {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
+                <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("people-invite-title")}</h2>
+                    <form action="/admin/people/invite" method="post" class="grid min-w-0 gap-4">
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("people-name")}
+                            <input class="input w-full min-w-0" name="name" type="text" maxlength="120" value=invite.name required/>
+                            <span class="font-normal text-base-content/80">{t("people-name-hint")}</span>
+                        </label>
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("email")}
+                            <input class="input w-full min-w-0" name="email" type="email" maxlength="254" value=invite.email required/>
+                        </label>
+                        <button class="btn btn-primary w-full sm:w-auto" type="submit">{t("people-invite-submit")}</button>
+                    </form>
+                </section>
+                <section class="grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("people-list-title")}</h2>
+                    {directory}
+                </section>
+            }.into_any()
+        },
         Page::Consent(records,message)=>{
             let rows=records.iter().map(|record|view!{
                 <li class="rounded-box border border-base-300 p-4">
@@ -924,6 +1046,526 @@ pub(super) async fn region(State(auth): State<Arc<Auth>>, headers: HeaderMap) ->
     settings_response(auth, headers, None).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeactivateForm {
+    confirm: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EraseForm {
+    confirm_email: String,
+    reason: String,
+    code: String,
+}
+
+async fn people_context(
+    auth: &Arc<Auth>,
+    headers: &HeaderMap,
+) -> Result<([u8; 32], Vec<&'static str>, Uuid, Vec<PersonRow>), Response> {
+    let Ok(hash) = session_hash(headers) else {
+        return Err(render(
+            auth.clone(),
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await);
+    };
+    let enabled = match session_menu(auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return Err(refusal),
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match people::list_for_admin(&ctx).await {
+        Ok((actor, rows)) => Ok((hash, enabled, actor, rows)),
+        Err(ActionError::Denied) => Err(render_with_session(
+            auth.clone(),
+            Some(&hash),
+            Page::Error("access-denied"),
+            StatusCode::FORBIDDEN,
+        )
+        .await),
+        Err(_) => Err(render_with_session(
+            auth.clone(),
+            Some(&hash),
+            Page::Error("people-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await),
+    }
+}
+
+async fn render_people(
+    auth: Arc<Auth>,
+    hash: &[u8; 32],
+    enabled: Vec<&'static str>,
+    actor: Uuid,
+    rows: Vec<PersonRow>,
+    invite: InviteForm,
+    notice: Option<(&'static str, bool)>,
+    status: StatusCode,
+) -> Response {
+    render_with_session(
+        auth,
+        Some(hash),
+        Page::Signed(
+            enabled,
+            Box::new(Page::People {
+                actor,
+                rows,
+                invite,
+                notice,
+            }),
+        ),
+        status,
+    )
+    .await
+}
+
+pub(super) async fn people(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    render_people(
+        auth,
+        &hash,
+        enabled,
+        actor,
+        rows,
+        InviteForm::default(),
+        None,
+        StatusCode::OK,
+    )
+    .await
+}
+
+pub(super) async fn invite_person(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<InviteInput>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(Form(input)) = form else {
+        return render_people(
+            auth,
+            &hash,
+            enabled,
+            actor,
+            rows,
+            InviteForm::default(),
+            Some(("people-invite-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let preserved = InviteForm {
+        name: input.name.clone(),
+        email: input.email.clone(),
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match actions::run::<people::Invite>(&ctx, input).await {
+        Ok(_) => match people::list_for_admin(&ctx).await {
+            Ok((actor, rows)) => {
+                render_people(
+                    auth,
+                    &hash,
+                    enabled,
+                    actor,
+                    rows,
+                    InviteForm::default(),
+                    Some(("people-invited-ok", false)),
+                    StatusCode::OK,
+                )
+                .await
+            }
+            Err(_) => {
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Error("people-retry"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await
+            }
+        },
+        Err(ActionError::Invalid) => {
+            render_people(
+                auth,
+                &hash,
+                enabled,
+                actor,
+                rows,
+                preserved,
+                Some(("people-invite-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(ActionError::Conflict) => {
+            render_people(
+                auth,
+                &hash,
+                enabled,
+                actor,
+                rows,
+                preserved,
+                Some(("people-invite-conflict", true)),
+                StatusCode::CONFLICT,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("access-denied"),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("people-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn deactivate_person(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    form: Result<Form<DeactivateForm>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(target) = id.parse::<Uuid>() else {
+        return render_people(
+            auth,
+            &hash,
+            enabled,
+            actor,
+            rows,
+            InviteForm::default(),
+            Some(("people-deactivate-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(Form(form)) = form else {
+        return render_people(
+            auth,
+            &hash,
+            enabled,
+            actor,
+            rows,
+            InviteForm::default(),
+            Some(("people-confirm-required", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let confirmed = form
+        .confirm
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+    if !confirmed {
+        return render_people(
+            auth,
+            &hash,
+            enabled,
+            actor,
+            rows,
+            InviteForm::default(),
+            Some(("people-confirm-required", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match actions::run::<actions::Deactivate>(&ctx, target).await {
+        Ok(()) => match people::list_for_admin(&ctx).await {
+            Ok((actor, rows)) => {
+                render_people(
+                    auth,
+                    &hash,
+                    enabled,
+                    actor,
+                    rows,
+                    InviteForm::default(),
+                    Some(("people-deactivated-ok", false)),
+                    StatusCode::OK,
+                )
+                .await
+            }
+            Err(_) => {
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Error("people-retry"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await
+            }
+        },
+        Err(ActionError::Invalid) => {
+            render_people(
+                auth,
+                &hash,
+                enabled,
+                actor,
+                rows,
+                InviteForm::default(),
+                Some(("people-deactivate-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => match people::list_for_admin(&ctx).await {
+            Ok((actor, rows)) => {
+                render_people(
+                    auth,
+                    &hash,
+                    enabled,
+                    actor,
+                    rows,
+                    InviteForm::default(),
+                    Some(("people-deactivate-denied", true)),
+                    StatusCode::FORBIDDEN,
+                )
+                .await
+            }
+            Err(ActionError::Denied) => {
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Error("access-denied"),
+                    StatusCode::FORBIDDEN,
+                )
+                .await
+            }
+            Err(_) => {
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Error("people-retry"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await
+            }
+        },
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("people-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn erase_person(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    form: Result<Form<EraseForm>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(target) = id.parse::<Uuid>() else {
+        return render_people(
+            auth,
+            &hash,
+            enabled,
+            actor,
+            rows,
+            InviteForm::default(),
+            Some(("people-erase-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let allowed = auth
+        .erasures
+        .lock()
+        .map_err(|_| ())
+        .map(|mut attempts| attempts.allow(Instant::now(), peer.ip(), &hex::encode(hash)));
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => {
+            return render_people(
+                auth,
+                &hash,
+                enabled,
+                actor,
+                rows,
+                InviteForm::default(),
+                Some(("people-erase-limited", true)),
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+            .await;
+        }
+        Err(_) => {
+            return render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("people-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        }
+    }
+    let Ok(Form(form)) = form else {
+        return render_people(
+            auth,
+            &hash,
+            enabled,
+            actor,
+            rows,
+            InviteForm::default(),
+            Some(("people-erase-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match actions::erase::erase(
+        &ctx,
+        &auth.key,
+        EraseInput::new(target, form.confirm_email, form.reason),
+        form.code.trim(),
+    )
+    .await
+    {
+        Ok(()) => match people::list_for_admin(&ctx).await {
+            Ok((actor, rows)) => {
+                render_people(
+                    auth,
+                    &hash,
+                    enabled,
+                    actor,
+                    rows,
+                    InviteForm::default(),
+                    Some(("people-erased-ok", false)),
+                    StatusCode::OK,
+                )
+                .await
+            }
+            Err(_) => {
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Error("people-retry"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await
+            }
+        },
+        Err(error) => {
+            let (key, status) = match error {
+                ActionError::Invalid => ("people-erase-invalid", StatusCode::BAD_REQUEST),
+                ActionError::Confirmation => ("people-erase-confirmation", StatusCode::BAD_REQUEST),
+                ActionError::Reason => ("people-erase-reason", StatusCode::BAD_REQUEST),
+                ActionError::StepUp => ("people-erase-step-up", StatusCode::BAD_REQUEST),
+                ActionError::Held => ("people-erase-held", StatusCode::CONFLICT),
+                ActionError::Retention(_) => ("people-erase-retention", StatusCode::CONFLICT),
+                ActionError::Denied => {
+                    return match people::list_for_admin(&ctx).await {
+                        Ok((actor, rows)) => {
+                            render_people(
+                                auth,
+                                &hash,
+                                enabled,
+                                actor,
+                                rows,
+                                InviteForm::default(),
+                                Some(("people-erase-denied", true)),
+                                StatusCode::FORBIDDEN,
+                            )
+                            .await
+                        }
+                        Err(ActionError::Denied) => {
+                            render_with_session(
+                                auth,
+                                Some(&hash),
+                                Page::Error("access-denied"),
+                                StatusCode::FORBIDDEN,
+                            )
+                            .await
+                        }
+                        Err(_) => {
+                            render_with_session(
+                                auth,
+                                Some(&hash),
+                                Page::Error("people-retry"),
+                                StatusCode::SERVICE_UNAVAILABLE,
+                            )
+                            .await
+                        }
+                    };
+                }
+                _ => {
+                    return render_with_session(
+                        auth,
+                        Some(&hash),
+                        Page::Error("people-retry"),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
+            render_people(
+                auth,
+                &hash,
+                enabled,
+                actor,
+                rows,
+                InviteForm::default(),
+                Some((key, true)),
+                status,
+            )
+            .await
+        }
+    }
+}
+
 pub(super) async fn save(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
@@ -1275,9 +1917,39 @@ async fn every_screen_renders_with_every_label_present() {
         "export-limited",
         "export-too-large",
         "brand-retry",
+        "people-retry",
     ] {
         pages.push(Page::Error(key));
     }
+    let sample_people = vec![
+        PersonRow {
+            id: Uuid::from_u128(1),
+            name: "Owner Person".to_owned(),
+            email: "owner@example.invalid".to_owned(),
+            status: "active".to_owned(),
+            roles: vec!["Owner".to_owned()],
+            is_owner: true,
+            held: false,
+        },
+        PersonRow {
+            id: Uuid::from_u128(2),
+            name: "Invited Person".to_owned(),
+            email: "invited@example.invalid".to_owned(),
+            status: "invited".to_owned(),
+            roles: vec![],
+            is_owner: false,
+            held: true,
+        },
+        PersonRow {
+            id: Uuid::from_u128(3),
+            name: "Inactive Person".to_owned(),
+            email: "inactive@example.invalid".to_owned(),
+            status: "inactive".to_owned(),
+            roles: vec!["Staff".to_owned()],
+            is_owner: false,
+            held: false,
+        },
+    ];
     let enabled = vec!["leads", "people"];
     for inner in [
         Page::Region(
@@ -1297,12 +1969,64 @@ async fn every_screen_renders_with_every_label_present() {
             },
             None,
         ),
+        Page::People {
+            actor: Uuid::from_u128(1),
+            rows: vec![],
+            invite: InviteForm::default(),
+            notice: None,
+        },
+        Page::People {
+            actor: Uuid::from_u128(1),
+            rows: sample_people.clone(),
+            invite: InviteForm {
+                name: "New Person".to_owned(),
+                email: "new@example.invalid".to_owned(),
+            },
+            notice: Some(("people-invited-ok", false)),
+        },
+        Page::People {
+            actor: Uuid::from_u128(1),
+            rows: sample_people.clone(),
+            invite: InviteForm::default(),
+            notice: Some(("people-deactivated-ok", false)),
+        },
+        Page::People {
+            actor: Uuid::from_u128(1),
+            rows: sample_people,
+            invite: InviteForm::default(),
+            notice: Some(("people-erased-ok", false)),
+        },
         Page::Consent(Vec::new(), Some("consent-given-ok")),
         Page::Plugin("leads"),
         Page::Menu,
     ] {
         pages.push(Page::Signed(enabled.clone(), Box::new(inner.clone())));
         pages.push(Page::Signed(Vec::new(), Box::new(inner)));
+    }
+    for notice_key in [
+        "people-invite-invalid",
+        "people-invite-conflict",
+        "people-confirm-required",
+        "people-deactivate-invalid",
+        "people-deactivate-denied",
+        "people-erase-invalid",
+        "people-erase-confirmation",
+        "people-erase-reason",
+        "people-erase-step-up",
+        "people-erase-denied",
+        "people-erase-held",
+        "people-erase-retention",
+        "people-erase-limited",
+    ] {
+        pages.push(Page::Signed(
+            enabled.clone(),
+            Box::new(Page::People {
+                actor: Uuid::from_u128(1),
+                rows: vec![],
+                invite: InviteForm::default(),
+                notice: Some((notice_key, true)),
+            }),
+        ));
     }
     for page in pages {
         let body = body_of(page).await;
@@ -1323,9 +2047,9 @@ async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
     assert!(body.contains("Nothing here yet"));
     assert!(body.contains(r##"href="#main""##));
     assert_eq!(body.matches("<h1").count(), 1);
+    assert!(body.contains(r#"href="/admin/people""#));
     assert!(body.contains(r#"href="/admin/brand""#));
     for unfinished in [
-        "/admin/people",
         "/admin/roles",
         "/admin/groups",
         "/admin/plugins",

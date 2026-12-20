@@ -38,6 +38,7 @@ struct Auth {
     requests: Mutex<Attempts>,
     confirmations: Mutex<Attempts>,
     exports: Mutex<Attempts>,
+    erasures: Mutex<Attempts>,
 }
 
 struct Attempts {
@@ -137,6 +138,13 @@ pub(crate) fn build(
         )
         .route("/gdpr/breach-register.csv", get(download_breach_register))
         .route("/menu", get(screens::menu))
+        .route("/admin/people", get(screens::people))
+        .route("/admin/people/invite", post(screens::invite_person))
+        .route(
+            "/admin/people/{id}/deactivate",
+            post(screens::deactivate_person),
+        )
+        .route("/admin/people/{id}/erase", post(screens::erase_person))
         .route("/app/{id}", get(screens::plugin_home))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))
@@ -157,6 +165,7 @@ pub(crate) fn build(
         requests: limit(),
         confirmations: limit(),
         exports: limit(),
+        erasures: limit(),
     })))
 }
 
