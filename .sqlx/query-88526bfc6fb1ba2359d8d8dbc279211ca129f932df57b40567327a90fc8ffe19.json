@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                INSERT INTO event_delivery (id, created_by, company_id, event_id, subscriber, plugin)\n                SELECT id, $1, $2, event_id, subscriber, plugin\n                FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[])\n                     AS d(id, event_id, subscriber, plugin)\n                ON CONFLICT (event_id, subscriber) DO NOTHING\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "88526bfc6fb1ba2359d8d8dbc279211ca129f932df57b40567327a90fc8ffe19"
+}
