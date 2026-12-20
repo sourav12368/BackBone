@@ -50,4 +50,4 @@ Note: rulesets and branch protection on a **private** repository need a paid Git
 2. Local gate rerun on `milestone/M<n>` head with output tails and date; `docs/audits/M<n>-<area>.md` has 0 critical and 0 high open findings; `docs/FUNCTIONS.md`, `UBIQUITOUS_LANGUAGE.md`, and ADRs are current; owner stop-list items listed (`none` or explicit).
 3. Evidence block posted on the milestone PR (labelled `needs-claude`) and milestone tracking issue.
 4. Claude checks out `milestone/M<n>`, reruns the local gate on the reviewed head, spot-checks the audit against code, and merges to `main` with a **merge commit**.
-5. For published milestones or fixes requested on `milestone/M<n>` with stacked `milestone/M<n+1>`, carry fixes forward via a reviewed merge PR—never rebase published/shared branches or force-push. Effective upon amendment PR merge; see proposed [decision 0030](decisions/0030-milestone-workflow.md).
+5. For published milestones or fixes requested on `milestone/M<n>` with stacked `milestone/M<n+1>`, carry fixes forward via a reviewed merge PR—never rebase published/shared branches or force-push. See [decision 0030](decisions/0030-milestone-workflow.md).
