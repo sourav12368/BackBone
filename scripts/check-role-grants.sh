@@ -218,7 +218,12 @@ verify_projects_grants() {
     test "$(run_app_sql "SELECT done_by FROM projects_checklist_item WHERE id = '$item_id' FOR UPDATE;")" = "$person_id"
     expect_app_denied "item DELETE" "DELETE FROM projects_checklist_item WHERE id = '$item_id';"
     expect_app_denied "item UPDATE title" "UPDATE projects_checklist_item SET title = 'x' WHERE id = '$item_id';"
-    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
+    run_app_sql "INSERT INTO projects_comment (id, created_by, task_id, body)
+                 VALUES ('00000000-0000-4000-8000-000000000035', '$person_id', '$task_id', 'Venue says Friday works.');" >/dev/null
+    test "$(run_app_sql "SELECT body FROM projects_comment WHERE task_id = '$task_id';")" = "Venue says Friday works."
+    expect_app_denied "comment UPDATE" "UPDATE projects_comment SET body = 'x';"
+    expect_app_denied "comment DELETE" "DELETE FROM projects_comment;"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
 }
 
 apply_plugin_migrations() {
@@ -239,7 +244,7 @@ verify_projects_grants
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
-GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item TO app;
+GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment TO app;
 SQL
 run_init_app
 verify_role_deny_grants
