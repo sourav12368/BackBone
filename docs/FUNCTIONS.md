@@ -75,7 +75,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | `projects.checklist_add` | `projects.edit` | Add a checklist item to a task. The caller must be a member of the project or cover its owner | `checklist.changed` |
 | `projects.checklist_complete` | `projects.edit` | Tick a checklist item off, or put it back. Same access as adding | `checklist.changed` |
 | `projects.comment_add` | `projects.edit` | Add a comment to a task. The caller must be a member of the project or cover its owner. The text is never written to the audit trail or event | `comment.added` |
-| `projects.time_log` | assignee | Log time on a task | `time.logged` |
+| `projects.time_log` | `projects.view`, and the caller must be the task's assignee | Log 1 to 1440 minutes against a task for a day that is not in the future. A person's day cannot exceed 24 hours | `time.logged` |
 
 ## leads
 
