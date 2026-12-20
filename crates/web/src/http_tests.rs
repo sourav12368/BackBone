@@ -403,3 +403,22 @@ async fn the_signed_in_frame_needs_a_live_session(pool: PgPool) {
     let (status, _) = body_text(&app, "/menu", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// A storage fault while reading the menu must never fall back to a signed-in frame:
+/// the person gets the retry page instead of a menu that says they have no tools.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_menu_storage_fault_shows_the_retry_page(pool: PgPool) {
+    let app = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&app, &owner, None).await;
+
+    sqlx::raw_sql("ALTER TABLE session RENAME TO session_unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = body_text(&app, "/menu", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("Try again in a moment"));
+    assert!(!body.contains("/sign-out"), "storage fault shows the frame");
+    assert!(!body.contains(r#"href="/menu""#));
+}
