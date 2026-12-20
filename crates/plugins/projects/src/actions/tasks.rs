@@ -48,9 +48,13 @@ impl Action for TaskSave {
         input: &TaskInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
+        let company = super::actor_company(access.actor, tx).await?;
         let owner = sqlx::query_scalar!(
-            "SELECT owner_id FROM projects_project WHERE id=$1 FOR SHARE",
-            input.project
+            "SELECT p.owner_id FROM projects_project p
+             JOIN person o ON o.id = p.owner_id
+             WHERE p.id=$1 AND o.company_id=$2 FOR SHARE OF p",
+            input.project,
+            company
         )
         .fetch_optional(&mut **tx)
         .await?
