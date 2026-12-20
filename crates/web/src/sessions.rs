@@ -9,7 +9,7 @@ use axum::{
     routing::post,
 };
 use backbone_core::{
-    actions::{self, ActionError, Ctx, brand, breach, plugins, processing, sessions},
+    actions::{self, ActionError, Ctx, brand, breach, dpia, plugins, processing, sessions},
     brand::BrandOverride,
     db::PgPool,
 };
@@ -138,6 +138,7 @@ pub(crate) fn build(
             get(download_processing_register),
         )
         .route("/gdpr/breach-register.csv", get(download_breach_register))
+        .route("/gdpr/dpia-register.csv", get(download_dpia_register))
         .route("/menu", get(screens::menu))
         .route("/admin/people", get(screens::people))
         .route("/admin/people/invite", post(screens::invite_person))
@@ -665,6 +666,17 @@ async fn download_breach_register(
 ) -> Response {
     register_download(auth, peer, headers, "breach-register.csv", |ctx| {
         Box::pin(async move { breach::export_csv(&ctx).await })
+    })
+    .await
+}
+
+async fn download_dpia_register(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    register_download(auth, peer, headers, "dpia-register.csv", |ctx| {
+        Box::pin(async move { dpia::export_csv(&ctx).await })
     })
     .await
 }
