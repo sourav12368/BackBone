@@ -66,10 +66,10 @@ impl Validate for DutyInput {
             _ => {}
         }
         let start = dates::parse(&self.starts_on).ok_or(ActionError::Invalid)?;
-        if let Some(end) = &self.ends_on {
-            if dates::parse(end).ok_or(ActionError::Invalid)? < start {
-                return Err(ActionError::Invalid);
-            }
+        if let Some(end) = &self.ends_on
+            && dates::parse(end).ok_or(ActionError::Invalid)? < start
+        {
+            return Err(ActionError::Invalid);
         }
         if self.assignee.is_nil() {
             return Err(ActionError::Invalid);
@@ -93,22 +93,35 @@ impl Action for DutySave {
         input: &DutyInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
+        // Everything is bound to the caller's company before scope is applied: scope `all`
+        // means everyone in this company, never another one.
+        let company = sqlx::query_scalar!(
+            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+            access.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
         if let Some(id) = input.id {
-            let assignee = sqlx::query_scalar!(
-                "SELECT assignee_id FROM my_work_duty WHERE id=$1 FOR UPDATE",
+            let current = sqlx::query!(
+                "SELECT d.assignee_id, p.company_id FROM my_work_duty d
+                 JOIN person p ON p.id = d.assignee_id
+                 WHERE d.id=$1 FOR UPDATE OF d",
                 id
             )
             .fetch_optional(&mut **tx)
             .await?
+            .filter(|row| row.company_id == company)
             .ok_or(ActionError::NotFound)?;
-            if !access.covers(assignee, tx).await? {
+            if !access.covers(current.assignee_id, tx).await? {
                 return Err(ActionError::Denied);
             }
         }
         let active = sqlx::query_scalar!(
             r#"SELECT EXISTS(SELECT 1 FROM person
-               WHERE id=$1 AND status='active' AND anonymized_at IS NULL) AS "e!""#,
-            input.assignee
+               WHERE id=$1 AND company_id=$2 AND status='active' AND anonymized_at IS NULL) AS "e!""#,
+            input.assignee,
+            company
         )
         .fetch_one(&mut **tx)
         .await?;

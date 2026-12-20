@@ -322,3 +322,43 @@ async fn the_database_rejects_a_cadence_that_disagrees_with_its_day_columns(pool
     .await;
     assert!(bad.is_err());
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_reaches_a_duty_or_person_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    // An install has one company, so lift that guard to prove the action itself refuses to cross.
+    sqlx::raw_sql(
+        r#"
+        DROP INDEX company_single_install;
+        INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+        VALUES ('00000000-0000-0000-0000-0000000000a2','00000000-0000-0000-0000-000000000011','Two','UTC','GBP',1,'GB');
+        INSERT INTO person (id,company_id,created_by,name,email,status)
+        VALUES ('00000000-0000-0000-0000-000000000021','00000000-0000-0000-0000-0000000000a2',
+                '00000000-0000-0000-0000-000000000011','Foreign','f@example.invalid','active');
+        INSERT INTO my_work_duty (id,created_by,assignee_id,title,cadence,starts_on)
+        VALUES ('00000000-0000-0000-0000-0000000000d1','00000000-0000-0000-0000-000000000021',
+                '00000000-0000-0000-0000-000000000021','Foreign duty','daily','2027-01-04');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign = Uuid::from_u128(0x21);
+    let before = counts(&pool).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let mut edit = duty("Taken over", OWNER, Cadence::Daily);
+    edit.id = Some(Uuid::from_u128(0xd1));
+    assert_eq!(run::<DutySave>(&c, edit).await, Err(ActionError::NotFound));
+    assert_eq!(
+        run::<DutySave>(&c, duty("To a stranger", foreign, Cadence::Daily)).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+    let title: String = sqlx::query_scalar(
+        "SELECT title FROM my_work_duty WHERE id='00000000-0000-0000-0000-0000000000d1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(title, "Foreign duty");
+}
