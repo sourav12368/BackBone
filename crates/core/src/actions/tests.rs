@@ -3124,3 +3124,110 @@ async fn view_as_is_read_only_audited_and_never_signs_in_as_the_person(pool: PgP
         Err(ActionError::Denied)
     ));
 }
+
+/// The server's answer for one person, as `access()` gives it.
+async fn real_access(ctx: &Ctx<'_>, plugin: &str, capability: &str) -> bool {
+    let mut tx = ctx.pool.begin().await.unwrap();
+    authorize_read(ctx, plugin, capability, &mut tx)
+        .await
+        .is_ok()
+}
+
+fn preview_level(preview: &view_as::Preview, capability: &str) -> roles::Level {
+    preview
+        .capabilities
+        .iter()
+        .find(|c| c.capability == capability)
+        .unwrap_or_else(|| panic!("{capability} missing from the preview"))
+        .level
+}
+
+fn preview_available(preview: &view_as::Preview, plugin: &str) -> bool {
+    preview
+        .plugins
+        .iter()
+        .find(|p| p.plugin == plugin)
+        .unwrap_or_else(|| panic!("{plugin} missing from the preview"))
+        .available
+}
+
+/// A preview never shows more than `access()` allows: a plugin the company has
+/// switched off is shut to everyone, the owner included, and refusing a plugin's
+/// view refuses the rest of that plugin. An absent view is not a refusal.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_capabilities_match_real_access(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let role = staff_with_plugins(&ctx, &pool).await;
+    let staff = |leads_view: Option<roles::Level>, leads_edit: roles::Level| {
+        let mut cells = vec![("my_work.view", All), ("leads.edit", leads_edit)];
+        if let Some(leads_view) = leads_view {
+            cells.push(("leads.view", leads_view));
+        }
+        role_input(Some(role), "Staff", &cells)
+    };
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    run::<roles::Save>(&ctx, staff(Some(All), All))
+        .await
+        .unwrap();
+    assert!(real_access(&target, "leads", "leads.edit").await);
+    let granted = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&granted, "leads.edit"), All);
+    assert!(preview_available(&granted, "leads"));
+
+    // The company switches Leads off: the owner is refused it too.
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!real_access(&target, "leads", "leads.edit").await);
+    let off = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&off, "leads.edit"), Off);
+    assert_eq!(preview_level(&off, "leads.view"), Off);
+    assert_eq!(preview_level(&off, "my_work.view"), All);
+    assert!(!preview_available(&off, "leads") && preview_available(&off, "my_work"));
+    let owner_off = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert!(owner_off.owner);
+    assert_eq!(preview_level(&owner_off, "leads.edit"), Off);
+    assert_eq!(preview_level(&owner_off, "leads.view"), Off);
+    assert_eq!(preview_level(&owner_off, "admin.roles"), All);
+    assert_eq!(preview_level(&owner_off, "my_work.view"), All);
+
+    // Leads back on, but this person's view is refused: the whole plugin is out.
+    sqlx::query("UPDATE plugin_state SET enabled=true WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run::<roles::Save>(&ctx, staff(Some(Off), All))
+        .await
+        .unwrap();
+    assert!(!real_access(&target, "leads", "leads.edit").await);
+    let refused = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&refused, "leads.edit"), Off);
+    assert_eq!(preview_level(&refused, "leads.view"), Off);
+    assert!(!preview_available(&refused, "leads"));
+    let owner_on = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert_eq!(preview_level(&owner_on, "leads.edit"), All);
+
+    // No cell for the view is unset, not refused: the edit grant still stands.
+    run::<roles::Save>(&ctx, staff(None, All)).await.unwrap();
+    assert!(real_access(&target, "leads", "leads.edit").await);
+    let unset = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&unset, "leads.edit"), All);
+    assert_eq!(preview_level(&unset, "leads.view"), Off);
+    assert!(!preview_available(&unset, "leads"));
+}

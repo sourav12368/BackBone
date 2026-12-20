@@ -87,6 +87,7 @@ async fn build(person: Uuid, tx: &mut Tx<'_>) -> Result<Preview, ActionError> {
     )
     .fetch_all(&mut **tx)
     .await?;
+    let plugins = registry().map_err(|_| ActionError::Storage)?;
     let on: Vec<String> = sqlx::query_scalar!("SELECT plugin FROM plugin_state WHERE enabled")
         .fetch_all(&mut **tx)
         .await?;
@@ -98,16 +99,32 @@ async fn build(person: Uuid, tx: &mut Tx<'_>) -> Result<Preview, ActionError> {
             by_cap.entry(capability).or_default().push(scope);
         }
     }
-    // Same rule as the server: owner sees everything, any refusal wins,
-    // otherwise the widest grant, otherwise nothing.
+    // Which plugin owns each capability; core capabilities belong to no plugin.
+    let capability_plugin: BTreeMap<&str, &str> = plugins
+        .values()
+        .flat_map(|p| {
+            p.capabilities
+                .iter()
+                .map(move |c| (c.id.as_str(), p.id.as_str()))
+        })
+        .collect();
+    // Same rule as the server: a disabled plugin is refused to everyone, the
+    // owner included; then the owner sees everything, any explicit refusal (this
+    // capability, or a plugin's view) wins, otherwise the widest grant,
+    // otherwise nothing. An absent cell is unset, never a refusal.
     let effective = |cap: &str| -> Level {
+        let plugin = capability_plugin.get(cap).copied().unwrap_or("core");
+        if plugin != "core" && !on.iter().any(|p| *p == plugin) {
+            return Level::Off;
+        }
         if owner {
             return Level::All;
         }
-        let scopes = by_cap.get(cap).map_or(&[][..], Vec::as_slice);
-        if scopes.contains(&"off") {
+        let denied = |c: &str| by_cap.get(c).is_some_and(|s| s.contains(&"off"));
+        if denied(cap) || (plugin != "core" && denied(format!("{plugin}.view").as_str())) {
             return Level::Off;
         }
+        let scopes = by_cap.get(cap).map_or(&[][..], Vec::as_slice);
         [
             ("all", Level::All),
             ("team", Level::Team),
@@ -117,19 +134,10 @@ async fn build(person: Uuid, tx: &mut Tx<'_>) -> Result<Preview, ActionError> {
         .find(|(s, _)| scopes.contains(s))
         .map_or(Level::Off, |(_, l)| l)
     };
-    let refused = |plugin: &str| {
-        !owner
-            && by_cap
-                .get(format!("{plugin}.view").as_str())
-                .is_some_and(|s| s.contains(&"off"))
-    };
-    let plugins = registry()
-        .map_err(|_| ActionError::Storage)?
+    let plugins = plugins
         .values()
         .map(|p| PluginView {
-            available: on.contains(&p.id)
-                && !refused(&p.id)
-                && effective(&format!("{}.view", p.id)) != Level::Off,
+            available: effective(format!("{}.view", p.id).as_str()) != Level::Off,
             plugin: p.id.clone(),
         })
         .collect();
