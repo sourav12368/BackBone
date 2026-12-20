@@ -700,7 +700,7 @@ async fn breach_revisions_and_evidence_cannot_be_rewritten(pool: PgPool) {
 
 /// A pool whose connections act as the deployed `app` role, after the grants in
 /// `deploy/init-app.sh` have been applied (twice, as a repeated install would).
-async fn app_pool(pool: &PgPool) -> PgPool {
+pub(super) async fn app_pool(pool: &PgPool) -> PgPool {
     let script = include_str!("../../../../../deploy/init-app.sh");
     let grants = script
         .split_once("ALTER ROLE app PASSWORD :'app_password';")

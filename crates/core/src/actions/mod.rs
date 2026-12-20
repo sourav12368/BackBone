@@ -8,6 +8,7 @@ pub mod breach;
 mod breach_pdf;
 pub mod consent;
 mod deactivate;
+pub mod dpia;
 pub mod erase;
 pub mod gdpr;
 pub mod groups;

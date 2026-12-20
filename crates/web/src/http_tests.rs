@@ -266,6 +266,10 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::OK);
     let (status, _) = send(&app, get("/gdpr/breach-register.pdf", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, get("/admin/gdpr", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, get("/admin/gdpr/retention", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
     // Withdraw privileges while the session stays live, as the CI fixture does.
     sqlx::query("UPDATE role SET superadmin=false WHERE superadmin")
         .execute(&pool)
@@ -335,6 +339,10 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::FORBIDDEN, "people read");
     let (status, _) = send(&app, get("/admin/activity", Some(&cookie))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "activity read");
+    let (status, _) = send(&app, get("/admin/gdpr", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "gdpr tools read");
+    let (status, _) = send(&app, get("/admin/gdpr/retention", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "gdpr retention read");
     for path in [
         "/people/00000000-0000-0000-0000-000000000009/export",
         "/gdpr/breach-register.pdf",
@@ -396,6 +404,8 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         get("/admin/people", None),
         get("/admin/plugins", None),
         get("/admin/activity", None),
+        get("/admin/gdpr", None),
+        get("/admin/gdpr/retention", None),
         get("/api/plugins", None),
         get("/menu", None),
         get("/app/leads", None),
@@ -403,6 +413,7 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         get("/gdpr/processing-register.csv", None),
         get("/gdpr/breach-register.csv", None),
         get("/gdpr/breach-register.pdf", None),
+        get("/gdpr/dpia-register.csv", None),
     ];
     for call in calls {
         let path = call.path.to_owned();
@@ -4029,4 +4040,355 @@ async fn admin_view_as_is_read_only_company_scoped_and_matches_role_and_plugin_c
         );
     }
     assert_eq!(snapshot().await, before_missing);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants(pool: PgPool) {
+    use backbone_core::actions::{
+        self, Ctx, breach, consent, erase, people, retention, roles, sessions,
+    };
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+
+    // Anonymous requests are refused 401 without side effects.
+    for path in ["/admin/gdpr", "/admin/gdpr/retention"] {
+        let (status, _) = body_text(&router, path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    let owner_cookie = sign_in(&router, &owner, None).await;
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    let before_reads = snapshot(&pool).await;
+    let (tools_status, tools_html) = body_text(&router, "/admin/gdpr", Some(&owner_cookie)).await;
+    assert_eq!(tools_status, StatusCode::OK);
+    for needle in [
+        "GDPR tools",
+        r#"href="/gdpr/processing-register.csv""#,
+        r#"href="/gdpr/breach-register.csv""#,
+        r#"href="/gdpr/dpia-register.csv""#,
+        r#"href="/admin/gdpr/retention""#,
+        r#"href="/admin/people""#,
+        r#"href="/gdpr/consent""#,
+        "No impact assessments recorded yet.",
+        "8 processing activities recorded.",
+        "No breaches recorded yet.",
+        "8 data types configured (0 in force).",
+        "No non-owner staff accounts are available to erase yet.",
+        "You haven’t given consent for anything yet.",
+    ] {
+        assert!(tools_html.contains(needle), "missing {needle}");
+    }
+    assert!(!tools_html.contains("breach-register.pdf"));
+
+    let (ret_status, ret_html) =
+        body_text(&router, "/admin/gdpr/retention", Some(&owner_cookie)).await;
+    assert_eq!(ret_status, StatusCode::OK);
+    for needle in [
+        "Retention rules",
+        "Staff accounts",
+        "Sessions",
+        "Password reset codes",
+        "Audit log",
+        "Personal data exports",
+        "Consent records",
+        "Erasure records",
+        "Processing register",
+        "Not in force",
+        "36500 days",
+        r#"href="/admin/gdpr""#,
+    ] {
+        assert!(ret_html.contains(needle), "retention missing {needle}");
+    }
+    assert!(!ret_html.contains("<form method=\"post\" action=\"/admin/gdpr"));
+    assert_eq!(snapshot(&pool).await, before_reads);
+
+    // Owner CSV register downloads still work under deployed app role.
+    let (proc_csv_status, proc_csv_headers) = send(
+        &router,
+        get("/gdpr/processing-register.csv", Some(&owner_cookie)),
+    )
+    .await;
+    assert_eq!(proc_csv_status, StatusCode::OK);
+    assert_eq!(
+        proc_csv_headers[header::CONTENT_TYPE],
+        "text/csv; charset=utf-8"
+    );
+    let (breach_csv_status, _) = send(
+        &router,
+        get("/gdpr/breach-register.csv", Some(&owner_cookie)),
+    )
+    .await;
+    assert_eq!(breach_csv_status, StatusCode::OK);
+    let (dpia_csv_status, _) =
+        send(&router, get("/gdpr/dpia-register.csv", Some(&owner_cookie))).await;
+    assert_eq!(dpia_csv_status, StatusCode::OK);
+
+    // Populate a retention change, a breach, a held non-owner person and owner consent.
+    retention::save(
+        &owner_ctx,
+        retention::RetentionInput {
+            data_type: retention::DataType::Sessions,
+            retention_days: 90,
+            in_force: true,
+            justification: "Annual privacy review".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let owner_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM person WHERE email = 'owner@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let aware_at: String = sqlx::query_scalar(
+        "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC' - interval '1 hour', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    breach::record(
+        &owner_ctx,
+        breach::BreachFields {
+            aware_at,
+            incident_started_at: None,
+            incident_ended_at: None,
+            title: "Misdirected payroll summary".to_owned(),
+            nature: vec!["confidentiality".to_owned()],
+            description: "Summary sent to the wrong internal distribution list.".to_owned(),
+            systems_affected: vec!["mail".to_owned()],
+            data_categories: vec!["names".to_owned()],
+            approx_data_subjects: Some(3),
+            approx_records: Some(3),
+            likely_consequences: "Low internal exposure.".to_owned(),
+            containment: "Recalled message and rotated distribution list.".to_owned(),
+            remediation: None,
+            processing_role: "controller".to_owned(),
+            controller_contact: None,
+            privacy_contact: "privacy@example.invalid".to_owned(),
+            risk_assessment: "unlikely".to_owned(),
+            authority_decision: "no_notify".to_owned(),
+            authority_rationale: Some("Unlikely to result in risk.".to_owned()),
+            authority_notified_at: None,
+            authority_reference: None,
+            individuals_decision: "no_notify".to_owned(),
+            individuals_rationale: Some("Not high risk.".to_owned()),
+            individuals_notified_at: None,
+            individuals_reference: None,
+            status: "open".to_owned(),
+            owner_id,
+            review_due_on: None,
+            follow_ups: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    consent::record(
+        &owner_ctx,
+        consent::ConsentInput {
+            purpose: "directory_listing".to_owned(),
+            notice_version: "2026-01-v1".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Helper to provision an active staff member with custom role permissions.
+    let make_staff =
+        |name: &str, email: &str, raw_token: &str, cells: Vec<(&str, roles::Level)>| {
+            let pool = pool.clone();
+            let app_pool = app_pool.clone();
+            let name = name.to_owned();
+            let email = email.to_owned();
+            let raw_token = raw_token.to_owned();
+            let cells: Vec<(String, roles::Level)> =
+                cells.into_iter().map(|(c, l)| (c.to_owned(), l)).collect();
+            async move {
+                let owner_ctx = Ctx {
+                    pool: &app_pool,
+                    session_hash: &owner_hash,
+                };
+                let person_id = actions::run::<people::Invite>(
+                    &owner_ctx,
+                    people::InviteInput {
+                        name: name.clone(),
+                        email,
+                    },
+                )
+                .await
+                .unwrap();
+                sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+                    .bind(person_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let role_id = actions::run::<roles::Save>(
+                    &owner_ctx,
+                    roles::RoleInput {
+                        id: None,
+                        name: format!("{name} Role"),
+                        grid: cells
+                            .into_iter()
+                            .map(|(capability, level)| roles::Cell { capability, level })
+                            .collect(),
+                    },
+                )
+                .await
+                .unwrap();
+                actions::run::<roles::Assign>(
+                    &owner_ctx,
+                    roles::AssignInput {
+                        person: person_id,
+                        role: role_id,
+                        assigned: true,
+                    },
+                )
+                .await
+                .unwrap();
+                let hash = sessions::digest(&raw_token).unwrap();
+                sqlx::query(
+                    "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+                 VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+                )
+                .bind(uuid::Uuid::now_v7())
+                .bind(person_id)
+                .bind(&hash[..])
+                .execute(&pool)
+                .await
+                .unwrap();
+                (person_id, format!("__Host-session={raw_token}"))
+            }
+        };
+
+    let (held_person_id, team_settings_cookie) = make_staff(
+        "Team Scope",
+        "team-scope@example.invalid",
+        &"51".repeat(32),
+        vec![
+            ("admin.settings", roles::Level::Team),
+            ("admin.people", roles::Level::Own),
+        ],
+    )
+    .await;
+    erase::set_hold(
+        &owner_ctx,
+        erase::HoldInput {
+            target: held_person_id,
+            hold: true,
+            reason: "Tax audit retention hold".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, settings_only_cookie) = make_staff(
+        "Settings Admin",
+        "settings-admin@example.invalid",
+        &"52".repeat(32),
+        vec![("admin.settings", roles::Level::All)],
+    )
+    .await;
+    let (_, people_only_cookie) = make_staff(
+        "People Admin",
+        "people-admin@example.invalid",
+        &"53".repeat(32),
+        vec![("admin.people", roles::Level::All)],
+    )
+    .await;
+    let (_, no_gdpr_cookie) = make_staff(
+        "Roles Only",
+        "roles-only@example.invalid",
+        &"54".repeat(32),
+        vec![("admin.roles", roles::Level::All)],
+    )
+    .await;
+
+    // Owner now sees updated counts including held staff, breach, in-force retention and active consent.
+    let (updated_status, updated_html) =
+        body_text(&router, "/admin/gdpr", Some(&owner_cookie)).await;
+    assert_eq!(updated_status, StatusCode::OK);
+    for needle in [
+        "1 breaches recorded.",
+        "8 data types configured (1 in force).",
+        "4 non-owner staff accounts in the staff directory.",
+        "1 currently under legal hold.",
+        "1 active consent records (1 total).",
+    ] {
+        assert!(updated_html.contains(needle), "updated missing {needle}");
+    }
+    let (_, updated_ret_html) =
+        body_text(&router, "/admin/gdpr/retention", Some(&owner_cookie)).await;
+    assert!(updated_ret_html.contains("90 days"));
+    assert!(updated_ret_html.contains("In force"));
+
+    // Non-All scopes and unrelated admin roles are refused 403 without disclosure.
+    for (label, cookie) in [
+        ("team/own scopes", &team_settings_cookie),
+        ("roles only", &no_gdpr_cookie),
+    ] {
+        for path in ["/admin/gdpr", "/admin/gdpr/retention"] {
+            let (status, html) = body_text(&router, path, Some(cookie)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{label} {path}");
+            assert!(!html.contains("/gdpr/processing-register.csv"));
+            assert!(!html.contains("/gdpr/breach-register.csv"));
+            assert!(!html.contains("/gdpr/dpia-register.csv"));
+            assert!(!html.contains("/admin/gdpr/retention"));
+            assert!(!html.contains("non-owner staff accounts"));
+        }
+    }
+
+    // admin.settings (All) sees registers + retention + self consent, never People/erasure.
+    let (so_status, so_html) = body_text(&router, "/admin/gdpr", Some(&settings_only_cookie)).await;
+    assert_eq!(so_status, StatusCode::OK);
+    let so_main = &so_html[so_html.find("<main").unwrap()..so_html.find("</main>").unwrap()];
+    assert!(so_main.contains(r#"href="/gdpr/processing-register.csv""#));
+    assert!(so_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(so_main.contains(r#"href="/gdpr/dpia-register.csv""#));
+    assert!(so_main.contains(r#"href="/admin/gdpr/retention""#));
+    assert!(so_main.contains(r#"href="/gdpr/consent""#));
+    assert!(!so_main.contains(r#"href="/admin/people""#));
+    assert!(!so_main.contains("non-owner staff accounts"));
+    let (so_ret_status, _) = body_text(
+        &router,
+        "/admin/gdpr/retention",
+        Some(&settings_only_cookie),
+    )
+    .await;
+    assert_eq!(so_ret_status, StatusCode::OK);
+
+    // admin.people (All) sees erasure + self consent, never registers/retention, and is refused on register/retention endpoints.
+    let (po_status, po_html) = body_text(&router, "/admin/gdpr", Some(&people_only_cookie)).await;
+    assert_eq!(po_status, StatusCode::OK);
+    let po_main = &po_html[po_html.find("<main").unwrap()..po_html.find("</main>").unwrap()];
+    assert!(po_main.contains(r#"href="/admin/people""#));
+    assert!(po_main.contains(r#"href="/gdpr/consent""#));
+    assert!(!po_main.contains(r#"href="/gdpr/processing-register.csv""#));
+    assert!(!po_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!po_main.contains(r#"href="/gdpr/dpia-register.csv""#));
+    assert!(!po_main.contains(r#"href="/admin/gdpr/retention""#));
+    for path in [
+        "/admin/gdpr/retention",
+        "/gdpr/processing-register.csv",
+        "/gdpr/breach-register.csv",
+        "/gdpr/dpia-register.csv",
+    ] {
+        let (st, _) = body_text(&router, path, Some(&people_only_cookie)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "people-only {path}");
+    }
+
+    // Expired session returns 401 under SET ROLE app.
+    sqlx::query("UPDATE session SET expires_at = clock_timestamp() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for path in ["/admin/gdpr", "/admin/gdpr/retention"] {
+        let (status, _) = body_text(&router, path, Some(&owner_cookie)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "expired {path}");
+    }
 }

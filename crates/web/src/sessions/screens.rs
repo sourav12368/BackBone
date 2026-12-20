@@ -5,9 +5,12 @@ use backbone_core::{
         Validate,
         activity::{self, ActivityAction, ActivityEntry, ActivityPage, ActivityQuery, ActorRef},
         brand::{BrandUpdate, LogoUpdate},
+        breach, consent, dpia,
         erase::EraseInput,
         groups::{self, GroupInput, GroupPerson, GroupRow, GroupsBoard, MemberInput},
         people::{self, InviteInput, PersonRow},
+        processing,
+        retention::{self, DataType as RetentionDataType},
         role_plugins::{self, RoleChoice, RolePluginStatus, RoleSwitch},
         roles::{
             self, AssignInput, Cell as RoleCell, Level as RoleLevel, RoleCard, RoleInput,
@@ -132,6 +135,40 @@ impl GroupEditorForm {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GdprSettingsTools {
+    processing_count: usize,
+    breach_count: usize,
+    dpia_count: usize,
+    retention_count: usize,
+    retention_in_force: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GdprPeopleTools {
+    erasable_count: usize,
+    held_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RetentionRuleView {
+    data_type: RetentionDataType,
+    retention_days: i32,
+    in_force: bool,
+    updated_at: String,
+}
+
+impl From<retention::RetentionRule> for RetentionRuleView {
+    fn from(rule: retention::RetentionRule) -> Self {
+        Self {
+            data_type: rule.data_type,
+            retention_days: rule.retention_days,
+            in_force: rule.in_force,
+            updated_at: rule.updated_at,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Page {
     Login(Option<&'static str>),
@@ -172,6 +209,15 @@ enum Page {
     Activity {
         page: ActivityPage,
         has_previous: bool,
+    },
+    GdprTools {
+        settings: Option<GdprSettingsTools>,
+        people: Option<GdprPeopleTools>,
+        consent_active: usize,
+        consent_total: usize,
+    },
+    GdprRetention {
+        rules: Vec<RetentionRuleView>,
     },
     Consent(
         Vec<backbone_core::actions::consent::ConsentRecord>,
@@ -237,6 +283,14 @@ fn person_status_label(kit: &Kit, status: &str) -> String {
     kit.text(key).unwrap_or_else(|_| {
         debug_assert!(false, "missing label: {key}");
         plain(status)
+    })
+}
+
+fn retention_type_label(kit: &Kit, kind: RetentionDataType) -> String {
+    let key = format!("retention-type-{}", kind.as_str());
+    kit.text(&key).unwrap_or_else(|_| {
+        debug_assert!(false, "missing label: {key}");
+        plain(kind.as_str())
     })
 }
 
@@ -357,6 +411,9 @@ fn activity_action_key(action: ActivityAction) -> &'static str {
         ActivityAction::BreachRecorded => "activity-action-breach-recorded",
         ActivityAction::BreachRevised => "activity-action-breach-revised",
         ActivityAction::BreachRegisterExported => "activity-action-breach-register-exported",
+        ActivityAction::DpiaRecorded => "activity-action-dpia-recorded",
+        ActivityAction::DpiaRevised => "activity-action-dpia-revised",
+        ActivityAction::DpiaRegisterExported => "activity-action-dpia-register-exported",
         ActivityAction::RoleSaved => "activity-action-role-saved",
         ActivityAction::RoleAssigned => "activity-action-role-assigned",
         ActivityAction::GroupSaved => "activity-action-group-saved",
@@ -416,6 +473,12 @@ fn document(
             String::new()
         })
     };
+    let t_with = |key: &str, vars: &[(&str, &str)]| {
+        kit.text_with(key, vars).unwrap_or_else(|_| {
+            debug_assert!(false, "missing label: {key}");
+            String::new()
+        })
+    };
     let (enabled, page) = match page {
         Page::Signed(enabled, inner) => (Some(enabled), *inner),
         other => (None, other),
@@ -441,6 +504,8 @@ fn document(
         Page::Plugins { .. } => t("admin-plugins"),
         Page::ViewAs { .. } => t("admin-view-as"),
         Page::Activity { .. } => t("admin-activity"),
+        Page::GdprTools { .. } => t("admin-gdpr"),
+        Page::GdprRetention { .. } => t("gdpr-retention-title"),
         Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
     };
@@ -453,6 +518,8 @@ fn document(
         Page::Plugins { .. } => "/admin/plugins".to_owned(),
         Page::ViewAs { .. } => "/admin/view-as".to_owned(),
         Page::Activity { .. } => "/admin/activity".to_owned(),
+        Page::GdprTools { .. } => "/admin/gdpr".to_owned(),
+        Page::GdprRetention { .. } => "/admin/gdpr/retention".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
         Page::Plugin(id) => format!("/app/{id}"),
         Page::Menu => "/menu".to_owned(),
@@ -1583,6 +1650,238 @@ fn document(
                         })}
                     </nav>
                 })}
+            }
+            .into_any()
+        },
+        Page::GdprTools {
+            settings,
+            people,
+            consent_active,
+            consent_total,
+        } => {
+            let link_class = "btn btn-outline btn-sm min-h-11 w-full sm:w-auto justify-self-start focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary";
+            let registers_section = settings.map(|s| {
+                let processing_card = {
+                    let status_view = if s.processing_count == 0 {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-processing-empty")}</p>
+                            <a class=link_class href="/gdpr/processing-register.csv">{t("gdpr-processing-download")}</a>
+                        }
+                        .into_any()
+                    } else if s.processing_count > processing::REGISTER_ROW_CAP {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-register-too-large")}</p>
+                        }
+                        .into_any()
+                    } else {
+                        let count = s.processing_count.to_string();
+                        view! {
+                            <p class="text-sm font-medium">{t_with("gdpr-processing-count", &[("count", &count)])}</p>
+                            <a class=link_class href="/gdpr/processing-register.csv">{t("gdpr-processing-download")}</a>
+                        }
+                        .into_any()
+                    };
+                    view! {
+                        <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                            <h3 class="text-lg font-semibold wrap-anywhere">{t("gdpr-processing-title")}</h3>
+                            <p class="text-sm text-base-content/80">{t("gdpr-processing-info")}</p>
+                            {status_view}
+                        </li>
+                    }
+                };
+                let breach_card = {
+                    let status_view = if s.breach_count == 0 {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-breach-empty")}</p>
+                            <a class=link_class href="/gdpr/breach-register.csv">{t("gdpr-breach-download")}</a>
+                        }
+                        .into_any()
+                    } else if s.breach_count > breach::REGISTER_ROW_CAP {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-register-too-large")}</p>
+                        }
+                        .into_any()
+                    } else {
+                        let count = s.breach_count.to_string();
+                        view! {
+                            <p class="text-sm font-medium">{t_with("gdpr-breach-count", &[("count", &count)])}</p>
+                            <a class=link_class href="/gdpr/breach-register.csv">{t("gdpr-breach-download")}</a>
+                        }
+                        .into_any()
+                    };
+                    view! {
+                        <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                            <h3 class="text-lg font-semibold wrap-anywhere">{t("gdpr-breach-title")}</h3>
+                            <p class="text-sm text-base-content/80">{t("gdpr-breach-info")}</p>
+                            {status_view}
+                        </li>
+                    }
+                };
+                let dpia_card = {
+                    let status_view = if s.dpia_count == 0 {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-dpia-empty")}</p>
+                            <a class=link_class href="/gdpr/dpia-register.csv">{t("gdpr-dpia-download")}</a>
+                        }
+                        .into_any()
+                    } else if s.dpia_count > dpia::REGISTER_ROW_CAP {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-register-too-large")}</p>
+                        }
+                        .into_any()
+                    } else {
+                        let count = s.dpia_count.to_string();
+                        view! {
+                            <p class="text-sm font-medium">{t_with("gdpr-dpia-count", &[("count", &count)])}</p>
+                            <a class=link_class href="/gdpr/dpia-register.csv">{t("gdpr-dpia-download")}</a>
+                        }
+                        .into_any()
+                    };
+                    view! {
+                        <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                            <h3 class="text-lg font-semibold wrap-anywhere">{t("gdpr-dpia-title")}</h3>
+                            <p class="text-sm text-base-content/80">{t("gdpr-dpia-info")}</p>
+                            {status_view}
+                        </li>
+                    }
+                };
+                let retention_summary = if s.retention_count == 0 {
+                    view! {
+                        <p class="text-sm text-base-content/80">{t("gdpr-retention-empty-summary")}</p>
+                    }
+                    .into_any()
+                } else {
+                    let count = s.retention_count.to_string();
+                    let in_force = s.retention_in_force.to_string();
+                    view! {
+                        <p class="text-sm font-medium">{t_with("gdpr-retention-count", &[("count", &count), ("in_force", &in_force)])}</p>
+                    }
+                    .into_any()
+                };
+                view! {
+                    <section class="grid min-w-0 gap-4">
+                        <h2 class="text-xl font-semibold">{t("gdpr-section-registers")}</h2>
+                        <ul class="grid min-w-0 gap-4">
+                            {processing_card}
+                            {breach_card}
+                            {dpia_card}
+                            <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                                <h3 class="text-lg font-semibold wrap-anywhere">{t("gdpr-retention-title")}</h3>
+                                <p class="text-sm text-base-content/80">{t("gdpr-retention-info")}</p>
+                                {retention_summary}
+                                <a class=link_class href="/admin/gdpr/retention">{t("gdpr-retention-open")}</a>
+                            </li>
+                        </ul>
+                    </section>
+                }
+            });
+            let staff_section = people.map(|p| {
+                let summary = if p.erasable_count == 0 {
+                    view! {
+                        <p class="text-sm text-base-content/80">{t("gdpr-erasure-empty")}</p>
+                    }
+                    .into_any()
+                } else {
+                    let count = p.erasable_count.to_string();
+                    let held_line = (p.held_count > 0).then(|| {
+                        let held = p.held_count.to_string();
+                        view! {
+                            <p class="text-sm text-base-content/80">{t_with("gdpr-erasure-held-count", &[("count", &held)])}</p>
+                        }
+                    });
+                    view! {
+                        <p class="text-sm font-medium">{t_with("gdpr-erasure-count", &[("count", &count)])}</p>
+                        {held_line}
+                    }
+                    .into_any()
+                };
+                view! {
+                    <section class="grid min-w-0 gap-4">
+                        <h2 class="text-xl font-semibold">{t("gdpr-section-staff")}</h2>
+                        <div class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                            <h3 class="text-lg font-semibold wrap-anywhere">{t("gdpr-erasure-title")}</h3>
+                            <p class="text-sm text-base-content/80">{t("gdpr-erasure-info")}</p>
+                            {summary}
+                            <a class=link_class href="/admin/people">{t("gdpr-erasure-open")}</a>
+                        </div>
+                    </section>
+                }
+            });
+            let consent_summary = if consent_total == 0 {
+                view! {
+                    <p class="text-sm text-base-content/80">{t("gdpr-consent-empty")}</p>
+                }
+                .into_any()
+            } else {
+                let active_str = consent_active.to_string();
+                let total_str = consent_total.to_string();
+                view! {
+                    <p class="text-sm font-medium">{t_with("gdpr-consent-count", &[("active", &active_str), ("total", &total_str)])}</p>
+                }
+                .into_any()
+            };
+            view! {
+                <p class="text-base-content/80">{t("gdpr-tools-info")}</p>
+                {registers_section}
+                {staff_section}
+                <section class="grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("gdpr-section-self")}</h2>
+                    <div class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                        <h3 class="text-lg font-semibold wrap-anywhere">{t("consent-title")}</h3>
+                        <p class="text-sm text-base-content/80">{t("gdpr-consent-card-info")}</p>
+                        {consent_summary}
+                        <a class=link_class href="/gdpr/consent">{t("gdpr-consent-open")}</a>
+                    </div>
+                </section>
+            }
+            .into_any()
+        },
+        Page::GdprRetention { rules } => {
+            let list_view = if rules.is_empty() {
+                shell::empty_state(
+                    t("gdpr-retention-empty-title"),
+                    t("gdpr-retention-empty-text"),
+                )
+                .into_any()
+            } else {
+                let cards = rules
+                    .iter()
+                    .map(|rule| {
+                        let type_label = retention_type_label(kit, rule.data_type);
+                        let badge_key = if rule.in_force {
+                            "gdpr-retention-in-force"
+                        } else {
+                            "gdpr-retention-not-in-force"
+                        };
+                        let days_str = rule.retention_days.to_string();
+                        let days_text = t_with("gdpr-retention-days-value", &[("days", &days_str)]);
+                        let updated_text = date(&rule.updated_at).to_owned();
+                        view! {
+                            <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <h2 class="text-lg font-semibold wrap-anywhere">{type_label}</h2>
+                                    <span class="badge badge-outline">{t(badge_key)}</span>
+                                </div>
+                                <dl class="grid min-w-0 gap-1 text-sm text-base-content/80">
+                                    <div class="flex flex-wrap gap-x-2">
+                                        <dt class="font-semibold">{t("gdpr-retention-days-label")}</dt>
+                                        <dd>{days_text}</dd>
+                                    </div>
+                                    <div class="flex flex-wrap gap-x-2">
+                                        <dt class="font-semibold">{t("gdpr-retention-updated-label")}</dt>
+                                        <dd>{updated_text}</dd>
+                                    </div>
+                                </dl>
+                            </li>
+                        }
+                    })
+                    .collect_view();
+                view! { <ul class="grid min-w-0 gap-3">{cards}</ul> }.into_any()
+            };
+            view! {
+                <p class="text-base-content/80">{t("gdpr-retention-page-info")}</p>
+                {list_view}
+                <a class="link link-primary inline-flex min-h-11 items-center justify-self-start focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href="/admin/gdpr">{t("gdpr-back-to-tools")}</a>
             }
             .into_any()
         },
@@ -2933,6 +3232,241 @@ pub(super) async fn activity(
                 auth,
                 Some(&hash),
                 Page::Error("activity-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn gdpr_tools(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let theme = theme_cookie(&headers);
+    let enabled = match session_menu(&auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return refusal,
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+
+    let settings = match retention::list(&ctx).await {
+        Ok(rules) => {
+            let processing_count = match processing::list(&ctx).await {
+                Ok(list) => list.len(),
+                Err(ActionError::Denied) => {
+                    return render_themed(
+                        auth,
+                        Some(&hash),
+                        theme,
+                        Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+                        StatusCode::FORBIDDEN,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    return render_with_session(
+                        auth,
+                        Some(&hash),
+                        Page::Error("gdpr-retry"),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
+            let breach_count = match breach::list(&ctx).await {
+                Ok(list) => list.len(),
+                Err(ActionError::Denied) => {
+                    return render_themed(
+                        auth,
+                        Some(&hash),
+                        theme,
+                        Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+                        StatusCode::FORBIDDEN,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    return render_with_session(
+                        auth,
+                        Some(&hash),
+                        Page::Error("gdpr-retry"),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
+            let dpia_count = match dpia::list(&ctx).await {
+                Ok(list) => list.len(),
+                Err(ActionError::Denied) => {
+                    return render_themed(
+                        auth,
+                        Some(&hash),
+                        theme,
+                        Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+                        StatusCode::FORBIDDEN,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    return render_with_session(
+                        auth,
+                        Some(&hash),
+                        Page::Error("gdpr-retry"),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
+            Some(GdprSettingsTools {
+                processing_count,
+                breach_count,
+                dpia_count,
+                retention_count: rules.len(),
+                retention_in_force: rules.iter().filter(|r| r.in_force).count(),
+            })
+        }
+        Err(ActionError::Denied) => None,
+        Err(_) => {
+            return render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("gdpr-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        }
+    };
+
+    let people = match people::list_for_admin(&ctx).await {
+        Ok((actor, rows)) => {
+            let erasable_count = rows.iter().filter(|p| p.id != actor && !p.is_owner).count();
+            let held_count = rows
+                .iter()
+                .filter(|p| p.id != actor && !p.is_owner && p.held)
+                .count();
+            Some(GdprPeopleTools {
+                erasable_count,
+                held_count,
+            })
+        }
+        Err(ActionError::Denied) => None,
+        Err(_) => {
+            return render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("gdpr-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        }
+    };
+
+    if settings.is_none() && people.is_none() {
+        return render_themed(
+            auth,
+            Some(&hash),
+            theme,
+            Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+
+    let records = match consent::list(&ctx).await {
+        Ok(records) => records,
+        Err(ActionError::Denied) => {
+            return render(
+                auth,
+                Page::Login(Some("session-expired")),
+                StatusCode::UNAUTHORIZED,
+            )
+            .await;
+        }
+        Err(_) => {
+            return render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("gdpr-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        }
+    };
+    let consent_total = records.len();
+    let consent_active = records.iter().filter(|r| r.withdrawn_at.is_none()).count();
+
+    render_themed(
+        auth,
+        Some(&hash),
+        theme,
+        Page::Signed(
+            enabled,
+            Box::new(Page::GdprTools {
+                settings,
+                people,
+                consent_active,
+                consent_total,
+            }),
+        ),
+        StatusCode::OK,
+    )
+    .await
+}
+
+pub(super) async fn gdpr_retention(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let theme = theme_cookie(&headers);
+    let enabled = match session_menu(&auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return refusal,
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match retention::list(&ctx).await {
+        Ok(rules) => {
+            let rules = rules.into_iter().map(RetentionRuleView::from).collect();
+            render_themed(
+                auth,
+                Some(&hash),
+                theme,
+                Page::Signed(enabled, Box::new(Page::GdprRetention { rules })),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&hash),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("gdpr-retry"),
                 StatusCode::SERVICE_UNAVAILABLE,
             )
             .await
@@ -4965,6 +5499,7 @@ async fn every_screen_renders_with_every_label_present() {
         "activity-retry",
         "activity-invalid",
         "activity-not-found",
+        "gdpr-retry",
         "plugins-invalid",
         "plugins-role-not-found",
         "plugins-owner-protected",
@@ -5234,6 +5769,61 @@ async fn every_screen_renders_with_every_label_present() {
             selected: None,
             notice: None,
         },
+        Page::GdprTools {
+            settings: Some(GdprSettingsTools {
+                processing_count: 8,
+                breach_count: 0,
+                dpia_count: 0,
+                retention_count: 8,
+                retention_in_force: 1,
+            }),
+            people: Some(GdprPeopleTools {
+                erasable_count: 0,
+                held_count: 0,
+            }),
+            consent_active: 0,
+            consent_total: 0,
+        },
+        Page::GdprTools {
+            settings: Some(GdprSettingsTools {
+                processing_count: 0,
+                breach_count: 2,
+                dpia_count: 3,
+                retention_count: 0,
+                retention_in_force: 0,
+            }),
+            people: Some(GdprPeopleTools {
+                erasable_count: 3,
+                held_count: 1,
+            }),
+            consent_active: 1,
+            consent_total: 2,
+        },
+        Page::GdprTools {
+            settings: Some(GdprSettingsTools {
+                processing_count: processing::REGISTER_ROW_CAP + 1,
+                breach_count: breach::REGISTER_ROW_CAP + 1,
+                dpia_count: dpia::REGISTER_ROW_CAP + 1,
+                retention_count: 8,
+                retention_in_force: 0,
+            }),
+            people: None,
+            consent_active: 0,
+            consent_total: 0,
+        },
+        Page::GdprRetention { rules: vec![] },
+        Page::GdprRetention {
+            rules: RetentionDataType::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, data_type)| RetentionRuleView {
+                    data_type,
+                    retention_days: 90,
+                    in_force: i % 2 == 0,
+                    updated_at: "2026-12-20 12:00:00+00".to_owned(),
+                })
+                .collect(),
+        },
         Page::ViewAs {
             people: vec![
                 RoleMember {
@@ -5461,10 +6051,7 @@ async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
     assert!(body.contains(r#"href="/admin/plugins""#));
     assert!(body.contains(r#"href="/admin/brand""#));
     assert!(body.contains(r#"href="/admin/activity""#));
-    assert!(
-        !body.contains("/admin/gdpr"),
-        "unfinished admin screen /admin/gdpr must not be linked"
-    );
+    assert!(body.contains(r#"href="/admin/gdpr""#));
     let plain = body_of(Page::Login(None)).await;
     assert!(!plain.contains(r#"href="/menu""#));
 }
@@ -5562,6 +6149,9 @@ async fn activity_sentences_cover_every_action_and_safe_fallbacks() {
         ActivityAction::BreachRecorded,
         ActivityAction::BreachRevised,
         ActivityAction::BreachRegisterExported,
+        ActivityAction::DpiaRecorded,
+        ActivityAction::DpiaRevised,
+        ActivityAction::DpiaRegisterExported,
         ActivityAction::RoleSaved,
         ActivityAction::RoleAssigned,
         ActivityAction::GroupSaved,
@@ -6137,4 +6727,146 @@ async fn view_as_screen_renders_banner_exit_and_effective_experience() {
         assert!(html.contains(needle), "view-as screen missing {needle}");
     }
     assert_eq!(html.matches("<h1").count(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_labels() {
+    let full_html = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::GdprTools {
+            settings: Some(GdprSettingsTools {
+                processing_count: 8,
+                breach_count: 0,
+                dpia_count: 0,
+                retention_count: 8,
+                retention_in_force: 0,
+            }),
+            people: Some(GdprPeopleTools {
+                erasable_count: 0,
+                held_count: 0,
+            }),
+            consent_active: 0,
+            consent_total: 0,
+        }),
+    ))
+    .await;
+    for needle in [
+        "GDPR tools",
+        r#"href="/gdpr/processing-register.csv""#,
+        r#"href="/gdpr/breach-register.csv""#,
+        r#"href="/gdpr/dpia-register.csv""#,
+        "No impact assessments recorded yet.",
+        r#"href="/admin/gdpr/retention""#,
+        r#"href="/admin/people""#,
+        r#"href="/gdpr/consent""#,
+        "8 processing activities recorded.",
+        "No breaches recorded yet.",
+        "8 data types configured (0 in force).",
+        "No non-owner staff accounts are available to erase yet.",
+        "You haven’t given consent for anything yet.",
+    ] {
+        assert!(full_html.contains(needle), "gdpr tools missing {needle}");
+    }
+    assert!(!full_html.contains("breach-register.pdf"));
+    assert_eq!(full_html.matches("<h1").count(), 1);
+
+    let settings_only = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::GdprTools {
+            settings: Some(GdprSettingsTools {
+                processing_count: processing::REGISTER_ROW_CAP + 1,
+                breach_count: 1,
+                dpia_count: dpia::REGISTER_ROW_CAP + 1,
+                retention_count: 0,
+                retention_in_force: 0,
+            }),
+            people: None,
+            consent_active: 1,
+            consent_total: 2,
+        }),
+    ))
+    .await;
+    let settings_only_main = &settings_only
+        [settings_only.find("<main").unwrap()..settings_only.find("</main>").unwrap()];
+    assert!(!settings_only_main.contains(r#"href="/admin/people""#));
+    assert!(!settings_only_main.contains(r#"href="/gdpr/processing-register.csv""#));
+    assert!(settings_only_main.contains("5,000-row single-download limit"));
+    assert!(settings_only_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!settings_only_main.contains(r#"href="/gdpr/dpia-register.csv""#));
+    assert_eq!(
+        settings_only_main
+            .matches("5,000-row single-download limit")
+            .count(),
+        2
+    );
+    assert!(settings_only_main.contains("No retention rules configured yet."));
+    assert!(settings_only_main.contains("1 active consent records (2 total)."));
+
+    let people_only = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::GdprTools {
+            settings: None,
+            people: Some(GdprPeopleTools {
+                erasable_count: 2,
+                held_count: 1,
+            }),
+            consent_active: 0,
+            consent_total: 0,
+        }),
+    ))
+    .await;
+    let people_only_main =
+        &people_only[people_only.find("<main").unwrap()..people_only.find("</main>").unwrap()];
+    assert!(people_only_main.contains(r#"href="/admin/people""#));
+    assert!(people_only_main.contains("2 non-owner staff accounts in the staff directory."));
+    assert!(people_only_main.contains("1 currently under legal hold."));
+    assert!(!people_only_main.contains(r#"href="/gdpr/processing-register.csv""#));
+    assert!(!people_only_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!people_only_main.contains(r#"href="/gdpr/dpia-register.csv""#));
+    assert!(!people_only_main.contains(r#"href="/admin/gdpr/retention""#));
+
+    let empty_retention = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::GdprRetention { rules: vec![] }),
+    ))
+    .await;
+    assert!(empty_retention.contains("No retention rules configured"));
+    assert!(empty_retention.contains(r#"href="/admin/gdpr""#));
+    assert_eq!(empty_retention.matches("<h1").count(), 1);
+
+    let populated_retention = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::GdprRetention {
+            rules: RetentionDataType::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, data_type)| RetentionRuleView {
+                    data_type,
+                    retention_days: 90,
+                    in_force: i == 0,
+                    updated_at: "2026-12-20 12:00:00+00".to_owned(),
+                })
+                .collect(),
+        }),
+    ))
+    .await;
+    for needle in [
+        "Retention rules",
+        "Staff accounts",
+        "Sessions",
+        "Audit log",
+        "In force",
+        "Not in force",
+        "90 days",
+        "2026-12-20",
+        r#"href="/admin/gdpr""#,
+    ] {
+        assert!(
+            populated_retention.contains(needle),
+            "retention screen missing {needle}"
+        );
+    }
+    assert!(!populated_retention.contains("action=\"/admin/gdpr"));
+    assert_eq!(populated_retention.matches("<h1").count(), 1);
 }

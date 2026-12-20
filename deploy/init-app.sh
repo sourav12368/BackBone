@@ -117,5 +117,21 @@ GRANT UPDATE (
     owner_id, review_due_on, follow_ups, updated_at
 ) ON breach_incident TO app;
 GRANT SELECT, INSERT ON breach_incident_revision TO app;
+-- DPIA register: same shape as the breach register. The app never chooses the
+-- server timestamps, updates only editable columns and appends revisions.
+GRANT SELECT ON dpia_record, dpia_record_read TO app;
+GRANT INSERT (
+    id, created_by, company_id, activity_id, title, triggers_considered, triggers_present,
+    screening_outcome, screening_rationale, purpose, necessity_proportionality, data_flows,
+    risks_to_individuals, mitigations, residual_risk, dpo_consulted, dpo_advice, decision,
+    decision_rationale, approved_by, approved_at, owner_id, review_due_on, status
+) ON dpia_record TO app;
+GRANT UPDATE (
+    activity_id, title, triggers_considered, triggers_present, screening_outcome,
+    screening_rationale, purpose, necessity_proportionality, data_flows,
+    risks_to_individuals, mitigations, residual_risk, dpo_consulted, dpo_advice, decision,
+    decision_rationale, approved_by, approved_at, owner_id, review_due_on, status, updated_at
+) ON dpia_record TO app;
+GRANT SELECT, INSERT ON dpia_record_revision TO app;
 SQL
 )

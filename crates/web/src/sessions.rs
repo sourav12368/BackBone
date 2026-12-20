@@ -9,7 +9,7 @@ use axum::{
     routing::post,
 };
 use backbone_core::{
-    actions::{self, ActionError, Ctx, brand, breach, plugins, processing, sessions},
+    actions::{self, ActionError, Ctx, brand, breach, dpia, plugins, processing, sessions},
     brand::BrandOverride,
     db::PgPool,
 };
@@ -142,6 +142,7 @@ pub(crate) fn build(
             "/gdpr/breach-register.pdf",
             get(download_breach_register_pdf),
         )
+        .route("/gdpr/dpia-register.csv", get(download_dpia_register))
         .route("/menu", get(screens::menu))
         .route("/admin/people", get(screens::people))
         .route("/admin/people/invite", post(screens::invite_person))
@@ -165,6 +166,8 @@ pub(crate) fn build(
             get(screens::view_as_screen).post(screens::preview_view_as),
         )
         .route("/admin/activity", get(screens::activity))
+        .route("/admin/gdpr", get(screens::gdpr_tools))
+        .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))
@@ -694,6 +697,22 @@ async fn download_breach_register_pdf(
         "application/pdf",
         "breach-register.pdf",
         move |ctx| Box::pin(async move { breach::export_pdf(&ctx, &kit).await }),
+    )
+    .await
+}
+
+async fn download_dpia_register(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    register_download(
+        auth,
+        peer,
+        headers,
+        "text/csv; charset=utf-8",
+        "dpia-register.csv",
+        |ctx| Box::pin(async move { dpia::export_csv(&ctx).await.map(String::into_bytes) }),
     )
     .await
 }
