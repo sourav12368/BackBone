@@ -676,17 +676,24 @@ async fn company_for_read(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Uuid, Action
     actor_company(access.actor, tx).await
 }
 
-pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<BreachIncident>, ActionError> {
-    let mut tx = ctx.pool.begin().await?;
-    let company = company_for_read(ctx, &mut tx).await?;
-    let rows = sqlx::query_as::<_, BreachIncident>(
+async fn list_for_company(
+    company: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<Vec<BreachIncident>, ActionError> {
+    Ok(sqlx::query_as::<_, BreachIncident>(
         "SELECT * FROM breach_incident_read WHERE company_id=$1
          ORDER BY sort_at DESC, id DESC LIMIT $2",
     )
     .bind(company)
     .bind(REGISTER_ROW_CAP as i64 + 1)
-    .fetch_all(&mut *tx)
-    .await?;
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<BreachIncident>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let company = company_for_read(ctx, &mut tx).await?;
+    let rows = list_for_company(company, &mut tx).await?;
     tx.commit().await?;
     Ok(rows)
 }
@@ -714,7 +721,7 @@ pub async fn history(ctx: &Ctx<'_>, id: Uuid) -> Result<Vec<BreachRevision>, Act
     Ok(revisions)
 }
 
-fn follow_ups_text(json: &str) -> String {
+pub(crate) fn follow_ups_text(json: &str) -> String {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str(json) else {
         return String::new();
     };
@@ -854,15 +861,51 @@ impl Action for Export {
     }
 }
 
-/// The accountability record as CSV. Nothing is sent to anyone.
-pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
-    let incidents = list(ctx).await?;
+async fn load_for_export(
+    ctx: &Ctx<'_>,
+) -> Result<(Uuid, Vec<BreachIncident>, String, String), ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let company = company_for_read(ctx, &mut tx).await?;
+    let incidents = list_for_company(company, &mut tx).await?;
     if incidents.len() > REGISTER_ROW_CAP {
         return Err(ActionError::TooLarge);
     }
+    let (company_name, generated_at): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(bo.display_name, c.name),
+                to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM company c
+         LEFT JOIN brand_override bo ON bo.company_id = c.id
+         WHERE c.id = $1",
+    )
+    .bind(company)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((company, incidents, company_name, generated_at))
+}
+
+/// The accountability record as CSV. Nothing is sent to anyone.
+pub async fn export_csv(ctx: &Ctx<'_>) -> Result<String, ActionError> {
+    let (_, incidents, _, _) = load_for_export(ctx).await?;
     let row_count = i32::try_from(incidents.len()).map_err(|_| ActionError::Invalid)?;
     run::<Export>(ctx, ExportInput { row_count }).await?;
     Ok(csv_for(incidents))
+}
+
+/// The accountability record as a locally rendered PDF. Nothing is sent to anyone.
+pub async fn export_pdf(ctx: &Ctx<'_>, kit: &crate::brand::Kit) -> Result<Vec<u8>, ActionError> {
+    let (_, incidents, company_name, generated_at) = load_for_export(ctx).await?;
+    let display_name = if company_name.trim().is_empty() {
+        kit.effective_name(None).to_owned()
+    } else {
+        company_name
+    };
+    let row_count = i32::try_from(incidents.len()).map_err(|_| ActionError::Invalid)?;
+    let planned = super::breach_pdf::prepare(&display_name, &generated_at, &incidents, kit)?;
+    run::<Export>(ctx, ExportInput { row_count }).await?;
+    tokio::task::spawn_blocking(move || super::breach_pdf::render_prepared(planned))
+        .await
+        .map_err(|_| ActionError::Storage)?
 }
 
 #[cfg(test)]

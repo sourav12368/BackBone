@@ -138,6 +138,10 @@ pub(crate) fn build(
             get(download_processing_register),
         )
         .route("/gdpr/breach-register.csv", get(download_breach_register))
+        .route(
+            "/gdpr/breach-register.pdf",
+            get(download_breach_register_pdf),
+        )
         .route("/menu", get(screens::menu))
         .route("/admin/people", get(screens::people))
         .route("/admin/people/invite", post(screens::invite_person))
@@ -650,9 +654,14 @@ async fn download_processing_register(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    register_download(auth, peer, headers, "processing-register.csv", |ctx| {
-        Box::pin(async move { processing::export_csv(&ctx).await })
-    })
+    register_download(
+        auth,
+        peer,
+        headers,
+        "text/csv; charset=utf-8",
+        "processing-register.csv",
+        |ctx| Box::pin(async move { processing::export_csv(&ctx).await.map(String::into_bytes) }),
+    )
     .await
 }
 
@@ -661,22 +670,45 @@ async fn download_breach_register(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    register_download(auth, peer, headers, "breach-register.csv", |ctx| {
-        Box::pin(async move { breach::export_csv(&ctx).await })
-    })
+    register_download(
+        auth,
+        peer,
+        headers,
+        "text/csv; charset=utf-8",
+        "breach-register.csv",
+        |ctx| Box::pin(async move { breach::export_csv(&ctx).await.map(String::into_bytes) }),
+    )
     .await
 }
 
-type CsvFuture<'a> =
-    std::pin::Pin<Box<dyn Future<Output = Result<String, ActionError>> + Send + 'a>>;
+async fn download_breach_register_pdf(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let kit = Arc::clone(&auth.kit);
+    register_download(
+        auth,
+        peer,
+        headers,
+        "application/pdf",
+        "breach-register.pdf",
+        move |ctx| Box::pin(async move { breach::export_pdf(&ctx, &kit).await }),
+    )
+    .await
+}
 
-/// One rate-limited, no-store CSV download for a company register.
+type DownloadFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, ActionError>> + Send + 'a>>;
+
+/// One rate-limited, no-store download for a company register.
 async fn register_download(
     auth: Arc<Auth>,
     peer: SocketAddr,
     headers: HeaderMap,
+    content_type: &'static str,
     filename: &'static str,
-    export: impl for<'a> FnOnce(Ctx<'a>) -> CsvFuture<'a>,
+    export: impl for<'a> FnOnce(Ctx<'a>) -> DownloadFuture<'a>,
 ) -> Response {
     let hash = match session_hash(&headers) {
         Ok(hash) => hash,
@@ -685,7 +717,7 @@ async fn register_download(
     if let Err(status) = export_allowed(&auth, peer, &hash) {
         return screens::export_refused(auth, status).await;
     }
-    let csv = export(Ctx {
+    let body = export(Ctx {
         pool: &auth.pool,
         session_hash: &hash,
     })
@@ -697,10 +729,10 @@ async fn register_download(
         ActionError::Invalid => StatusCode::BAD_REQUEST,
         _ => StatusCode::FORBIDDEN,
     });
-    match csv {
-        Ok(csv) => (
+    match body {
+        Ok(bytes) => (
             [
-                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+                (header::CONTENT_TYPE, content_type.to_owned()),
                 (
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{filename}\""),
@@ -708,7 +740,7 @@ async fn register_download(
                 (header::CACHE_CONTROL, "no-store".to_owned()),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
             ],
-            csv,
+            bytes,
         )
             .into_response(),
         Err(StatusCode::PAYLOAD_TOO_LARGE) => {

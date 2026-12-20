@@ -1,6 +1,272 @@
 use super::super::breach::{BreachFields, FollowUp, ReviseInput};
+use super::super::breach_pdf;
 use super::*;
 use crate::actions::breach;
+use crate::brand::Kit;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+
+fn test_kit() -> Kit {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+    Kit::load(
+        &root,
+        "default",
+        include_str!("../../../../web/locales/en-GB.ftl"),
+    )
+    .unwrap()
+}
+
+fn decompress_stream(raw: &[u8]) -> Option<String> {
+    let mut decoder = flate2::read::ZlibDecoder::new(raw);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    String::from_utf8(out).ok()
+}
+
+fn parse_pdf_objects(pdf: &[u8]) -> HashMap<u32, String> {
+    let text = String::from_utf8_lossy(pdf);
+    let mut objects = HashMap::new();
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(" 0 obj") {
+        let obj_end = pos + rel;
+        let line_start = text[..obj_end].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+        if let Ok(id) = text[line_start..obj_end].trim().parse::<u32>()
+            && let Some(end_rel) = text[obj_end..].find("endobj")
+        {
+            objects.insert(id, text[obj_end..obj_end + end_rel].to_owned());
+            pos = obj_end + end_rel + 6;
+            continue;
+        }
+        pos = obj_end + 6;
+    }
+    objects
+}
+
+fn parse_cmap(stream: &str) -> HashMap<u16, String> {
+    let mut map = HashMap::new();
+    let decode_utf16_hex = |hex_str: &str| -> String {
+        let units: Vec<u16> = hex_str
+            .as_bytes()
+            .chunks(4)
+            .filter_map(|c| {
+                std::str::from_utf8(c)
+                    .ok()
+                    .and_then(|s| u16::from_str_radix(s, 16).ok())
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    let mut lines = stream.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line.ends_with("beginbfchar") {
+            for entry in lines.by_ref() {
+                if entry == "endbfchar" {
+                    break;
+                }
+                let parts: Vec<&str> = entry.split_whitespace().collect();
+                if parts.len() == 2
+                    && let (Some(src), Some(dst)) = (
+                        parts[0].strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+                        parts[1].strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+                    )
+                    && let Ok(cid) = u16::from_str_radix(src, 16)
+                {
+                    map.insert(cid, decode_utf16_hex(dst));
+                }
+            }
+        } else if line.ends_with("beginbfrange") {
+            for entry in lines.by_ref() {
+                if entry == "endbfrange" {
+                    break;
+                }
+                let parts: Vec<&str> = entry.split_whitespace().collect();
+                if parts.len() == 3
+                    && let (Some(lo), Some(hi), Some(dst)) = (
+                        parts[0].strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+                        parts[1].strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+                        parts[2].strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+                    )
+                    && let (Ok(lo), Ok(hi), Ok(start)) = (
+                        u16::from_str_radix(lo, 16),
+                        u16::from_str_radix(hi, 16),
+                        u32::from_str_radix(dst, 16),
+                    )
+                {
+                    for (offset, cid) in (lo..=hi).enumerate() {
+                        if let Some(ch) = char::from_u32(start + offset as u32) {
+                            map.insert(cid, ch.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn object_stream_bytes(pdf: &[u8], obj_id: u32) -> Option<Vec<u8>> {
+    let marker = format!("{obj_id} 0 obj");
+    let start = pdf
+        .windows(marker.len())
+        .position(|w| w == marker.as_bytes())?;
+    let body = &pdf[start..];
+    let stream_rel = body.windows(6).position(|w| w == b"stream")?;
+    let mut s = stream_rel + 6;
+    if body.get(s) == Some(&b'\r') {
+        s += 1;
+    }
+    if body.get(s) == Some(&b'\n') {
+        s += 1;
+    }
+    let end_rel = body[s..].windows(9).position(|w| w == b"endstream")?;
+    Some(body[s..s + end_rel].to_vec())
+}
+
+fn ref_after(text: &str, key: &str) -> Option<u32> {
+    let idx = text.find(key)? + key.len();
+    text[idx..].split_whitespace().next()?.parse::<u32>().ok()
+}
+
+fn extract_pdf_text(pdf: &[u8]) -> String {
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(String::from_utf8_lossy(pdf).trim_end().ends_with("%%EOF"));
+
+    let objects = parse_pdf_objects(pdf);
+    let mut font_cmaps: HashMap<String, HashMap<u16, String>> = HashMap::new();
+    for obj_text in objects.values() {
+        if let Some(font_pos) = obj_text.find("/Font") {
+            let after_font = obj_text[font_pos + 5..].trim_start();
+            if let Some(section) = after_font.strip_prefix("<<") {
+                let end = section.find(">>").unwrap_or(section.len());
+                for entry in section[..end].split('/').skip(1) {
+                    let mut parts = entry.split_whitespace();
+                    if let (Some(name), Some(id_str)) = (parts.next(), parts.next())
+                        && let Ok(font_obj_id) = id_str.parse::<u32>()
+                        && let Some(font_obj) = objects.get(&font_obj_id)
+                        && let Some(cmap_id) = ref_after(font_obj, "/ToUnicode")
+                        && let Some(raw) = object_stream_bytes(pdf, cmap_id)
+                        && let Some(cmap_text) = decompress_stream(&raw)
+                    {
+                        font_cmaps.insert(name.to_owned(), parse_cmap(&cmap_text));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut extracted = String::new();
+    let mut obj_ids: Vec<u32> = objects.keys().copied().collect();
+    obj_ids.sort_unstable();
+    for id in obj_ids {
+        let Some(raw) = object_stream_bytes(pdf, id) else {
+            continue;
+        };
+        let Some(stream) = decompress_stream(&raw) else {
+            continue;
+        };
+        if !stream.contains("BT") {
+            continue;
+        }
+        let mut active_font = String::new();
+        let bytes = stream.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'/' {
+                    end += 1;
+                }
+                let candidate = &stream[start..end];
+                if font_cmaps.contains_key(candidate) {
+                    active_font = candidate.to_owned();
+                }
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'(' {
+                i += 1;
+                let mut raw_glyphs = Vec::new();
+                while i < bytes.len() && bytes[i] != b')' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        match bytes[i] {
+                            b'n' => raw_glyphs.push(b'\n'),
+                            b'r' => raw_glyphs.push(b'\r'),
+                            b't' => raw_glyphs.push(b'\t'),
+                            b'b' => raw_glyphs.push(0x08),
+                            b'f' => raw_glyphs.push(0x0c),
+                            b'0'..=b'7' => {
+                                let mut val = bytes[i] - b'0';
+                                for _ in 0..2 {
+                                    if i + 1 < bytes.len() && (b'0'..=b'7').contains(&bytes[i + 1])
+                                    {
+                                        i += 1;
+                                        val = val * 8 + (bytes[i] - b'0');
+                                    }
+                                }
+                                raw_glyphs.push(val);
+                            }
+                            other => raw_glyphs.push(other),
+                        }
+                    } else {
+                        raw_glyphs.push(bytes[i]);
+                    }
+                    i += 1;
+                }
+                if let Some(cmap) = font_cmaps.get(&active_font) {
+                    for &pair in raw_glyphs.as_chunks::<2>().0 {
+                        let cid = u16::from_be_bytes(pair);
+                        if let Some(s) = cmap.get(&cid) {
+                            extracted.push_str(s);
+                        }
+                    }
+                }
+            } else if bytes[i] == b'T' && bytes.get(i + 1) == Some(&b'm') {
+                extracted.push('\n');
+            }
+            i += 1;
+        }
+    }
+    extracted
+}
+
+fn assert_safe_pdf_bytes(pdf: &[u8]) {
+    // Strip binary stream payloads so compressed font bytes cannot trigger false matches.
+    let mut header_bytes = Vec::with_capacity(pdf.len());
+    let mut i = 0;
+    while i < pdf.len() {
+        if let Some(rel) = pdf[i..].windows(6).position(|w| w == b"stream") {
+            header_bytes.extend_from_slice(&pdf[i..i + rel]);
+            let after = i + rel + 6;
+            if let Some(end_rel) = pdf[after..].windows(9).position(|w| w == b"endstream") {
+                i = after + end_rel + 9;
+                continue;
+            }
+        }
+        header_bytes.extend_from_slice(&pdf[i..]);
+        break;
+    }
+    let raw = String::from_utf8_lossy(&header_bytes);
+    for forbidden in [
+        "/URI",
+        "/JavaScript",
+        "/JS",
+        "/Launch",
+        "/GoToR",
+        "/SubmitForm",
+        "/ImportData",
+        "/EmbeddedFiles",
+        "/RichMedia",
+    ] {
+        if let Some(pos) = raw.find(forbidden) {
+            let lo = pos.saturating_sub(24);
+            let hi = (pos + 40).min(raw.len());
+            panic!("unexpected PDF token {forbidden} near {:?}", &raw[lo..hi]);
+        }
+    }
+}
 
 async fn grant_settings(pool: &PgPool, scope: &str) {
     sqlx::query(
@@ -146,12 +412,24 @@ async fn record_revise_history_and_export(pool: PgPool) {
     assert!(csv.contains("Payroll file sent to the wrong team"));
     assert!(csv.contains("ICO-REF-001"));
     assert!(csv.contains("Restrict the distribution list (due 2026-12-30, open)"));
+
+    let kit = test_kit();
+    let pdf = breach::export_pdf(&ctx, &kit).await.unwrap();
+    assert_safe_pdf_bytes(&pdf);
+    let pdf_text = extract_pdf_text(&pdf);
+    assert!(pdf_text.contains("Payroll file sent to the wrong team"));
+    assert!(pdf_text.contains("ICO-REF-001"));
+    assert!(pdf_text.contains("Restrict the distribution list (due 2026-12-30, open)"));
+    assert!(pdf_text.contains(&after.aware_at_original));
+    assert!(pdf_text.contains(&after.review_due_at));
+    assert!(pdf_text.contains(&kit.text("vendor-credit").unwrap()));
+
     let exports: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.breach_export'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(exports, 1);
+    assert_eq!(exports, 2);
     // Recording a breach never queues mail or a notification.
     let outbound: i64 =
         sqlx::query_scalar("SELECT count(*) FROM event WHERE kind NOT LIKE 'breach.%'")
@@ -182,6 +460,7 @@ async fn review_clock_flags_late_entry_only(pool: PgPool) {
 async fn breach_register_requires_all_scope_and_leaves_no_trace_when_refused(pool: PgPool) {
     let ctx = fixture(&pool).await;
     let valid = || fields("2026-12-20T05:00:00Z");
+    let kit = test_kit();
     assert_eq!(
         breach::record(&ctx, valid()).await,
         Err(ActionError::Denied)
@@ -189,6 +468,10 @@ async fn breach_register_requires_all_scope_and_leaves_no_trace_when_refused(poo
     assert!(matches!(breach::list(&ctx).await, Err(ActionError::Denied)));
     assert!(matches!(
         breach::export_csv(&ctx).await,
+        Err(ActionError::Denied)
+    ));
+    assert!(matches!(
+        breach::export_pdf(&ctx, &kit).await,
         Err(ActionError::Denied)
     ));
     for scope in ["team", "own"] {
@@ -202,6 +485,10 @@ async fn breach_register_requires_all_scope_and_leaves_no_trace_when_refused(poo
             Err(ActionError::Denied)
         );
         assert!(matches!(breach::list(&ctx).await, Err(ActionError::Denied)));
+        assert!(matches!(
+            breach::export_pdf(&ctx, &kit).await,
+            Err(ActionError::Denied)
+        ));
     }
     assert_eq!(tally(&pool).await, (0, 0, 0, 0));
 
@@ -228,6 +515,10 @@ async fn breach_register_requires_all_scope_and_leaves_no_trace_when_refused(poo
     ));
     assert!(matches!(
         breach::export_csv(&outsider).await,
+        Err(ActionError::Denied)
+    ));
+    assert!(matches!(
+        breach::export_pdf(&outsider, &kit).await,
         Err(ActionError::Denied)
     ));
 }
@@ -265,6 +556,11 @@ async fn breach_register_is_company_scoped(pool: PgPool) {
     .await
     .unwrap();
     assert!(breach::list(&ctx).await.unwrap().is_empty());
+    let kit = test_kit();
+    let pdf = breach::export_pdf(&ctx, &kit).await.unwrap();
+    let pdf_text = extract_pdf_text(&pdf);
+    assert!(!pdf_text.contains("Other company breach"));
+    assert!(pdf_text.contains(&kit.text("breach-pdf-empty").unwrap()));
     assert_eq!(
         breach::history(&ctx, foreign).await.err(),
         Some(ActionError::NotFound)
@@ -510,7 +806,26 @@ async fn the_deployed_app_role_can_run_the_breach_register_but_not_rewrite_it(po
     .execute(&pool)
     .await
     .unwrap();
+    let kit = test_kit();
     assert_eq!(breach::list(&ctx).await.unwrap().len(), 1);
+    let app_pdf = breach::export_pdf(&ctx, &kit).await.unwrap();
+    assert_safe_pdf_bytes(&app_pdf);
+    let app_pdf_text = extract_pdf_text(&app_pdf);
+    assert!(app_pdf_text.contains("Payroll file sent to the wrong team"));
+    assert!(!app_pdf_text.contains("Other"));
+    let outsider_app = Ctx {
+        pool: &app,
+        session_hash: &[9; 32],
+    };
+    assert!(matches!(
+        breach::history(&outsider_app, id).await,
+        Err(ActionError::Denied)
+    ));
+    assert!(matches!(
+        breach::export_pdf(&outsider_app, &kit).await,
+        Err(ActionError::Denied)
+    ));
+    assert_eq!(tally(&pool).await, (2, 2, 3, 4));
     // The app really is the narrow role: it cannot read the audit `before` and `after` columns.
     let who: String = sqlx::query_scalar("SELECT current_user::text")
         .fetch_one(&app)
@@ -522,5 +837,130 @@ async fn the_deployed_app_role_can_run_the_breach_register_but_not_rewrite_it(po
             .execute(&app)
             .await
             .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn breach_pdf_renders_non_ascii_safely_without_markup_or_external_resolution(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_settings(&pool, "all").await;
+    let kit = test_kit();
+
+    // Non-ASCII individual identifiers are still refused by validation.
+    let mut bad = fields("2026-12-20T05:00:00Z");
+    bad.description = "Envoyé par erreur à jo.müller@example.invalid".into();
+    assert_eq!(breach::record(&ctx, bad).await, Err(ActionError::Invalid));
+
+    // Apply a realistic non-ASCII company display name override.
+    sqlx::query(
+        "INSERT INTO brand_override (id,created_by,company_id,display_name)
+         SELECT gen_random_uuid(),$1,company_id,'Müller & Sørensen GmbH' FROM person WHERE id=$1",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Realistic synthetic UK/EU non-ASCII incident plus markup-like literals that must stay inert.
+    let mut non_ascii = fields(&when(&pool, "-2 hours", false).await);
+    non_ascii.title = "Paie Müller — Łódź / Zürich (£12 500 / €14 200)".into();
+    non_ascii.description = "Accès erroné aux relevés de congés à München & Kraków. Literal tokens: #import \"evil:0.1.0\" #read(\"/etc/passwd\") <script>alert(1)</script> =SUM(A1:A2)".into();
+    non_ascii.data_categories = vec![
+        "Données de rémunération".into(),
+        "Références de congés".into(),
+    ];
+    non_ascii.likely_consequences =
+        "Exposition limitée — aucune donnée bancaire divulguée (€0 / £0).".into();
+    non_ascii.containment = "Accès révoqué à 09:15 CET; journaux vérifiés.".into();
+    non_ascii.remediation = Some("Vérification trimestrielle des droits d’accès.".into());
+    non_ascii.follow_ups = vec![FollowUp {
+        action: "Former l’équipe paie à Łódź et Zürich".into(),
+        due_on: "2026-12-30".into(),
+        done: false,
+    }];
+
+    let id: Uuid = breach::record(&ctx, non_ascii)
+        .await
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(breach::history(&ctx, id).await.unwrap().len(), 1);
+
+    let pdf = breach::export_pdf(&ctx, &kit).await.unwrap();
+    assert_safe_pdf_bytes(&pdf);
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(!raw.contains("root:x:0:0"));
+
+    let text = extract_pdf_text(&pdf);
+    for expected in [
+        "Müller & Sørensen GmbH",
+        "Paie Müller — Łódź / Zürich (£12",
+        "€14",
+        "München & Kraków",
+        "#import",
+        "#read",
+        "<script>alert(1)</script>",
+        "=SUM(A1:A2)",
+        "Données de rémunération",
+        "Former l’équipe paie à Łódź et Zürich",
+        "Page 1 of ",
+    ] {
+        assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
+    }
+    assert_eq!(tally(&pool).await, (1, 1, 1, 2));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_entry WHERE action='core.breach_export'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn breach_pdf_enforces_bounded_resources(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_settings(&pool, "all").await;
+    let kit = test_kit();
+    breach::record(&ctx, fields("2026-12-20T05:00:00Z"))
+        .await
+        .unwrap();
+    breach::record(&ctx, fields("2026-12-20T04:00:00Z"))
+        .await
+        .unwrap();
+    let incidents = breach::list(&ctx).await.unwrap();
+
+    // Exceeding the page cap fails cleanly with ActionError::TooLarge.
+    let too_many_pages = breach_pdf::prepare_with_limits(
+        "Acme",
+        "2026-12-20T06:00:00Z",
+        &incidents,
+        &kit,
+        1,
+        breach_pdf::MAX_PDF_BYTES,
+    );
+    assert!(matches!(too_many_pages, Err(ActionError::TooLarge)));
+
+    // Exceeding the byte cap fails cleanly with ActionError::TooLarge.
+    let planned = breach_pdf::prepare_with_limits(
+        "Acme",
+        "2026-12-20T06:00:00Z",
+        &incidents,
+        &kit,
+        breach_pdf::MAX_PDF_PAGES,
+        256,
+    )
+    .unwrap();
+    assert_eq!(
+        breach_pdf::render_prepared(planned),
+        Err(ActionError::TooLarge)
+    );
+
+    // Control characters, BOM and private-use codepoints are stripped safely.
+    assert_eq!(
+        breach_pdf::sanitize_pdf_text("A\u{0000}\u{FEFF}\u{E001}B\r\nC\tD"),
+        "AB\nC D"
     );
 }
