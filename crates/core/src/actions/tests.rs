@@ -1,5 +1,7 @@
 use super::*;
 
+mod breach_register;
+
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
 
@@ -2305,6 +2307,18 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         "password_reset",
         Disposition::Excluded(
             "reset code digest and encrypted outbox are security material; safe status metadata is exported once issue 42 lands",
+        ),
+    ),
+    (
+        "breach_incident",
+        Disposition::Excluded(
+            "company-level register of aggregate counts; created_by and owner_id are provenance, not records about a data subject",
+        ),
+    ),
+    (
+        "breach_incident_revision",
+        Disposition::Excluded(
+            "company-level register history; created_by is provenance, not a record about the person",
         ),
     ),
     (

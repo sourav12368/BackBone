@@ -35,6 +35,15 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.processing_activity_export` | `admin.settings` (All) | Exports the company processing register as CSV (at most 5,000 activities, otherwise `action.too_large`) and audits the download | read only |
 
 The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`.
+
+| Action | Needs | Does | Emits |
+| --- | --- | --- | --- |
+| `core.breach_record` | `admin.settings` (All) | Records a personal-data breach: awareness time, nature, categories and aggregate counts, role, notification decisions and follow-ups. Refuses individual identifiers | `breach.recorded` |
+| `core.breach_revise` | `admin.settings` (All) | Updates a breach record and appends a revision. The original awareness time stays; changing it also emits `breach.awareness_corrected` | `breach.revised` |
+| `core.breach_list` / `core.breach_history` | `admin.settings` (All) | Lists the company's incidents (with the 72-hour review time and late-entry flag) or one incident's revisions | read only |
+| `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV (at most 5,000 incidents, otherwise `action.too_large`) and audits the download | read only |
+
+The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv`. Recording a breach never sends a notification; it only records whether the company decided to notify.
 | `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |

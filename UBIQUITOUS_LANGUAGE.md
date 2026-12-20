@@ -54,6 +54,8 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `RetentionRevision` | Retention change | An append-only record of one saved change to a rule, with its justification |
 | `ProcessingActivity` | Processing activity | A company-level record of a purpose, lawful basis, data categories, recipients, transfers, retention criteria and safeguards |
 | `ProcessingActivityRevision` | Processing activity revision | An append-only snapshot of a processing activity after a save |
+| `BreachIncident` | Breach | A personal-data breach the company recorded: categories and aggregate counts, never individual identifiers |
+| `BreachRevision` | Breach revision | An append-only snapshot of a breach record after a save |
 
 ## People and pay
 
