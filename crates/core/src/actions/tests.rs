@@ -699,6 +699,135 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn person_erasure_refuses_a_target_in_another_company(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    // One install holds one company, so a second company only exists in a
+    // restored or merged database. The guard must still hold there.
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company: Uuid = sqlx::query_scalar(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES (gen_random_uuid(),$1,'Other company','UTC','GBP',1,'GB') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let foreign = Uuid::from_u128(3);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$3,'Other person','3@example.invalid','active')",
+    )
+    .bind(foreign)
+    .bind(other_company)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A target in another company is refused without writing anything.
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(foreign, "3@example.invalid", "Foreign target")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // A hold on the foreign target is not disclosed: the answer stays Denied.
+    sqlx::query(
+        "INSERT INTO person_hold (id,created_by,person_id,held,reason)
+         VALUES (gen_random_uuid(),$1,$2,true,'Litigation hold')",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(foreign, "3@example.invalid", "Foreign target")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query(
+        "INSERT INTO person_hold (id,created_by,person_id,held,reason)
+         VALUES (gen_random_uuid(),$1,$2,false,'Hold released')",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A legal-obligation retention rule is not disclosed either.
+    sqlx::query(
+        "INSERT INTO retention_rule
+             (id,created_by,data_type,retention_days,enabled,legal_obligation)
+         VALUES (gen_random_uuid(),$1,'staff_records',3650,true,true)",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(foreign, "3@example.invalid", "Foreign target")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // An inactive actor cannot erase, even inside their own company.
+    sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left the company")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Neither person was written to, and nothing was recorded.
+    let people: Vec<(Uuid, String, Option<String>)> =
+        sqlx::query_as("SELECT id,status,anonymized_at::text FROM person WHERE id=$1 OR id=$2")
+            .bind(TARGET)
+            .bind(foreign)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(people.len(), 2);
+    assert!(
+        people
+            .iter()
+            .all(|(_, status, anonymized)| status == "active" && anonymized.is_none())
+    );
+    let (events, audits, erasures, notifications): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM event),
+            (SELECT count(*) FROM audit_entry),
+            (SELECT count(*) FROM person_erasure),
+            (SELECT count(*) FROM person_erasure_notification)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits, erasures, notifications), (0, 0, 0, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn retention_rules_save_update_list_history_and_audit(pool: PgPool) {
     let ctx = fixture(&pool).await;
     sqlx::query(

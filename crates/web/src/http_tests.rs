@@ -1294,3 +1294,84 @@ async fn people_routes_work_as_deployed_app_role_for_anonymous_expired_and_authe
     let (exp_status, _) = body_text(&router, "/admin/people", Some(&cookie)).await;
     assert_eq!(exp_status, StatusCode::UNAUTHORIZED);
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn foreign_erasure_post_is_refused_without_writes(pool: PgPool) {
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+    let owner_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM person WHERE email = 'owner@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = uuid::Uuid::now_v7();
+    let stranger_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+         VALUES ($1, $2, 'Other Co', 'UTC', 'GBP', 1, 'GB')",
+    )
+    .bind(other_company)
+    .bind(owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $3, 'Foreign Staff', 'stranger@example.invalid', 'active')",
+    )
+    .bind(stranger_id)
+    .bind(other_company)
+    .bind(owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_hold (id, created_by, person_id, held, reason)
+         VALUES (gen_random_uuid(), $1, $2, true, 'Foreign hold')",
+    )
+    .bind(owner_id)
+    .bind(stranger_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    clear_step_up(&pool, "owner@example.invalid").await;
+    let before = snapshot(&pool).await;
+    let (status, html) = post_text(
+        &router,
+        &format!("/admin/people/{stranger_id}/erase"),
+        Some(&cookie),
+        &format!(
+            "confirm_email=stranger%40example.invalid&reason=Cross+company+test&code={}",
+            owner.code()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(html.contains(r#"role="alert""#));
+    assert!(!html.contains("Legal hold"));
+    assert!(!html.contains("stranger@example.invalid"));
+    assert_eq!(snapshot(&pool).await, before);
+
+    let (stranger_email, erased, erasures, step): (String, bool, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT email FROM person WHERE id = $1),
+                (SELECT anonymized_at IS NOT NULL FROM person WHERE id = $1),
+                (SELECT count(*) FROM person_erasure WHERE person_id = $1),
+                (SELECT last_totp_step FROM totp WHERE person_id = $2)",
+    )
+    .bind(stranger_id)
+    .bind(owner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stranger_email, "stranger@example.invalid");
+    assert!(!erased);
+    assert_eq!(erasures, 0);
+    assert_eq!(step, 0);
+}
