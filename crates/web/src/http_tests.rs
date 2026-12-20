@@ -396,6 +396,7 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         get("/gdpr/export", None),
         get("/gdpr/processing-register.csv", None),
         get("/gdpr/breach-register.csv", None),
+        get("/gdpr/dpia-register.csv", None),
     ];
     for call in calls {
         let path = call.path.to_owned();
