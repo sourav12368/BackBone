@@ -1,5 +1,6 @@
 //! Task actions: a dated task on a project, given to one of its members.
 use super::*;
+use backbone_core::actions::ActionEvent;
 
 const TITLE_MAX: usize = 120;
 
@@ -135,27 +136,41 @@ impl Action for TaskSave {
     }
 
     async fn execute(
+        _: &Access,
+        _: TaskInput,
+        _: &mut Tx<'_>,
+    ) -> Result<(Uuid, Vec<Event>), ActionError> {
+        unreachable!("projects.task_save uses execute_events")
+    }
+
+    async fn execute_events(
         access: &Access,
         input: TaskInput,
         tx: &mut Tx<'_>,
-    ) -> Result<(Uuid, Vec<Event>), ActionError> {
+    ) -> Result<(Uuid, Vec<ActionEvent>), ActionError> {
+        let company = super::actor_company(access.actor, tx).await?;
         let id = input.id.unwrap_or_else(Uuid::now_v7);
         let title = input.title.trim();
-        if input.id.is_some() {
-            sqlx::query!(
-                "UPDATE projects_task SET assignee_id=$1, title=$2, due_on=$3::text::date, updated_at=now()
-                 WHERE id=$4",
+        let revision = if input.id.is_some() {
+            sqlx::query_scalar!(
+                "UPDATE projects_task t
+                 SET assignee_id=$1, title=$2, due_on=$3::text::date, revision=t.revision+1, updated_at=now()
+                 FROM projects_project p
+                 WHERE t.id=$4 AND t.project_id=p.id AND p.company_id=$5
+                 RETURNING t.revision",
                 input.assignee,
                 title,
                 input.due_on,
-                id
+                id,
+                company
             )
-            .execute(&mut **tx)
-            .await?;
+            .fetch_one(&mut **tx)
+            .await?
         } else {
-            sqlx::query!(
+            sqlx::query_scalar!(
                 "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on)
-                 VALUES ($1,$2,$3,$4,$5,$6::text::date)",
+                 VALUES ($1,$2,$3,$4,$5,$6::text::date)
+                 RETURNING revision",
                 id,
                 access.actor,
                 input.project,
@@ -163,15 +178,15 @@ impl Action for TaskSave {
                 title,
                 input.due_on
             )
-            .execute(&mut **tx)
-            .await?;
-        }
+            .fetch_one(&mut **tx)
+            .await?
+        };
         let kind = if input.id.is_some() {
             "task.updated"
         } else {
             "task.created"
         };
-        Ok((id, vec![Event { kind, subject: id }]))
+        Ok((id, vec![ActionEvent::task_v1(kind, id, company, revision)?]))
     }
 }
 

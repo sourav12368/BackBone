@@ -16,10 +16,11 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 
 ## `projects.task_save`
 
-- Table `projects_task` (migration `0002_tasks.sql`): project, assignee, title, due date, status (`todo`, `doing`, `done`; the status only changes through the board and completion actions).
+- Table `projects_task` (migrations `0002_tasks.sql` and `0006_task_revision.sql`): project, assignee, title, due date, status (`todo`, `doing`, `done`; the status only changes through the board and completion actions), and server-owned monotonic `revision` (`bigint NOT NULL DEFAULT 1 CHECK (revision >= 1)`).
 - Capability `projects.edit`. The caller must be a member of the project or have the project owner inside their scope, and the assignee inside their scope.
 - The assignee must be a member of the project, otherwise the input is refused. A task never moves to another project.
-- Events: `task.created` or `task.updated`, one audit entry per call.
+- Creates start at `revision = 1`; edits increment `revision` under the task `FOR UPDATE` row lock.
+- Events: `task.created` or `task.updated` emitted through the typed `ActionEvent::task_v1` path with only the server-derived `company_id` and `revision` (never titles or personal text), one audit entry per call. Legacy empty task events (`{}`) remain readable.
 
 ## `projects.checklist_add` and `projects.checklist_complete`
 
@@ -45,7 +46,7 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 
 - Moves a task between the board columns `todo`, `doing` and `done` (the task's `status`). Capability `projects.edit`; the caller must be a member of the project or have its owner inside their scope.
 - The action returns the column the card is in afterwards, so the board screen can update without a page reload. The drag-and-drop screen itself is not part of this change.
-- Event `task.moved` only when the column actually changed; one audit entry per call either way.
+- Moving to a different column increments `projects_task.revision` under the task `FOR UPDATE` row lock and emits `task.moved` with the typed version-1 payload (`company_id` and `revision`, never titles). Dropping a card where it already is leaves `revision` unchanged and publishes no event. One audit entry is recorded per call either way.
 
 ## `projects::queries::list_tasks`
 

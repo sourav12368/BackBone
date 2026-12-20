@@ -1,6 +1,7 @@
 //! Board moves: a card is a task, a column is its status.
 use super::tasks::require_worker;
 use super::*;
+use backbone_core::actions::ActionEvent;
 
 #[derive(Deserialize, serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -70,24 +71,40 @@ impl Action for Move {
 
     async fn execute(
         _: &Access,
+        _: MoveInput,
+        _: &mut Tx<'_>,
+    ) -> Result<(Column, Vec<Event>), ActionError> {
+        unreachable!("projects.task_move uses execute_events")
+    }
+
+    async fn execute_events(
+        access: &Access,
         input: MoveInput,
         tx: &mut Tx<'_>,
-    ) -> Result<(Column, Vec<Event>), ActionError> {
-        let changed = sqlx::query_scalar!(
-            "UPDATE projects_task SET status=$1, updated_at=now() WHERE id=$2 AND status<>$1 RETURNING id",
+    ) -> Result<(Column, Vec<ActionEvent>), ActionError> {
+        let company = super::actor_company(access.actor, tx).await?;
+        let changed = sqlx::query!(
+            "UPDATE projects_task t
+             SET status=$1, revision=t.revision+1, updated_at=now()
+             FROM projects_project p
+             WHERE t.id=$2 AND t.project_id=p.id AND p.company_id=$3 AND t.status<>$1
+             RETURNING t.id, t.revision",
             input.to.name(),
-            input.task
+            input.task,
+            company
         )
         .fetch_optional(&mut **tx)
         .await?;
         // Dropping a card where it already is changes nothing and publishes nothing.
-        let events = changed
-            .map(|id| Event {
-                kind: "task.moved",
-                subject: id,
-            })
-            .into_iter()
-            .collect();
+        let events = match changed {
+            Some(row) => vec![ActionEvent::task_v1(
+                "task.moved",
+                row.id,
+                company,
+                row.revision,
+            )?],
+            None => Vec::new(),
+        };
         Ok((input.to, events))
     }
 }
