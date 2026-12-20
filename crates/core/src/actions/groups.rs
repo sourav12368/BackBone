@@ -131,11 +131,21 @@ impl Action for SetMember {
         if access.scope != Scope::All {
             return Err(ActionError::Denied);
         }
+        let actor_company = sqlx::query_scalar!(
+            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+            access.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
         let known = sqlx::query!(
             r#"SELECT EXISTS(SELECT 1 FROM "group" WHERE id=$1) AS "group!",
-                      EXISTS(SELECT 1 FROM person WHERE id=$2 AND anonymized_at IS NULL) AS "person!""#,
+                      EXISTS(
+                          SELECT 1 FROM person WHERE id=$2 AND company_id=$3 AND anonymized_at IS NULL
+                      ) AS "person!""#,
             input.group,
-            input.person
+            input.person,
+            actor_company
         )
         .fetch_one(&mut **tx)
         .await?;
@@ -203,13 +213,22 @@ pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<GroupRow>, ActionError> {
     if access.scope != Scope::All {
         return Err(ActionError::Denied);
     }
+    let actor_company = sqlx::query_scalar!(
+        "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        access.actor
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::Denied)?;
     let groups = sqlx::query!(r#"SELECT id, name FROM "group" ORDER BY lower(name), id"#)
         .fetch_all(&mut *tx)
         .await?;
     let members = sqlx::query!(
         "SELECT m.group_id, p.id, p.name FROM group_member m
-         JOIN person p ON p.id=m.person_id WHERE p.anonymized_at IS NULL
-         ORDER BY lower(p.name), p.id"
+         JOIN person p ON p.id=m.person_id
+         WHERE p.company_id=$1 AND p.anonymized_at IS NULL
+         ORDER BY lower(p.name), p.id",
+        actor_company
     )
     .fetch_all(&mut *tx)
     .await?;

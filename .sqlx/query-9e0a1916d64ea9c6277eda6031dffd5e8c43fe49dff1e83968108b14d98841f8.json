@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT EXISTS(SELECT 1 FROM \"group\" WHERE id=$1) AS \"group!\",\n                      EXISTS(SELECT 1 FROM person WHERE id=$2 AND anonymized_at IS NULL) AS \"person!\"",
+  "query": "SELECT EXISTS(SELECT 1 FROM \"group\" WHERE id=$1) AS \"group!\",\n                      EXISTS(\n                          SELECT 1 FROM person WHERE id=$2 AND company_id=$3 AND anonymized_at IS NULL\n                      ) AS \"person!\"",
   "describe": {
     "columns": [
       {
@@ -19,6 +19,7 @@
     "parameters": {
       "Left": [
         "Uuid",
+        "Uuid",
         "Uuid"
       ]
     },
@@ -27,5 +28,5 @@
       null
     ]
   },
-  "hash": "59fb3ab07d488c5e104d970a80f33298ca574748cf50d0f522e4d2fbe2c434fb"
+  "hash": "9e0a1916d64ea9c6277eda6031dffd5e8c43fe49dff1e83968108b14d98841f8"
 }
