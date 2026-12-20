@@ -298,3 +298,78 @@ async fn the_calendar_respects_scope_and_rejects_a_bad_month(pool: PgPool) {
         Err(ActionError::Denied)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_second_company_neither_duplicates_nor_leaks_tasks(pool: PgPool) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Mine", vec![MATE]).await;
+    task(&pool, &OWNER_HASH, p, "Mine one", MATE, "2020-01-01").await;
+    task(&pool, &OWNER_HASH, p, "Mine two", MATE, "2099-01-01").await;
+    foreign_company(&pool).await;
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES (gen_random_uuid(),$1,$2,$1,'Theirs','2020-01-01')",
+    )
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let all = titles(&pool, &OWNER_HASH, TaskFilter::default()).await;
+    assert_eq!(all, vec!["Mine one", "Mine two"]);
+    let overdue = titles(
+        &pool,
+        &OWNER_HASH,
+        TaskFilter {
+            overdue: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(overdue, vec!["Mine one"]);
+    let explicit = titles(
+        &pool,
+        &OWNER_HASH,
+        TaskFilter {
+            project: Some(FOREIGN_PROJECT),
+            assignee: Some(FOREIGN),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(explicit.is_empty());
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_calendar_uses_one_company_even_for_an_empty_month(pool: PgPool) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Mine", vec![MATE]).await;
+    task(&pool, &OWNER_HASH, p, "Mine", MATE, "2027-01-15").await;
+    foreign_company(&pool).await;
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES (gen_random_uuid(),$1,$2,$1,'Theirs','2027-01-15')",
+    )
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let january = calendar(&ctx(&pool, &OWNER_HASH), "2027-01").await.unwrap();
+    assert_eq!(january.days.len(), 1);
+    assert_eq!(january.days[0].tasks.len(), 1);
+    assert_eq!(january.days[0].tasks[0].title, "Mine");
+    let empty = calendar(&ctx(&pool, &OWNER_HASH), "2031-05").await.unwrap();
+    assert!(empty.days.is_empty());
+    let own_today: String = sqlx::query_scalar(
+        "SELECT (now() AT TIME ZONE c.timezone)::date::text FROM company c
+         JOIN person p ON p.company_id=c.id WHERE p.id=$1",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(empty.today, own_today);
+}

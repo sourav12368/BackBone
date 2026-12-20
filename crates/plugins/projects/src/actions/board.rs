@@ -52,9 +52,14 @@ impl Action for Move {
         input: &MoveInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
+        let company = super::actor_company(access.actor, tx).await?;
+        // Lock the card in the caller's company only; another company's card is not found.
         let project = sqlx::query_scalar!(
-            "SELECT project_id FROM projects_task WHERE id=$1 FOR UPDATE",
-            input.task
+            "SELECT t.project_id FROM projects_task t
+             JOIN projects_project p ON p.id = t.project_id
+             WHERE t.id=$1 AND p.company_id=$2 FOR UPDATE OF t",
+            input.task,
+            company
         )
         .fetch_optional(&mut **tx)
         .await?

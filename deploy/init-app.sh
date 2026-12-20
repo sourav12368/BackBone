@@ -117,5 +117,47 @@ GRANT UPDATE (
     owner_id, review_due_on, follow_ups, updated_at
 ) ON breach_incident TO app;
 GRANT SELECT, INSERT ON breach_incident_revision TO app;
+
+-- Projects: each table is granted once it exists, because plugin migrations run before
+-- this script on install and update. The app never deletes projects, and the server
+-- sets created_at, so neither is granted. Members are replaced, so DELETE is allowed there.
+DO $$
+BEGIN
+    IF to_regclass('public.projects_project') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_project FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, name, starts_on, ends_on, created_at, updated_at) ON projects_project TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, name, starts_on, ends_on) ON projects_project TO app';
+        EXECUTE 'GRANT UPDATE (name, starts_on, ends_on, updated_at) ON projects_project TO app';
+    END IF;
+    IF to_regclass('public.projects_member') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_member FROM app';
+        EXECUTE 'GRANT SELECT (id, project_id, person_id, created_at) ON projects_member TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, project_id, person_id) ON projects_member TO app';
+        EXECUTE 'GRANT DELETE ON projects_member TO app';
+    END IF;
+    IF to_regclass('public.projects_task') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_task FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, project_id, assignee_id, title, due_on, status, created_at, updated_at) ON projects_task TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, project_id, assignee_id, title, due_on) ON projects_task TO app';
+        EXECUTE 'GRANT UPDATE (assignee_id, title, due_on, status, updated_at) ON projects_task TO app';
+    END IF;
+    IF to_regclass('public.projects_checklist_item') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_checklist_item FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, task_id, title, done_at, done_by, created_at, updated_at) ON projects_checklist_item TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, task_id, title) ON projects_checklist_item TO app';
+        EXECUTE 'GRANT UPDATE (done_at, done_by, updated_at) ON projects_checklist_item TO app';
+    END IF;
+    IF to_regclass('public.projects_comment') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_comment FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, task_id, body, created_at) ON projects_comment TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, task_id, body) ON projects_comment TO app';
+    END IF;
+    IF to_regclass('public.projects_time_log') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_time_log FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, task_id, person_id, worked_on, minutes, created_at) ON projects_time_log TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, task_id, person_id, worked_on, minutes) ON projects_time_log TO app';
+    END IF;
+END
+$$;
 SQL
 )

@@ -1,6 +1,6 @@
 //! Reads. Every query resolves the caller's scope first and filters in SQL.
 use crate::actions::board::Column;
-use backbone_core::actions::{ActionError, Ctx, Scope, authorize_read};
+use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
 use backbone_core::dates;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -47,15 +47,23 @@ fn status_name(column: Column) -> &'static str {
 /// `own` sees tasks on projects they belong to. `team` adds tasks on projects owned by,
 /// or assigned to, someone who shares a team with them. `all` sees every task.
 pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow>, ActionError> {
-    fetch(ctx, filter, LIMIT).await
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
+    let rows = fetch(&access, &mut tx, filter, LIMIT).await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
-async fn fetch(ctx: &Ctx<'_>, filter: TaskFilter, limit: i64) -> Result<Vec<TaskRow>, ActionError> {
+/// Runs inside the caller's authorising transaction, so every read sees one snapshot.
+async fn fetch(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    filter: TaskFilter,
+    limit: i64,
+) -> Result<Vec<TaskRow>, ActionError> {
     for day in [&filter.due_from, &filter.due_to].into_iter().flatten() {
         dates::parse(day).ok_or(ActionError::Invalid)?;
     }
-    let mut tx = ctx.pool.begin().await?;
-    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
     let scope = match access.scope {
         Scope::Own => "own",
         Scope::Team => "team",
@@ -65,8 +73,9 @@ async fn fetch(ctx: &Ctx<'_>, filter: TaskFilter, limit: i64) -> Result<Vec<Task
         r#"SELECT t.id, t.project_id, t.title, t.assignee_id, t.due_on::text AS "due_on!", t.status,
                   (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date) AS "overdue!"
            FROM projects_task t
-           JOIN projects_project p ON p.id = t.project_id
-           CROSS JOIN company c
+           JOIN person me ON me.id = $1
+           JOIN company c ON c.id = me.company_id
+           JOIN projects_project p ON p.id = t.project_id AND p.company_id = c.id
            WHERE ($2::uuid IS NULL OR t.project_id = $2)
              AND ($3::uuid IS NULL OR t.assignee_id = $3)
              AND ($4::text IS NULL OR t.status = $4)
@@ -90,9 +99,8 @@ async fn fetch(ctx: &Ctx<'_>, filter: TaskFilter, limit: i64) -> Result<Vec<Task
         filter.due_from,
         filter.due_to
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(rows
         .into_iter()
         .map(|r| TaskRow {
@@ -136,12 +144,18 @@ pub async fn calendar(ctx: &Ctx<'_>, month: &str) -> Result<Calendar, ActionErro
         due_to: Some(format!("{year:04}-{number:02}-{last_day}")),
         ..Default::default()
     };
-    let tasks = fetch(ctx, filter, 2000).await?;
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
+    let tasks = fetch(&access, &mut tx, filter, 2000).await?;
+    // The caller's own company decides "today", even in a month with no tasks.
     let today = sqlx::query_scalar!(
-        r#"SELECT (now() AT TIME ZONE timezone)::date::text AS "today!" FROM company"#
+        r#"SELECT (now() AT TIME ZONE c.timezone)::date::text AS "today!"
+           FROM person me JOIN company c ON c.id = me.company_id WHERE me.id = $1"#,
+        access.actor
     )
-    .fetch_one(ctx.pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     let mut days: Vec<CalendarDay> = Vec::new();
     for task in tasks {
         match days.last_mut() {

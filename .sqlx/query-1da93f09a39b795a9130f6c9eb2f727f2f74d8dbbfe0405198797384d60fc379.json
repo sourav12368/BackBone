@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT project_id FROM projects_task WHERE id=$1 FOR UPDATE",
+  "query": "SELECT t.project_id FROM projects_task t\n                 JOIN projects_project p ON p.id = t.project_id\n                 WHERE t.id=$1 AND p.company_id=$2 FOR UPDATE OF t",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "46fe90a0db8f6b6008d895603dfc794f48e09a6ad9b32ac37c093fbfbde23cc8"
+  "hash": "1da93f09a39b795a9130f6c9eb2f727f2f74d8dbbfe0405198797384d60fc379"
 }

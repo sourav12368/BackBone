@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (now() AT TIME ZONE c.timezone)::date::text AS \"today!\"\n           FROM person me JOIN company c ON c.id = me.company_id WHERE me.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "today!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "86215eb38ccc580113bbfb091f4cfc1321c29f575a784999374b5e2d6a9c512d"
+}

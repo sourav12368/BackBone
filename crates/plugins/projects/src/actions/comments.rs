@@ -1,5 +1,5 @@
 //! Task comments. The text is personal data, so it is never copied into the audit trail.
-use super::tasks::require_worker;
+use super::tasks::{require_worker, task_project};
 use super::*;
 
 const BODY_MAX: usize = 2000;
@@ -41,13 +41,8 @@ impl Action for Add {
         input: &CommentInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
-        let project = sqlx::query_scalar!(
-            "SELECT project_id FROM projects_task WHERE id=$1",
-            input.task
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ActionError::NotFound)?;
+        let company = super::actor_company(access.actor, tx).await?;
+        let project = task_project(input.task, company, tx).await?;
         require_worker(access, project, tx).await?;
         Ok(access.scope)
     }

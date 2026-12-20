@@ -141,3 +141,28 @@ async fn unknown_task_bad_text_and_a_switched_off_plugin_are_refused(pool: PgPoo
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_comments_on_a_task_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES ('00000000-0000-0000-0000-0000000000f1',$1,$2,$1,'Theirs','2027-01-15')",
+    )
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Add>(
+            &ctx(&pool, &OWNER_HASH),
+            comment(Uuid::from_u128(0xf1), "Hello")
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+}
