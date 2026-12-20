@@ -87,3 +87,58 @@ async fn nobody_without_view_sees_a_screen_and_an_unknown_path_is_not_found(pool
         Err(ActionError::NotFound)
     );
 }
+
+#[test]
+fn months_step_across_year_ends() {
+    assert_eq!(step("2026-12", 1).as_deref(), Some("2027-01"));
+    assert_eq!(step("2027-01", -1).as_deref(), Some("2026-12"));
+    assert_eq!(step("2027-06", 1).as_deref(), Some("2027-07"));
+    assert_eq!(step("nope", 1), None);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_calendar_screen_groups_days_marks_today_and_links_the_neighbouring_months(
+    pool: PgPool,
+) {
+    fixture(&pool, "own").await;
+    view_grant(&pool, OWNER).await;
+    one_task(&pool, "2027-01-15").await;
+    let january = screen(&ctx(&pool, &OWNER_HASH), "calendar/2027-01")
+        .await
+        .unwrap();
+    assert_eq!(january.title, "projects-calendar-title");
+    assert!(
+        january
+            .blocks
+            .contains(&Block::Section(Cell::Text("2027-01-15".into())))
+    );
+    assert!(january.blocks.contains(&Block::Link {
+        label: "projects-calendar-previous",
+        to: "calendar/2026-12".into()
+    }));
+    assert!(january.blocks.contains(&Block::Link {
+        label: "projects-calendar-next",
+        to: "calendar/2027-02".into()
+    }));
+    let empty = screen(&ctx(&pool, &OWNER_HASH), "calendar/2031-05")
+        .await
+        .unwrap();
+    assert!(
+        empty
+            .blocks
+            .contains(&Block::Text("projects-calendar-empty"))
+    );
+    // The bare path is the company's current month, with today's date available to mark.
+    assert!(screen(&ctx(&pool, &OWNER_HASH), "calendar").await.is_ok());
+    for bad in ["calendar/2031-13", "calendar/x", "calendar/2031-3"] {
+        assert_eq!(
+            screen(&ctx(&pool, &OWNER_HASH), bad).await,
+            Err(ActionError::Invalid),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        screen(&ctx(&pool, &OUTSIDER_HASH), "calendar/2027-01").await,
+        Err(ActionError::Denied)
+    );
+}

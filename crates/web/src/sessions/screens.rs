@@ -1947,7 +1947,7 @@ fn document(
         },
         Page::Signed(..)=>().into_any(),
         Page::Plugin(_)=>shell::empty_state(t("plugin-empty-title"),t("plugin-empty-text")).into_any(),
-        Page::PluginScreen(_, screen)=>{
+        Page::PluginScreen(plugin_id, screen)=>{
             let cell=|cell:&backbone_core::screens::Cell|match cell{
                 backbone_core::screens::Cell::Label(key)=>t(key),
                 backbone_core::screens::Cell::Text(text)=>text.clone(),
@@ -1955,6 +1955,15 @@ fn document(
             let blocks=screen.blocks.iter().map(|block|match block{
                 backbone_core::screens::Block::Heading(key)=>view!{<h2 class="text-lg font-semibold">{t(key)}</h2>}.into_any(),
                 backbone_core::screens::Block::Text(key)=>view!{<p class="text-base-content/80">{t(key)}</p>}.into_any(),
+                backbone_core::screens::Block::Section(heading)=>view!{<h2 class="text-lg font-semibold">{cell(heading)}</h2>}.into_any(),
+                backbone_core::screens::Block::Link{label,to}=>{
+                    let safe=to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'));
+                    if safe&&!to.contains("//"){
+                        view!{<a class="link link-primary" href=format!("/app/{plugin_id}/{to}")>{t(label)}</a>}.into_any()
+                    }else{
+                        ().into_any()
+                    }
+                },
                 backbone_core::screens::Block::Table{head,rows,empty}=>{
                     if rows.is_empty(){
                         shell::empty_state(t(empty),String::new()).into_any()
@@ -5992,6 +6001,17 @@ async fn every_screen_renders_with_every_label_present() {
                 blocks: vec![
                     backbone_core::screens::Block::Heading("projects-tasks-title"),
                     backbone_core::screens::Block::Text("projects-tasks-intro"),
+                    backbone_core::screens::Block::Section(backbone_core::screens::Cell::Text(
+                        "2027-01-15".to_owned(),
+                    )),
+                    backbone_core::screens::Block::Link {
+                        label: "projects-calendar-next",
+                        to: "calendar/2027-02".to_owned(),
+                    },
+                    backbone_core::screens::Block::Text("projects-calendar-today"),
+                    backbone_core::screens::Block::Text("projects-calendar-empty"),
+                    backbone_core::screens::Block::Text("projects-calendar-previous"),
+                    backbone_core::screens::Block::Text("projects-calendar-title"),
                     backbone_core::screens::Block::Table {
                         head: vec!["projects-col-task", "projects-col-overdue"],
                         rows: vec![vec![
