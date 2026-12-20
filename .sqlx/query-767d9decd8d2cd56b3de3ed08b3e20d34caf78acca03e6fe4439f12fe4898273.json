@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO role_deny (id,created_by,role_id,capability)\n                VALUES ($1,$2,$3,$4) ON CONFLICT (role_id,capability) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "767d9decd8d2cd56b3de3ed08b3e20d34caf78acca03e6fe4439f12fe4898273"
+}

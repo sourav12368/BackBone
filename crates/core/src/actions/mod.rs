@@ -14,6 +14,7 @@ pub mod plugins;
 pub mod processing;
 pub mod reset;
 pub mod retention;
+pub mod role_plugins;
 pub mod roles;
 pub mod sessions;
 pub mod view_as;

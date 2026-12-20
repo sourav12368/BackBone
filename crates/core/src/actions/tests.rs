@@ -2481,6 +2481,261 @@ fn only_dispatch_writes_audit_entries() {
     );
 }
 
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_switches_are_enforced_warned_and_audited(pool: PgPool) {
+    use plugins::menu;
+    use role_plugins::{RolePlugin, RoleSwitch, SetForRole, for_role, preview};
+    let admin = fixture(&pool).await;
+    sqlx::raw_sql(
+        "UPDATE role SET superadmin=true;
+        INSERT INTO role (id,created_by,name) SELECT gen_random_uuid(),created_by,'Staff' FROM company;
+        INSERT INTO person_role (id,created_by,person_id,role_id)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+        '00000000-0000-0000-0000-000000000002',id FROM role WHERE name='Staff';
+        INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',r.id,c,'all'
+        FROM role r, unnest(ARRAY['my_work.view','leads.view']) c WHERE r.name='Staff';
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',p,true
+        FROM unnest(ARRAY['my_work','leads']) p;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name='Staff'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let owner_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE superadmin")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let staff = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let set = |plugin: &str, available, acknowledged| {
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: plugin.to_owned(),
+                available,
+                acknowledged,
+            },
+        )
+    };
+    assert_eq!(menu(&staff).await.unwrap(), ["leads", "my_work"]);
+
+    // Only the owner role may change switches.
+    assert_eq!(
+        run::<SetForRole>(
+            &staff,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: false,
+            }
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(for_role(&staff, staff_role).await, Err(ActionError::Denied));
+
+    // Restricting a plugin removes it for that role on the server, not just in the menu.
+    set("leads", false, false).await.unwrap();
+    assert_eq!(menu(&staff).await.unwrap(), ["my_work"]);
+    assert!(plugins::route(&staff, "leads").await.is_err());
+    assert_eq!(menu(&admin).await.unwrap(), ["leads", "my_work"]);
+    assert_eq!(
+        for_role(&admin, staff_role)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.plugin == "leads" || p.plugin == "my_work")
+            .collect::<Vec<_>>(),
+        [
+            RolePlugin {
+                plugin: "leads".into(),
+                available: false
+            },
+            RolePlugin {
+                plugin: "my_work".into(),
+                available: true
+            }
+        ]
+    );
+    // Repeating a change is harmless.
+    set("leads", false, false).await.unwrap();
+
+    // Restoring leads while its prerequisite is restricted warns first.
+    set("my_work", false, true).await.unwrap();
+    assert_eq!(
+        preview(&admin, staff_role, "leads", true).await.unwrap(),
+        ["my_work"]
+    );
+    assert_eq!(
+        set("leads", true, false).await,
+        Err(ActionError::Dependencies(vec!["my_work".into()]))
+    );
+    assert_eq!(menu(&staff).await.unwrap(), Vec::<&str>::new());
+    set("my_work", true, false).await.unwrap();
+    set("leads", true, false).await.unwrap();
+
+    // Restricting a prerequisite warns about the plugins that need it.
+    assert_eq!(
+        preview(&admin, staff_role, "my_work", false).await.unwrap(),
+        ["leads"]
+    );
+    assert_eq!(
+        set("my_work", false, false).await,
+        Err(ActionError::Dependencies(vec!["leads".into()]))
+    );
+    assert_eq!(menu(&staff).await.unwrap(), ["leads", "my_work"]);
+
+    // Bad input changes nothing.
+    assert_eq!(set("core", false, true).await, Err(ActionError::Invalid));
+    assert_eq!(set("nope", false, true).await, Err(ActionError::Invalid));
+    assert_eq!(
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: owner_role,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            }
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: Uuid::now_v7(),
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            }
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.plugin_role_set'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 5);
+}
+
+/// Run the deployed grant script's GRANT and REVOKE statements, then connect as `app`.
+async fn deployed_app_pool(pool: &PgPool) -> PgPool {
+    use sqlx::postgres::PgPoolOptions;
+    let script = include_str!("../../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    let statements: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--") && !l.starts_with('\\'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for statement in statements.split(';') {
+        let statement = statement.trim();
+        if statement.starts_with("GRANT") || statement.starts_with("REVOKE") {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_switches_work_as_the_deployed_app_role(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    let admin = fixture(&pool).await;
+    sqlx::raw_sql(
+        "UPDATE role SET superadmin=true;
+        INSERT INTO role (id,created_by,name) SELECT gen_random_uuid(),created_by,'Staff' FROM company;
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',p,true
+        FROM unnest(ARRAY['my_work','leads']) p;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name='Staff'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let app = deployed_app_pool(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let set = |available| {
+        run::<SetForRole>(
+            &ctx,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: "leads".into(),
+                available,
+                acknowledged: false,
+            },
+        )
+    };
+    let denies = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM role_deny WHERE role_id=$1 AND capability='leads.view'",
+        )
+        .bind(staff_role)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    set(false).await.unwrap();
+    assert_eq!(denies().await, 1);
+    // Repeating is a no-op that still succeeds under the app grants.
+    set(false).await.unwrap();
+    assert_eq!(denies().await, 1);
+    set(true).await.unwrap();
+    assert_eq!(denies().await, 0);
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='plugin.role_changed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.plugin_role_set'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((events, audits), (3, 3));
+}
+
 fn invite(name: &str, email: &str) -> people::InviteInput {
     people::InviteInput {
         name: name.to_owned(),
