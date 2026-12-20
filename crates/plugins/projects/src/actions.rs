@@ -72,9 +72,7 @@ impl Action for Save {
         let company = actor_company(access.actor, tx).await?;
         if let Some(id) = input.id {
             let owner = sqlx::query_scalar!(
-                "SELECT p.owner_id FROM projects_project p
-                 JOIN person o ON o.id = p.owner_id
-                 WHERE p.id=$1 AND o.company_id=$2 FOR UPDATE OF p",
+                "SELECT owner_id FROM projects_project WHERE id=$1 AND company_id=$2 FOR UPDATE",
                 id,
                 company
             )
@@ -109,11 +107,13 @@ impl Action for Save {
         input: ProjectInput,
         tx: &mut Tx<'_>,
     ) -> Result<(Uuid, Vec<Event>), ActionError> {
+        let company = actor_company(access.actor, tx).await?;
         let name = input.name.trim();
         let id = input.id.unwrap_or_else(Uuid::now_v7);
         let clash = sqlx::query_scalar!(
             r#"SELECT EXISTS(SELECT 1 FROM projects_project
-               WHERE lower(name)=lower($1) AND id<>$2) AS "e!""#,
+               WHERE company_id=$1 AND lower(name)=lower($2) AND id<>$3) AS "e!""#,
+            company,
             name,
             id
         )
@@ -135,10 +135,11 @@ impl Action for Save {
             .await?
         } else {
             sqlx::query!(
-                "INSERT INTO projects_project (id, created_by, owner_id, name, starts_on, ends_on)
-                 VALUES ($1,$2,$2,$3,$4::text::date,$5::text::date)",
+                "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on, ends_on)
+                 VALUES ($1,$2,$3,$2,$4,$5::text::date,$6::text::date)",
                 id,
                 access.actor,
+                company,
                 name,
                 input.starts_on,
                 input.ends_on

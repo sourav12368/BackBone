@@ -204,3 +204,31 @@ async fn scope_all_never_reaches_a_task_of_another_company(pool: PgPool) {
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_ticks_an_item_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES ('00000000-0000-0000-0000-0000000000f1','00000000-0000-0000-0000-000000000021',
+                 '00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000021','Theirs','2027-01-15');
+         INSERT INTO projects_checklist_item (id,created_by,task_id,title)
+         VALUES ('00000000-0000-0000-0000-0000000000f2','00000000-0000-0000-0000-000000000021',
+                 '00000000-0000-0000-0000-0000000000f1','Their item');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Complete>(
+            &ctx(&pool, &OWNER_HASH),
+            CompleteInput { item: Uuid::from_u128(0xf2), done: true }
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+    assert_eq!(done(&pool, Uuid::from_u128(0xf2)).await, None);
+}

@@ -239,3 +239,55 @@ async fn scope_all_never_reaches_a_task_on_a_project_of_another_company(pool: Pg
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_deactivated_member_cannot_be_given_a_task(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let p = crew_project(&pool).await;
+    sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
+        .bind(MATE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<TaskSave>(
+            &ctx(&pool, &OWNER_HASH),
+            task(p, "Late", MATE, "2027-01-15")
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(counts(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_locks_or_edits_a_task_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES ('00000000-0000-0000-0000-0000000000f1',$1,$2,$1,'Theirs','2027-01-15')",
+    )
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let p = crew_project(&pool).await;
+    let before = counts(&pool).await;
+    let mut edit = task(p, "Mine now", MATE, "2027-01-20");
+    edit.id = Some(Uuid::from_u128(0xf1));
+    assert_eq!(
+        run::<TaskSave>(&ctx(&pool, &OWNER_HASH), edit).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+    let title: String = sqlx::query_scalar(
+        "SELECT title FROM projects_task WHERE id='00000000-0000-0000-0000-0000000000f1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(title, "Theirs");
+}

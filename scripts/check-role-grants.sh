@@ -186,8 +186,8 @@ verify_role_deny_grants() {
 
 verify_projects_grants() {
     local project_id="00000000-0000-4000-8000-000000000031" member_id="00000000-0000-4000-8000-000000000032"
-    run_app_sql "INSERT INTO projects_project (id, created_by, owner_id, name, starts_on)
-                 VALUES ('$project_id', '$person_id', '$person_id', 'Spring launch', '2027-01-04');" >/dev/null
+    run_app_sql "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on)
+                 VALUES ('$project_id', '$person_id', '$company_id', '$person_id', 'Spring launch', '2027-01-04');" >/dev/null
     run_app_sql "INSERT INTO projects_member (id, created_by, project_id, person_id)
                  VALUES ('$member_id', '$person_id', '$project_id', '$person_id');" >/dev/null
     run_app_sql "UPDATE projects_project SET name = 'Spring launch 2', ends_on = '2027-03-31', updated_at = now()
@@ -198,7 +198,7 @@ verify_projects_grants() {
     expect_app_denied "project TRUNCATE" "TRUNCATE projects_project;"
     expect_app_denied "project UPDATE owner" "UPDATE projects_project SET owner_id = owner_id WHERE id = '$project_id';"
     expect_app_denied "project INSERT created_at" \
-        "INSERT INTO projects_project (id, created_by, owner_id, name, created_at) VALUES (gen_random_uuid(), '$person_id', '$person_id', 'x', now());"
+        "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, created_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'x', now());"
     expect_app_denied "member UPDATE" "UPDATE projects_member SET person_id = person_id;"
     expect_app_denied "member TRUNCATE" "TRUNCATE projects_member;"
     local task_id="00000000-0000-4000-8000-000000000033"

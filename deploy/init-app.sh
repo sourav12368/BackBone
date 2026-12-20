@@ -125,8 +125,8 @@ DO $$
 BEGIN
     IF to_regclass('public.projects_project') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON projects_project FROM app';
-        EXECUTE 'GRANT SELECT (id, created_by, owner_id, name, starts_on, ends_on, created_at, updated_at) ON projects_project TO app';
-        EXECUTE 'GRANT INSERT (id, created_by, owner_id, name, starts_on, ends_on) ON projects_project TO app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, name, starts_on, ends_on, created_at, updated_at) ON projects_project TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, name, starts_on, ends_on) ON projects_project TO app';
         EXECUTE 'GRANT UPDATE (name, starts_on, ends_on, updated_at) ON projects_project TO app';
     END IF;
     IF to_regclass('public.projects_member') IS NOT NULL THEN

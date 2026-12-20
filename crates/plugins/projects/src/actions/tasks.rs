@@ -45,16 +45,15 @@ async fn is_member(project: Uuid, person: Uuid, tx: &mut Tx<'_>) -> Result<bool,
 }
 
 /// Who may work on a project's tasks: its members, and anyone whose scope covers its owner.
+/// The project must belong to the caller's company; the company is returned for further lookups.
 pub(super) async fn require_worker(
     access: &Access,
     project: Uuid,
     tx: &mut Tx<'_>,
-) -> Result<(), ActionError> {
+) -> Result<Uuid, ActionError> {
     let company = super::actor_company(access.actor, tx).await?;
     let owner = sqlx::query_scalar!(
-        "SELECT p.owner_id FROM projects_project p
-         JOIN person o ON o.id = p.owner_id
-         WHERE p.id=$1 AND o.company_id=$2 FOR SHARE OF p",
+        "SELECT owner_id FROM projects_project WHERE id=$1 AND company_id=$2 FOR SHARE",
         project,
         company
     )
@@ -62,10 +61,28 @@ pub(super) async fn require_worker(
     .await?
     .ok_or(ActionError::NotFound)?;
     if is_member(project, access.actor, tx).await? || access.covers(owner, tx).await? {
-        Ok(())
+        Ok(company)
     } else {
         Err(ActionError::Denied)
     }
+}
+
+/// The project a task belongs to, if it is in the given company. Shares the row lock.
+pub(super) async fn task_project(
+    task: Uuid,
+    company: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<Uuid, ActionError> {
+    sqlx::query_scalar!(
+        "SELECT t.project_id FROM projects_task t
+         JOIN projects_project p ON p.id = t.project_id
+         WHERE t.id=$1 AND p.company_id=$2 FOR SHARE OF t",
+        task,
+        company
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)
 }
 
 pub struct TaskSave;
@@ -83,11 +100,14 @@ impl Action for TaskSave {
         input: &TaskInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
-        require_worker(access, input.project, tx).await?;
+        let company = require_worker(access, input.project, tx).await?;
         if let Some(id) = input.id {
             let project = sqlx::query_scalar!(
-                "SELECT project_id FROM projects_task WHERE id=$1 FOR UPDATE",
-                id
+                "SELECT t.project_id FROM projects_task t
+                 JOIN projects_project p ON p.id = t.project_id
+                 WHERE t.id=$1 AND p.company_id=$2 FOR UPDATE OF t",
+                id,
+                company
             )
             .fetch_optional(&mut **tx)
             .await?
@@ -96,7 +116,16 @@ impl Action for TaskSave {
                 return Err(ActionError::Invalid);
             }
         }
-        if !is_member(input.project, input.assignee, tx).await? {
+        // A membership row outlives a person's deactivation, so check the person too.
+        let active = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM person
+               WHERE id=$1 AND company_id=$2 AND status='active' AND anonymized_at IS NULL) AS "e!""#,
+            input.assignee,
+            company
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !active || !is_member(input.project, input.assignee, tx).await? {
             return Err(ActionError::Invalid);
         }
         if !access.covers(input.assignee, tx).await? {
