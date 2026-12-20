@@ -396,6 +396,7 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         get("/gdpr/export", None),
         get("/gdpr/processing-register.csv", None),
         get("/gdpr/breach-register.csv", None),
+        get("/gdpr/dpia-register.csv", None),
     ];
     for call in calls {
         let path = call.path.to_owned();
@@ -3871,9 +3872,11 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         "GDPR tools",
         r#"href="/gdpr/processing-register.csv""#,
         r#"href="/gdpr/breach-register.csv""#,
+        r#"href="/gdpr/dpia-register.csv""#,
         r#"href="/admin/gdpr/retention""#,
         r#"href="/admin/people""#,
         r#"href="/gdpr/consent""#,
+        "No impact assessments recorded yet.",
         "8 processing activities recorded.",
         "No breaches recorded yet.",
         "8 data types configured (0 in force).",
@@ -3883,7 +3886,6 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         assert!(tools_html.contains(needle), "missing {needle}");
     }
     assert!(!tools_html.contains("breach-register.pdf"));
-    assert!(!tools_html.to_lowercase().contains("dpia"));
 
     let (ret_status, ret_html) =
         body_text(&router, "/admin/gdpr/retention", Some(&owner_cookie)).await;
@@ -3924,6 +3926,9 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     )
     .await;
     assert_eq!(breach_csv_status, StatusCode::OK);
+    let (dpia_csv_status, _) =
+        send(&router, get("/gdpr/dpia-register.csv", Some(&owner_cookie))).await;
+    assert_eq!(dpia_csv_status, StatusCode::OK);
 
     // Populate a retention change, a breach, a held non-owner person and owner consent.
     retention::save(
@@ -4131,6 +4136,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
             assert_eq!(status, StatusCode::FORBIDDEN, "{label} {path}");
             assert!(!html.contains("/gdpr/processing-register.csv"));
             assert!(!html.contains("/gdpr/breach-register.csv"));
+            assert!(!html.contains("/gdpr/dpia-register.csv"));
             assert!(!html.contains("/admin/gdpr/retention"));
             assert!(!html.contains("non-owner staff accounts"));
         }
@@ -4142,6 +4148,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     let so_main = &so_html[so_html.find("<main").unwrap()..so_html.find("</main>").unwrap()];
     assert!(so_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(so_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(so_main.contains(r#"href="/gdpr/dpia-register.csv""#));
     assert!(so_main.contains(r#"href="/admin/gdpr/retention""#));
     assert!(so_main.contains(r#"href="/gdpr/consent""#));
     assert!(!so_main.contains(r#"href="/admin/people""#));
@@ -4162,11 +4169,13 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     assert!(po_main.contains(r#"href="/gdpr/consent""#));
     assert!(!po_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(!po_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!po_main.contains(r#"href="/gdpr/dpia-register.csv""#));
     assert!(!po_main.contains(r#"href="/admin/gdpr/retention""#));
     for path in [
         "/admin/gdpr/retention",
         "/gdpr/processing-register.csv",
         "/gdpr/breach-register.csv",
+        "/gdpr/dpia-register.csv",
     ] {
         let (st, _) = body_text(&router, path, Some(&people_only_cookie)).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "people-only {path}");
