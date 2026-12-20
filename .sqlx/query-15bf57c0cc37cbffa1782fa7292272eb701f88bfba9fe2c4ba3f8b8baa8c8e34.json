@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id\n                   FROM \"group\" g\n                   JOIN person creator ON creator.id = g.created_by\n                   WHERE g.id = $1 AND creator.company_id = $2\n                   FOR UPDATE OF g",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "\"group\"",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "15bf57c0cc37cbffa1782fa7292272eb701f88bfba9fe2c4ba3f8b8baa8c8e34"
+}

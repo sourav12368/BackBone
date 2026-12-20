@@ -5211,6 +5211,24 @@ async fn groups_scope_membership_and_member_list_to_actor_company(pool: PgPool) 
     fixture(&pool).await;
     grant_roles(&pool).await;
     let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let foreign_group: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "group" (id,created_by,name)
+           VALUES (gen_random_uuid(),$1,'Foreign Ops') RETURNING id"#,
+    )
+    .bind(foreign)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO group_member (id,created_by,group_id,person_id)
+         VALUES (gen_random_uuid(),$1,$2,$1)",
+    )
+    .bind(foreign)
+    .bind(foreign_group)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let app = as_app(&pool).await;
     let app_ctx = Ctx {
         pool: &app,
@@ -5236,21 +5254,51 @@ async fn groups_scope_membership_and_member_list_to_actor_company(pool: PgPool) 
             .fetch_one(&pool)
             .await
             .unwrap();
+    let before_foreign_name: String = sqlx::query_scalar(r#"SELECT name FROM "group" WHERE id=$1"#)
+        .bind(foreign_group)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
 
-    // Foreign targets are refused for both add and remove without writes, events, or audits.
-    for member in [true, false] {
-        assert_eq!(
-            run::<groups::SetMember>(
-                &app_ctx,
-                groups::MemberInput {
-                    group: ops,
-                    person: foreign,
-                    member,
-                },
-            )
-            .await,
-            Err(ActionError::NotFound)
-        );
+    // Foreign group edits are refused without writes, events, or audits.
+    assert_eq!(
+        run::<groups::Save>(
+            &app_ctx,
+            groups::GroupInput {
+                id: Some(foreign_group),
+                name: "Hijacked Ops".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    let after_foreign_name: String = sqlx::query_scalar(r#"SELECT name FROM "group" WHERE id=$1"#)
+        .bind(foreign_group)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after_foreign_name, before_foreign_name);
+
+    // Foreign person targets and foreign group targets are refused for both add and remove.
+    for (group, person) in [
+        (ops, foreign),
+        (foreign_group, TARGET),
+        (foreign_group, foreign),
+    ] {
+        for member in [true, false] {
+            assert_eq!(
+                run::<groups::SetMember>(
+                    &app_ctx,
+                    groups::MemberInput {
+                        group,
+                        person,
+                        member,
+                    },
+                )
+                .await,
+                Err(ActionError::NotFound)
+            );
+        }
     }
     assert_eq!(counts(&pool).await, before_counts);
     let after_members: i64 =
@@ -5261,7 +5309,7 @@ async fn groups_scope_membership_and_member_list_to_actor_company(pool: PgPool) 
             .unwrap();
     assert_eq!(after_members, before_members);
 
-    // Same-company membership succeeds and list excludes foreign members while keeping the group.
+    // Same-company membership succeeds and list/board exclude foreign groups and foreign people.
     run::<groups::SetMember>(
         &app_ctx,
         groups::MemberInput {
@@ -5274,8 +5322,25 @@ async fn groups_scope_membership_and_member_list_to_actor_company(pool: PgPool) 
     .unwrap();
     let rows = groups::list(&app_ctx).await.unwrap();
     assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ops);
     let member_ids: Vec<Uuid> = rows[0].members.iter().map(|m| m.id).collect();
     assert_eq!(member_ids, vec![TARGET]);
+
+    let board = groups::board(&app_ctx).await.unwrap();
+    assert_eq!(board.groups, rows);
+    assert!(!board.groups.iter().any(|g| g.id == foreign_group));
+    assert!(!board.people.iter().any(|p| p.id == foreign));
+    assert!(board.people.iter().any(|p| p.id == TARGET));
+
+    run::<groups::Save>(
+        &app_ctx,
+        groups::GroupInput {
+            id: Some(ops),
+            name: "Operations".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
 
     run::<groups::SetMember>(
         &app_ctx,
@@ -5288,6 +5353,7 @@ async fn groups_scope_membership_and_member_list_to_actor_company(pool: PgPool) 
     .await
     .unwrap();
     let rows = groups::list(&app_ctx).await.unwrap();
+    assert_eq!(rows[0].name, "Operations");
     assert!(rows[0].members.is_empty());
 }
 

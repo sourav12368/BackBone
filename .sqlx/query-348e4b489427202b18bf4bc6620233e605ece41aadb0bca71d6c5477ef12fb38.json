@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name FROM \"group\" ORDER BY lower(name), id",
+  "query": "SELECT g.id, g.name\n           FROM \"group\" g\n           JOIN person creator ON creator.id=g.created_by\n           WHERE creator.company_id=$1\n           ORDER BY lower(g.name), g.id",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,14 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "bd9ea9bd0e77fdbcd52ff4f437c1315ae33fd8229950a80eb45d40b5591048cf"
+  "hash": "348e4b489427202b18bf4bc6620233e605ece41aadb0bca71d6c5477ef12fb38"
 }

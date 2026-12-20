@@ -6,6 +6,7 @@ use backbone_core::{
         activity::{self, ActivityAction, ActivityEntry, ActivityPage, ActivityQuery, ActorRef},
         brand::{BrandUpdate, LogoUpdate},
         erase::EraseInput,
+        groups::{self, GroupInput, GroupPerson, GroupRow, GroupsBoard, MemberInput},
         people::{self, InviteInput, PersonRow},
         role_plugins::{self, RoleChoice, RolePluginStatus, RoleSwitch},
         roles::{
@@ -115,6 +116,21 @@ impl RoleEditorForm {
     }
 }
 
+#[derive(Clone, Default, Debug)]
+struct GroupEditorForm {
+    id: Option<Uuid>,
+    name: String,
+}
+
+impl GroupEditorForm {
+    fn from_row(row: &GroupRow) -> Self {
+        Self {
+            id: Some(row.id),
+            name: row.name.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Page {
     Login(Option<&'static str>),
@@ -131,6 +147,12 @@ enum Page {
         roles: Vec<RoleCard>,
         people: Vec<RoleMember>,
         editor: RoleEditorForm,
+        notice: Option<(&'static str, bool)>,
+    },
+    Groups {
+        groups: Vec<GroupRow>,
+        people: Vec<GroupPerson>,
+        editor: GroupEditorForm,
         notice: Option<(&'static str, bool)>,
     },
     Plugins {
@@ -408,6 +430,7 @@ fn document(
         Page::Brand(..) => t("admin-brand"),
         Page::People { .. } => t("admin-people"),
         Page::Roles { .. } => t("admin-roles"),
+        Page::Groups { .. } => t("admin-groups"),
         Page::Plugins { .. } => t("admin-plugins"),
         Page::Activity { .. } => t("admin-activity"),
         Page::Consent(..) => t("consent-title"),
@@ -418,6 +441,7 @@ fn document(
         Page::Brand(..) => "/admin/brand".to_owned(),
         Page::People { .. } => "/admin/people".to_owned(),
         Page::Roles { .. } => "/admin/roles".to_owned(),
+        Page::Groups { .. } => "/admin/groups".to_owned(),
         Page::Plugins { .. } => "/admin/plugins".to_owned(),
         Page::Activity { .. } => "/admin/activity".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
@@ -962,6 +986,191 @@ fn document(
                 <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
                     <h2 class="text-xl font-semibold">{t("roles-assign-title")}</h2>
                     {assign_body}
+                </section>
+            }
+            .into_any()
+        },
+        Page::Groups {
+            groups,
+            people,
+            editor,
+            notice,
+        } => {
+            let cards = if groups.is_empty() {
+                shell::empty_state(t("groups-empty-title"), t("groups-empty-text")).into_any()
+            } else {
+                let items = groups
+                    .iter()
+                    .map(|group| {
+                        let count = group.members.len().to_string();
+                        let members_badge = kit
+                            .text_with("groups-card-members", &[("count", &count)])
+                            .unwrap_or_else(|_| {
+                                debug_assert!(false, "missing label: groups-card-members");
+                                count
+                            });
+                        let is_editing = editor.id == Some(group.id);
+                        let member_list = if group.members.is_empty() {
+                            view! {
+                                <p class="text-sm text-base-content/80">{t("groups-card-members-none")}</p>
+                            }
+                            .into_any()
+                        } else {
+                            let rows = group
+                                .members
+                                .iter()
+                                .map(|member| {
+                                    let status = person_status_label(kit, &member.status);
+                                    let label = format!("{} ({status})", member.name);
+                                    let aria = kit
+                                        .text_with(
+                                            "groups-remove-member-label",
+                                            &[("person", &member.name), ("group", &group.name)],
+                                        )
+                                        .unwrap_or_else(|_| {
+                                            debug_assert!(
+                                                false,
+                                                "missing label: groups-remove-member-label"
+                                            );
+                                            t("groups-remove-member")
+                                        });
+                                    view! {
+                                        <li class="flex flex-wrap items-center justify-between gap-2 rounded-box border border-base-300 bg-base-200 px-3 py-2 text-sm">
+                                            <span class="min-w-0 wrap-anywhere">{label}</span>
+                                            <form method="post" action="/admin/groups/member" class="shrink-0">
+                                                <input type="hidden" name="group" value=group.id.to_string()/>
+                                                <input type="hidden" name="person" value=member.id.to_string()/>
+                                                <input type="hidden" name="member" value="false"/>
+                                                <button class="btn btn-outline btn-xs min-h-8" type="submit" aria-label=aria>
+                                                    {t("groups-remove-member")}
+                                                </button>
+                                            </form>
+                                        </li>
+                                    }
+                                })
+                                .collect_view();
+                            view! { <ul class="grid min-w-0 gap-2">{rows}</ul> }.into_any()
+                        };
+                        let edit_href = format!("/admin/groups?group={}", group.id);
+                        view! {
+                            <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <h3 class="text-lg font-semibold wrap-anywhere">{group.name.clone()}</h3>
+                                    <span class="badge badge-outline h-auto max-w-full whitespace-normal py-1">{members_badge}</span>
+                                    {is_editing.then(|| view! {
+                                        <span class="badge badge-primary h-auto max-w-full whitespace-normal py-1">{t("groups-editing-badge")}</span>
+                                    })}
+                                </div>
+                                <div class="grid min-w-0 gap-2">
+                                    <p class="text-sm font-semibold">{t("groups-card-members-label")}</p>
+                                    {member_list}
+                                </div>
+                                <div class="flex flex-wrap gap-2">
+                                    <a class="btn btn-outline btn-sm w-full sm:w-auto" href=edit_href>
+                                        {t("groups-edit-button")}
+                                    </a>
+                                </div>
+                            </li>
+                        }
+                    })
+                    .collect_view();
+                view! { <ul class="grid min-w-0 gap-4">{items}</ul> }.into_any()
+            };
+
+            let editor_title = match editor.id {
+                Some(_) => kit
+                    .text_with("groups-edit-title", &[("name", &editor.name)])
+                    .unwrap_or_else(|_| {
+                        debug_assert!(false, "missing label: groups-edit-title");
+                        editor.name.clone()
+                    }),
+                None => t("groups-create-title"),
+            };
+            let editor_id_value = editor.id.map(|id| id.to_string()).unwrap_or_default();
+
+            let member_body = if groups.is_empty() {
+                view! {
+                    <p class="text-sm text-base-content/80">{t("groups-member-no-groups")}</p>
+                }
+                .into_any()
+            } else if people.is_empty() {
+                view! {
+                    <p class="text-sm text-base-content/80">{t("groups-member-no-people")}</p>
+                }
+                .into_any()
+            } else {
+                let person_options = people
+                    .iter()
+                    .map(|person| {
+                        let status = person_status_label(kit, &person.status);
+                        let label = format!("{} ({status})", person.name);
+                        view! {
+                            <option value=person.id.to_string()>{label}</option>
+                        }
+                    })
+                    .collect_view();
+                let group_options = groups
+                    .iter()
+                    .map(|group| {
+                        view! {
+                            <option value=group.id.to_string() selected=editor.id == Some(group.id)>
+                                {group.name.clone()}
+                            </option>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <form method="post" action="/admin/groups/member" class="grid min-w-0 gap-4">
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("groups-member-person")}
+                            <select name="person" class="select w-full min-w-0" required>
+                                {person_options}
+                            </select>
+                        </label>
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("groups-member-group")}
+                            <select name="group" class="select w-full min-w-0" required>
+                                {group_options}
+                            </select>
+                        </label>
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("groups-member-action")}
+                            <select name="member" class="select w-full min-w-0" required>
+                                <option value="true" selected>{t("groups-member-add")}</option>
+                                <option value="false">{t("groups-member-remove")}</option>
+                            </select>
+                        </label>
+                        <button class="btn btn-primary w-full sm:w-auto" type="submit">
+                            {t("groups-member-submit")}
+                        </button>
+                    </form>
+                }
+                .into_any()
+            };
+
+            view! {
+                <p class="text-base-content/80">{t("groups-info")}</p>
+                {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
+                <section class="grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("groups-list-title")}</h2>
+                    {cards}
+                </section>
+                <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h2 class="text-xl font-semibold wrap-anywhere">{editor_title}</h2>
+                        {editor.id.is_some().then(|| view! {
+                            <a class="link link-primary text-sm" href="/admin/groups">{t("groups-new-link")}</a>
+                        })}
+                    </div>
+                    <form method="post" action="/admin/groups/save" class="grid min-w-0 gap-4">
+                        <input type="hidden" name="group_id" value=editor_id_value/>
+                        <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("groups-name-label")}
+                            <input class="input w-full min-w-0" name="name" type="text" maxlength="60" value=editor.name.clone() required/>
+                            <span class="font-normal text-base-content/80">{t("groups-name-hint")}</span>
+                        </label>
+                        <button class="btn btn-primary w-full sm:w-auto" type="submit">{t("groups-save-submit")}</button>
+                    </form>
+                </section>
+                <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("groups-member-title")}</h2>
+                    {member_body}
                 </section>
             }
             .into_any()
@@ -2555,7 +2764,7 @@ pub(super) struct RolePluginForm {
     acknowledged: Option<String>,
 }
 
-fn parse_plugins_query(query: Option<&str>) -> Result<Option<Uuid>, ()> {
+fn parse_id_query(query: Option<&str>, param: &str) -> Result<Option<Uuid>, ()> {
     let Some(raw) = query.filter(|q| !q.is_empty()) else {
         return Ok(None);
     };
@@ -2564,7 +2773,7 @@ fn parse_plugins_query(query: Option<&str>) -> Result<Option<Uuid>, ()> {
         let Some((key, value)) = pair.split_once('=') else {
             return Err(());
         };
-        if key == "role" && selected.is_none() {
+        if key == param && selected.is_none() {
             let id = value.parse::<Uuid>().map_err(|_| ())?;
             if id.is_nil() {
                 return Err(());
@@ -2575,6 +2784,10 @@ fn parse_plugins_query(query: Option<&str>) -> Result<Option<Uuid>, ()> {
         }
     }
     Ok(selected)
+}
+
+fn parse_plugins_query(query: Option<&str>) -> Result<Option<Uuid>, ()> {
+    parse_id_query(query, "role")
 }
 
 struct PluginsContext {
@@ -3609,6 +3822,442 @@ pub(super) async fn assign_role(
     }
 }
 
+struct GroupsContext {
+    hash: [u8; 32],
+    theme: Option<shell::Theme>,
+    enabled: Vec<&'static str>,
+    board: GroupsBoard,
+}
+
+async fn groups_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<GroupsContext, Response> {
+    let Ok(hash) = session_hash(headers) else {
+        return Err(render(
+            auth.clone(),
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await);
+    };
+    let theme = theme_cookie(headers);
+    let enabled = match session_menu(auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return Err(refusal),
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match groups::board(&ctx).await {
+        Ok(board) => Ok(GroupsContext {
+            hash,
+            theme,
+            enabled,
+            board,
+        }),
+        Err(ActionError::Denied) => Err(render_themed(
+            auth.clone(),
+            Some(&hash),
+            theme,
+            Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+            StatusCode::FORBIDDEN,
+        )
+        .await),
+        Err(_) => Err(render_with_session(
+            auth.clone(),
+            Some(&hash),
+            Page::Error("groups-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await),
+    }
+}
+
+async fn render_groups(
+    auth: Arc<Auth>,
+    state: GroupsContext,
+    editor: GroupEditorForm,
+    notice: Option<(&'static str, bool)>,
+    status: StatusCode,
+) -> Response {
+    render_themed(
+        auth,
+        Some(&state.hash),
+        state.theme,
+        Page::Signed(
+            state.enabled,
+            Box::new(Page::Groups {
+                groups: state.board.groups,
+                people: state.board.people,
+                editor,
+                notice,
+            }),
+        ),
+        status,
+    )
+    .await
+}
+
+async fn refresh_groups(
+    auth: Arc<Auth>,
+    mut state: GroupsContext,
+    selected_group: Option<Uuid>,
+    notice: (&'static str, bool),
+    status: StatusCode,
+) -> Response {
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match groups::board(&ctx).await {
+        Ok(board) => {
+            let editor = selected_group
+                .and_then(|id| board.groups.iter().find(|g| g.id == id))
+                .map(GroupEditorForm::from_row)
+                .unwrap_or_default();
+            state.board = board;
+            render_groups(auth, state, editor, Some(notice), status).await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("groups-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SaveGroupForm {
+    group_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetGroupMemberForm {
+    group: String,
+    person: String,
+    member: String,
+}
+
+pub(super) async fn groups_screen(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let state = match groups_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(requested_group) = parse_id_query(uri.query(), "group") else {
+        return render_themed(
+            auth,
+            Some(&state.hash),
+            state.theme,
+            Page::Signed(state.enabled, Box::new(Page::Error("groups-invalid"))),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let editor = match requested_group {
+        None => GroupEditorForm::default(),
+        Some(group_id) => match state.board.groups.iter().find(|g| g.id == group_id) {
+            None => {
+                return render_themed(
+                    auth,
+                    Some(&state.hash),
+                    state.theme,
+                    Page::Signed(state.enabled, Box::new(Page::Error("groups-not-found"))),
+                    StatusCode::NOT_FOUND,
+                )
+                .await;
+            }
+            Some(group) => GroupEditorForm::from_row(group),
+        },
+    };
+    render_groups(auth, state, editor, None, StatusCode::OK).await
+}
+
+pub(super) async fn save_group(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<SaveGroupForm>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match groups_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(Form(form)) = form else {
+        return render_groups(
+            auth,
+            state,
+            GroupEditorForm::default(),
+            Some(("groups-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let trimmed_id = form.group_id.trim();
+    let id = if trimmed_id.is_empty() {
+        None
+    } else {
+        match trimmed_id.parse::<Uuid>() {
+            Ok(id) if !id.is_nil() => Some(id),
+            _ => {
+                return render_groups(
+                    auth,
+                    state,
+                    GroupEditorForm {
+                        id: None,
+                        name: form.name,
+                    },
+                    Some(("groups-invalid", true)),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+            }
+        }
+    };
+    let preserved = GroupEditorForm {
+        id,
+        name: form.name.clone(),
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match actions::run::<groups::Save>(
+        &ctx,
+        GroupInput {
+            id,
+            name: form.name,
+        },
+    )
+    .await
+    {
+        Ok(saved_id) => {
+            refresh_groups(
+                auth,
+                state,
+                Some(saved_id),
+                ("groups-saved-ok", false),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_groups(
+                auth,
+                state,
+                preserved,
+                Some(("groups-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(ActionError::Conflict) => {
+            render_groups(
+                auth,
+                state,
+                preserved,
+                Some(("groups-conflict", true)),
+                StatusCode::CONFLICT,
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_groups(
+                auth,
+                state,
+                GroupEditorForm::default(),
+                Some(("groups-not-found", true)),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("groups-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn set_group_member(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<SetGroupMemberForm>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match groups_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(Form(form)) = form else {
+        return render_groups(
+            auth,
+            state,
+            GroupEditorForm::default(),
+            Some(("groups-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Some(group) = form
+        .group
+        .trim()
+        .parse::<Uuid>()
+        .ok()
+        .filter(|id| !id.is_nil())
+    else {
+        return render_groups(
+            auth,
+            state,
+            GroupEditorForm::default(),
+            Some(("groups-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Some(person) = form
+        .person
+        .trim()
+        .parse::<Uuid>()
+        .ok()
+        .filter(|id| !id.is_nil())
+    else {
+        return render_groups(
+            auth,
+            state,
+            GroupEditorForm::default(),
+            Some(("groups-invalid", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let member = match form.member.trim() {
+        "true" => true,
+        "false" => false,
+        _ => {
+            return render_groups(
+                auth,
+                state,
+                GroupEditorForm::default(),
+                Some(("groups-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match actions::run::<groups::SetMember>(
+        &ctx,
+        MemberInput {
+            group,
+            person,
+            member,
+        },
+    )
+    .await
+    {
+        Ok(()) => {
+            refresh_groups(
+                auth,
+                state,
+                Some(group),
+                ("groups-member-saved-ok", false),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_groups(
+                auth,
+                state,
+                GroupEditorForm::default(),
+                Some(("groups-invalid", true)),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(ActionError::Conflict) => {
+            render_groups(
+                auth,
+                state,
+                GroupEditorForm::default(),
+                Some(("groups-member-conflict", true)),
+                StatusCode::CONFLICT,
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_groups(
+                auth,
+                state,
+                GroupEditorForm::default(),
+                Some(("groups-target-not-found", true)),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("groups-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
 fn consent_status(error: &ActionError) -> StatusCode {
     match error {
         ActionError::Invalid => StatusCode::BAD_REQUEST,
@@ -3971,6 +4620,9 @@ async fn every_screen_renders_with_every_label_present() {
         "roles-not-found",
         "roles-owner-protected",
         "roles-retry",
+        "groups-invalid",
+        "groups-not-found",
+        "groups-retry",
     ] {
         pages.push(Page::Error(key));
     }
@@ -4110,6 +4762,47 @@ async fn every_screen_renders_with_every_label_present() {
             },
             notice: Some(("roles-saved-ok", false)),
         },
+        Page::Groups {
+            groups: vec![],
+            people: vec![],
+            editor: GroupEditorForm::default(),
+            notice: None,
+        },
+        Page::Groups {
+            groups: vec![
+                GroupRow {
+                    id: Uuid::from_u128(40),
+                    name: "Operations".to_owned(),
+                    members: vec![backbone_core::actions::groups::Member {
+                        id: Uuid::from_u128(2),
+                        name: "Invited Person".to_owned(),
+                        status: "invited".to_owned(),
+                    }],
+                },
+                GroupRow {
+                    id: Uuid::from_u128(41),
+                    name: "Night Shift".to_owned(),
+                    members: vec![],
+                },
+            ],
+            people: vec![
+                GroupPerson {
+                    id: Uuid::from_u128(1),
+                    name: "Owner Person".to_owned(),
+                    status: "active".to_owned(),
+                },
+                GroupPerson {
+                    id: Uuid::from_u128(2),
+                    name: "Invited Person".to_owned(),
+                    status: "invited".to_owned(),
+                },
+            ],
+            editor: GroupEditorForm {
+                id: Some(Uuid::from_u128(40)),
+                name: "Operations".to_owned(),
+            },
+            notice: Some(("groups-saved-ok", false)),
+        },
         Page::Plugins {
             roles: vec![],
             selected_role: None,
@@ -4240,6 +4933,24 @@ async fn every_screen_renders_with_every_label_present() {
         ));
     }
     for notice_key in [
+        "groups-member-saved-ok",
+        "groups-invalid",
+        "groups-conflict",
+        "groups-member-conflict",
+        "groups-not-found",
+        "groups-target-not-found",
+    ] {
+        pages.push(Page::Signed(
+            enabled.clone(),
+            Box::new(Page::Groups {
+                groups: vec![],
+                people: vec![],
+                editor: GroupEditorForm::default(),
+                notice: Some((notice_key, notice_key != "groups-member-saved-ok")),
+            }),
+        ));
+    }
+    for notice_key in [
         "people-invite-invalid",
         "people-invite-conflict",
         "people-confirm-required",
@@ -4306,15 +5017,14 @@ async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
     assert_eq!(body.matches("<h1").count(), 1);
     assert!(body.contains(r#"href="/admin/people""#));
     assert!(body.contains(r#"href="/admin/roles""#));
+    assert!(body.contains(r#"href="/admin/groups""#));
     assert!(body.contains(r#"href="/admin/plugins""#));
     assert!(body.contains(r#"href="/admin/brand""#));
     assert!(body.contains(r#"href="/admin/activity""#));
-    for unfinished in ["/admin/groups", "/admin/gdpr"] {
-        assert!(
-            !body.contains(unfinished),
-            "unfinished admin screen {unfinished} must not be linked"
-        );
-    }
+    assert!(
+        !body.contains("/admin/gdpr"),
+        "unfinished admin screen /admin/gdpr must not be linked"
+    );
     let plain = body_of(Page::Login(None)).await;
     assert!(!plain.contains(r#"href="/menu""#));
 }
@@ -4834,6 +5544,78 @@ async fn every_capability_in_catalogue_has_a_plain_label_and_roles_screen_render
         "All",
     ] {
         assert!(html.contains(needle), "roles screen missing {needle}");
+    }
+    assert_eq!(html.matches("<h1").count(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn groups_screen_renders_group_list_detail_and_membership_forms() {
+    let group_id = Uuid::from_u128(41);
+    let empty_html = body_of(Page::Signed(
+        vec!["my_work"],
+        Box::new(Page::Groups {
+            groups: vec![],
+            people: vec![],
+            editor: GroupEditorForm::default(),
+            notice: None,
+        }),
+    ))
+    .await;
+    assert!(empty_html.contains("No groups yet"));
+    assert!(empty_html.contains("Create a group below to start organising staff members."));
+    assert_eq!(empty_html.matches("<h1").count(), 1);
+
+    let html = body_of(Page::Signed(
+        vec!["my_work"],
+        Box::new(Page::Groups {
+            groups: vec![
+                GroupRow {
+                    id: group_id,
+                    name: "Operations".to_owned(),
+                    members: vec![backbone_core::actions::groups::Member {
+                        id: Uuid::from_u128(42),
+                        name: "Asha Rao".to_owned(),
+                        status: "invited".to_owned(),
+                    }],
+                },
+                GroupRow {
+                    id: Uuid::from_u128(43),
+                    name: "Empty Crew".to_owned(),
+                    members: vec![],
+                },
+            ],
+            people: vec![GroupPerson {
+                id: Uuid::from_u128(42),
+                name: "Asha Rao".to_owned(),
+                status: "invited".to_owned(),
+            }],
+            editor: GroupEditorForm {
+                id: Some(group_id),
+                name: "Operations".to_owned(),
+            },
+            notice: Some(("groups-saved-ok", false)),
+        }),
+    ))
+    .await;
+    for needle in [
+        "Groups",
+        "Group saved.",
+        "Operations",
+        "1 staff",
+        "Editing now",
+        "Asha Rao (Invited)",
+        "Empty Crew",
+        "0 staff",
+        "No staff members in this group yet.",
+        &format!("/admin/groups?group={group_id}"),
+        "Edit group: Operations",
+        r#"action="/admin/groups/save""#,
+        r#"action="/admin/groups/member""#,
+        "Add to group",
+        "Remove from group",
+    ] {
+        assert!(html.contains(needle), "groups screen missing {needle}");
     }
     assert_eq!(html.matches("<h1").count(), 1);
 }

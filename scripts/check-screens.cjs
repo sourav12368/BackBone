@@ -36,7 +36,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/plugins', '/admin/activity']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/activity']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({
@@ -155,6 +155,60 @@ async function check() {
     await page.goto(origin + '/admin/roles');
     assert((await page.locator('li', {hasText: 'Lead Coordinator'}).first().innerText()).includes('View leads: Team'));
 
+    // Create, rename, inspect detail and manage membership for a group at 360 px.
+    await page.goto(origin + '/admin/groups');
+    assert((await page.locator('main').innerText()).includes('No groups yet'));
+    await page.locator('form[action="/admin/groups/save"] [name=name]').fill('Operations');
+    await page.locator('form[action="/admin/groups/save"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    const createdGroupText = await page.locator('main').innerText();
+    assert(createdGroupText.includes('Operations'));
+    assert(createdGroupText.includes('0 staff'));
+    await checkAxeAndOverflow(page, '/admin/groups#created', 360);
+
+    await page.locator('li', {hasText: 'Operations'}).locator('a', {hasText: 'Edit group'}).click();
+    assert.equal(await page.locator('form[action="/admin/groups/save"] [name=name]').inputValue(), 'Operations');
+    assert((await page.locator('main').innerText()).includes('Editing now'));
+    await page.locator('form[action="/admin/groups/save"] [name=name]').fill('Ops Team');
+    await page.locator('form[action="/admin/groups/save"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    assert((await page.locator('main').innerText()).includes('Ops Team'));
+    await checkAxeAndOverflow(page, '/admin/groups#renamed', 360);
+
+    const groupMemberForm = page.locator('form[action="/admin/groups/member"]:has(select[name="person"])');
+    const groupPersonVal = await groupMemberForm
+      .locator('select[name="person"] option', {hasText: 'Smoke Staff'})
+      .first()
+      .getAttribute('value');
+    const opsGroupVal = await groupMemberForm
+      .locator('select[name="group"] option', {hasText: 'Ops Team'})
+      .first()
+      .getAttribute('value');
+    assert(groupPersonVal && opsGroupVal);
+    await groupMemberForm.locator('select[name="person"]').selectOption(groupPersonVal);
+    await groupMemberForm.locator('select[name="group"]').selectOption(opsGroupVal);
+    await groupMemberForm.locator('select[name="member"]').selectOption('true');
+    await groupMemberForm.locator('button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    const opsCardText = await page.locator('li', {hasText: 'Ops Team'}).first().innerText();
+    assert(opsCardText.includes('Smoke Staff (Invited)'));
+    assert(opsCardText.includes('1 staff'));
+    await checkAxeAndOverflow(page, '/admin/groups#member-added', 360);
+
+    await groupMemberForm.locator('select[name="person"]').selectOption(groupPersonVal);
+    await groupMemberForm.locator('select[name="group"]').selectOption(opsGroupVal);
+    await groupMemberForm.locator('select[name="member"]').selectOption('true');
+    await groupMemberForm.locator('button').click();
+    await assertToastClear(page, '[role="alert"]', 'assertive');
+    await checkAxeAndOverflow(page, '/admin/groups#member-conflict', 360);
+
+    await page.locator('li', {hasText: 'Ops Team'}).first().locator('form[action="/admin/groups/member"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    const opsClearedText = await page.locator('li', {hasText: 'Ops Team'}).first().innerText();
+    assert(opsClearedText.includes('0 staff'));
+    assert(opsClearedText.includes('No staff members in this group yet.'));
+    await checkAxeAndOverflow(page, '/admin/groups#member-removed', 360);
+
     await page.goto(origin + '/admin/people');
     const invitedCard = page.locator('li', {hasText: inviteEmail});
     assert((await invitedCard.innerText()).includes('Lead Coordinator'));
@@ -226,7 +280,7 @@ async function check() {
     ]);
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), systemDarkBg);
-    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/plugins', '/admin/activity', '/app/my_work']) {
+    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/activity', '/app/my_work']) {
       await page.goto(origin + themedRoute);
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
       for (const width of [360, 1280]) {
@@ -256,10 +310,13 @@ async function check() {
     assert(activityText.includes('invited staff member'));
     assert(activityText.includes('saved role'));
     assert(activityText.includes('updated role membership for staff member'));
+    assert(activityText.includes('saved group'));
+    assert(activityText.includes('updated membership for group'));
     assert(activityText.includes('deactivated staff member'));
     assert(activityText.includes('changed feature switch'));
     assert(!activityText.includes(inviteEmail));
     assert(!activityText.includes('Smoke Staff'));
+    assert(!activityText.includes('Ops Team'));
     assert(!activityText.includes('core.'));
     await checkAxeAndOverflow(page, '/admin/activity#populated', 360);
   } finally {

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.group_id, p.id, p.name FROM group_member m\n         JOIN person p ON p.id=m.person_id\n         WHERE p.company_id=$1 AND p.anonymized_at IS NULL\n         ORDER BY lower(p.name), p.id",
+  "query": "SELECT m.group_id, p.id, p.name, p.status\n         FROM group_member m\n         JOIN person p ON p.id=m.person_id\n         WHERE m.group_id=ANY($1) AND p.company_id=$2 AND p.anonymized_at IS NULL\n         ORDER BY lower(p.name), p.id",
   "describe": {
     "columns": [
       {
@@ -35,18 +35,31 @@
             "name": "name"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "status"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
+        "UuidArray",
         "Uuid"
       ]
     },
     "nullable": [
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "870a70dbda18843149bc5cf6452f620bce35d9044592c22ef0909c914ad57f8f"
+  "hash": "82e3df2555c528528d27e7ce941e798f9ee11e542728b64cbca162bea7df6331"
 }
