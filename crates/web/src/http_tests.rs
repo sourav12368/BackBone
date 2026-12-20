@@ -4550,7 +4550,7 @@ async fn projects_task_list_enforces_session_plugin_scope_filters_and_deployed_g
 
     // Invite Mate (shares a team with Owner), Outsider (different team / no team),
     // and NoAccess (no projects.view capability).
-    let mut make_staff =
+    let make_staff =
         async |name: &str, email: &str, raw_token: &str, cap: Option<(&str, roles::Level)>| {
             let person_id = run::<people::Invite>(
                 &owner_ctx,
@@ -4888,10 +4888,9 @@ async fn projects_task_list_enforces_session_plugin_scope_filters_and_deployed_g
     assert!(!overdue_html.contains("Solo Team Task"));
 
     // Empty filtered result preserves filter values and offers Clear filters.
-    let missing_project = uuid::Uuid::now_v7();
     let (filtered_empty_status, filtered_empty_html) = body_text(
         &router,
-        &format!("/app/projects?project={missing_project}&overdue=true"),
+        &format!("/app/projects?assignee={outsider_id}&overdue=true"),
         Some(&owner_cookie),
     )
     .await;
