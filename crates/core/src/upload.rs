@@ -177,6 +177,7 @@ pub struct UploadValidator<W> {
     header_len: usize,
     detected: Option<UploadKind>,
     bytes_read: u64,
+    failed: Option<UploadError>,
 }
 
 impl<W: Write> UploadValidator<W> {
@@ -194,6 +195,7 @@ impl<W: Write> UploadValidator<W> {
             header_len: 0,
             detected: None,
             bytes_read: 0,
+            failed: None,
         })
     }
 
@@ -211,8 +213,21 @@ impl<W: Write> UploadValidator<W> {
     ///
     /// Returns [`UploadError::TooLarge`] before forwarding any chunk that would
     /// exceed `max_bytes`, and holds back up to 8 leading bytes until the file
-    /// signature and declared type consistency are verified.
+    /// signature and declared type consistency are verified. Any error puts the
+    /// validator into a terminal failed state so subsequent calls to `push` and
+    /// `finish` also fail with that error.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), UploadError> {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        if let Err(err) = self.push_inner(chunk) {
+            self.failed = Some(err);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn push_inner(&mut self, chunk: &[u8]) -> Result<(), UploadError> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -226,8 +241,8 @@ impl<W: Write> UploadValidator<W> {
         }
 
         if self.detected.is_some() {
-            self.bytes_read = next_total;
             self.writer.write_all(chunk)?;
+            self.bytes_read = next_total;
             return Ok(());
         }
 
@@ -242,12 +257,12 @@ impl<W: Write> UploadValidator<W> {
                 return Err(UploadError::TypeMismatch);
             }
             self.header_len = next_header_len;
-            self.bytes_read = next_total;
             self.detected = Some(kind);
             self.writer.write_all(&self.header[..self.header_len])?;
             if take < chunk.len() {
                 self.writer.write_all(&chunk[take..])?;
             }
+            self.bytes_read = next_total;
         } else {
             self.header_len = next_header_len;
             self.bytes_read = next_total;
@@ -256,8 +271,12 @@ impl<W: Write> UploadValidator<W> {
         Ok(())
     }
 
-    /// Finalise the stream after EOF, ensuring non-empty input and a complete signature.
+    /// Finalise the stream after EOF, ensuring no prior failure, non-empty input
+    /// and a complete signature.
     pub fn finish(mut self) -> Result<ValidatedUpload<W>, UploadError> {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
         if self.bytes_read == 0 {
             return Err(UploadError::Empty);
         }
@@ -560,10 +579,101 @@ mod tests {
 
     #[test]
     fn refuses_tighter_caller_bound_before_forwarding_overflow_chunk() {
-        let mut validator = UploadValidator::new(Vec::new(), 12, DeclaredType::default()).unwrap();
+        let mut sink = Vec::new();
+        let mut validator = UploadValidator::new(&mut sink, 12, DeclaredType::default()).unwrap();
         validator.push(&PNG_SIGNATURE).unwrap();
         assert_eq!(validator.push(&[1, 2, 3, 4, 5]), Err(UploadError::TooLarge));
         assert_eq!(validator.bytes_read(), 8);
+        assert_eq!(validator.push(&[1]), Err(UploadError::TooLarge));
+        assert_eq!(validator.push(&[]), Err(UploadError::TooLarge));
+        assert_eq!(validator.finish().unwrap_err(), UploadError::TooLarge);
+        assert_eq!(sink, PNG_SIGNATURE);
+    }
+
+    #[derive(Debug)]
+    struct PartialFailWriter {
+        written: Vec<u8>,
+        fail_after: usize,
+        writes_attempted: usize,
+        flushes_attempted: usize,
+    }
+
+    impl PartialFailWriter {
+        fn new(fail_after: usize) -> Self {
+            Self {
+                written: Vec::new(),
+                fail_after,
+                writes_attempted: 0,
+                flushes_attempted: 0,
+            }
+        }
+    }
+
+    impl Write for PartialFailWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes_attempted += 1;
+            if self.written.len() >= self.fail_after {
+                return Err(io::Error::new(ErrorKind::WriteZero, "disk full"));
+            }
+            let allow = (self.fail_after - self.written.len()).min(buf.len());
+            self.written.extend_from_slice(&buf[..allow]);
+            Ok(allow)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes_attempted += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_partial_writer_is_terminal_for_subsequent_push_and_finish() {
+        // Case 1: header succeeds, second chunk fails partway through write_all.
+        let mut sink = PartialFailWriter::new(10);
+        let mut validator =
+            UploadValidator::new(&mut sink, MAX_UPLOAD_BYTES, DeclaredType::default()).unwrap();
+        validator.push(&PNG_SIGNATURE).unwrap();
+        assert_eq!(
+            validator.push(&[1, 2, 3, 4]),
+            Err(UploadError::Io(ErrorKind::WriteZero))
+        );
+        assert_eq!(validator.bytes_read(), 8);
+        assert_eq!(
+            validator.push(&[5]),
+            Err(UploadError::Io(ErrorKind::WriteZero))
+        );
+        assert_eq!(
+            validator.push(&[]),
+            Err(UploadError::Io(ErrorKind::WriteZero))
+        );
+        assert_eq!(
+            validator.finish().unwrap_err(),
+            UploadError::Io(ErrorKind::WriteZero)
+        );
+        assert_eq!(sink.written.len(), 10);
+        assert_eq!(sink.flushes_attempted, 0);
+
+        // Case 2: single chunk writes header then fails partway writing remainder.
+        let mut sink = PartialFailWriter::new(9);
+        let mut validator =
+            UploadValidator::new(&mut sink, MAX_UPLOAD_BYTES, DeclaredType::default()).unwrap();
+        let payload = synthetic_png(16);
+        assert_eq!(
+            validator.push(&payload),
+            Err(UploadError::Io(ErrorKind::WriteZero))
+        );
+        assert_eq!(validator.bytes_read(), 0);
+        assert_eq!(
+            validator.push(&[0xFF]),
+            Err(UploadError::Io(ErrorKind::WriteZero))
+        );
+        assert_eq!(
+            validator.finish().unwrap_err(),
+            UploadError::Io(ErrorKind::WriteZero)
+        );
+        assert_eq!(sink.written.len(), 9);
+        assert_eq!(sink.writes_attempted, 3);
+        assert_eq!(sink.flushes_attempted, 0);
     }
 
     #[test]
