@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO role_deny (id, created_by, role_id, capability)\n                         VALUES ($1,$2,$3,$4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e51b08e39c7f64aeaef4ebf07fb07a3e0fe912af8cf3fba5821aa3b7ad77ddd"
+}

@@ -12,6 +12,7 @@ pub mod plugins;
 pub mod processing;
 pub mod reset;
 pub mod retention;
+pub mod roles;
 pub mod sessions;
 pub use deactivate::Deactivate;
 pub use erase::{Erase, SetHold};
