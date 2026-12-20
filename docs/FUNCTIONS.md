@@ -74,6 +74,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | `projects.task_save` | `projects.edit` | Create or edit a dated task on a project and give it to one of the project's members. The caller must be a member or cover the owner, and cover the assignee | `task.created`, `task.updated` |
 | `projects.checklist_add` | `projects.edit` | Add a checklist item to a task. The caller must be a member of the project or cover its owner | `checklist.changed` |
 | `projects.checklist_complete` | `projects.edit` | Tick a checklist item off, or put it back. Same access as adding | `checklist.changed` |
+| `projects.comment_add` | `projects.edit` | Add a comment to a task. The caller must be a member of the project or cover its owner. The text is never written to the audit trail or event | `comment.added` |
 | `projects.time_log` | assignee | Log time on a task | `time.logged` |
 
 ## leads

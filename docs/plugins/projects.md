@@ -27,3 +27,9 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Capability `projects.edit`. The caller must be a member of the task's project or have its owner inside their scope. An unknown task or item is not found; anyone else is denied. Neither writes anything.
 - Ticking off or putting back an item records the caller and the time, or clears them.
 - Event `checklist.changed` with the task as subject; one audit entry per call.
+
+## `projects.comment_add`
+
+- Table `projects_comment` (migration `0004_comments.sql`): task, author (`created_by`), body of 1 to 2000 characters. Line breaks are kept; other control characters are refused.
+- Capability `projects.edit`. The caller must be a member of the task's project or have its owner inside their scope; an unknown task is not found and a stranger is denied, with no writes.
+- Event `comment.added` with the comment as subject. The text is personal data and appears only in `projects_comment`, never in an event or audit entry.
