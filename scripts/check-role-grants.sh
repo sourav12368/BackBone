@@ -7,38 +7,78 @@ umask 077
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 
+export LC_ALL=C
+for var in $(compgen -e); do
+    case "$var" in
+        PG*|PSQLRC) unset "$var" ;;
+    esac
+done
+export PSQLRC=/dev/null
+
 for cmd in initdb pg_ctl psql; do
     command -v "$cmd" >/dev/null || {
         echo "Missing required PostgreSQL command: $cmd" >&2
         exit 1
     }
 done
+real_psql=$(command -v psql)
 
 work=$(mktemp -d)
 cleanup() {
-    if [[ -d "$work/pgdata" ]]; then
-        pg_ctl -D "$work/pgdata" -m immediate stop >/dev/null 2>&1 || true
+    local pgdata_dir="${expected_pgdata:-$work/pgdata}"
+    if [[ -d "$pgdata_dir" ]]; then
+        pg_ctl -D "$pgdata_dir" -m immediate stop >/dev/null 2>&1 || true
     fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
 
-mkdir -p "$work/sock"
-chmod 0700 "$work/sock"
+mkdir -p "$work/sock" "$work/pgdata" "$work/bin" "$work/home"
+chmod 0700 "$work/sock" "$work/pgdata" "$work/bin" "$work/home"
+export HOME="$work/home"
+expected_pgdata=$(cd "$work/pgdata" && pwd -P)
+expected_sock=$(cd "$work/sock" && pwd -P)
 
-initdb -D "$work/pgdata" -U postgres -A trust --encoding=UTF8 --locale=C >/dev/null
-pg_ctl -D "$work/pgdata" -l "$work/pg.log" \
-    -o "-c listen_addresses='' -c unix_socket_directories='$work/sock' -c unix_socket_permissions=0700" \
+cat > "$work/bin/psql" <<EOF
+#!/usr/bin/env bash
+exec "$real_psql" -X "\$@"
+EOF
+chmod 0700 "$work/bin/psql"
+
+initdb -D "$expected_pgdata" -U postgres -A trust --encoding=UTF8 --locale=C >/dev/null
+
+pg_ctl -D "$expected_pgdata" -l "$work/pg.log" \
+    -o "-c listen_addresses='' -c unix_socket_directories='$expected_sock' -c unix_socket_permissions=0700" \
     -w start >/dev/null
 
-export PGHOST="$work/sock"
+export PGHOST="$expected_sock"
 export PGPORT=5432
+export PGSSLMODE=disable
+
+verify_disposable_connection() {
+    local conn_info
+    local expected_conn="$expected_pgdata||$expected_sock|t|t"
+    conn_info=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        SELECT
+            current_setting('data_directory'),
+            current_setting('listen_addresses'),
+            current_setting('unix_socket_directories'),
+            inet_server_addr() IS NULL,
+            inet_server_port() IS NULL;
+    ")
+    if [[ "$conn_info" != "$expected_conn" ]]; then
+        echo "Unexpected PostgreSQL connection target: $conn_info (expected $expected_conn)" >&2
+        exit 1
+    fi
+}
+
+verify_disposable_connection
+
 APP_DB_PASSWORD=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || true)
 test "${#APP_DB_PASSWORD}" -eq 32
-export APP_DB_PASSWORD
 
 while IFS= read -r migration; do
-    psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f "$migration" >/dev/null
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f "$migration" >/dev/null
 done < <(LC_ALL=C printf '%s\n' migrations/core/*.sql | LC_ALL=C sort)
 
 company_id="00000000-0000-4000-8000-000000000001"
@@ -47,7 +87,7 @@ role_id="00000000-0000-4000-8000-000000000003"
 deny_id_1="00000000-0000-4000-8000-000000000011"
 deny_id_2="00000000-0000-4000-8000-000000000012"
 
-psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<SQL
+"$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<SQL
 INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
 VALUES ('$company_id', '$person_id', 'Synthetic Org', 'UTC', 'GBP', 1, 'GB');
 
@@ -58,15 +98,29 @@ INSERT INTO role (id, created_by, name, superadmin)
 VALUES ('$role_id', '$person_id', 'Staff', false);
 SQL
 
+run_init_app() {
+    verify_disposable_connection
+    env -i \
+        PATH="$work/bin:$PATH" \
+        HOME="$work/home" \
+        LC_ALL=C \
+        PSQLRC=/dev/null \
+        PGHOST="$expected_sock" \
+        PGPORT=5432 \
+        PGSSLMODE=disable \
+        APP_DB_PASSWORD="$APP_DB_PASSWORD" \
+        bash deploy/init-app.sh >/dev/null
+}
+
 run_app_sql() {
-    psql -XAt -v ON_ERROR_STOP=1 --username app --dbname postgres -c "$1"
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username app --dbname postgres -c "$1"
 }
 
 expect_app_denied() {
     local label=$1
     local sql=$2
     local err
-    if err=$(psql -XAt -v ON_ERROR_STOP=1 --username app --dbname postgres -c "$sql" 2>&1); then
+    if err=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username app --dbname postgres -c "$sql" 2>&1); then
         echo "Expected permission denial for $label, but query succeeded" >&2
         exit 1
     fi
@@ -77,6 +131,8 @@ expect_app_denied() {
 }
 
 verify_role_deny_grants() {
+    test "$(run_app_sql "SELECT inet_server_addr() IS NULL AND inet_server_port() IS NULL;")" = "t"
+
     # Both directions of the role switch: restrict (INSERT ... ON CONFLICT DO NOTHING) and restore (DELETE).
     run_app_sql "INSERT INTO role_deny (id, created_by, role_id, capability)
                  VALUES ('$deny_id_1', '$person_id', '$role_id', 'leads.view')
@@ -107,7 +163,7 @@ verify_role_deny_grants() {
     run_app_sql "DELETE FROM role_deny WHERE role_id = '$role_id' AND capability = 'leads.view';" >/dev/null
 
     local privs
-    privs=$(psql -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+    privs=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
         SELECT
             has_table_privilege('app', 'role_deny', 'DELETE'),
             has_table_privilege('app', 'role_deny', 'UPDATE'),
@@ -129,14 +185,15 @@ verify_role_deny_grants() {
 }
 
 # Fresh install
-bash deploy/init-app.sh >/dev/null
+run_init_app
 verify_role_deny_grants
 
 # Repeated grants for upgrades must revoke broader privileges and stay idempotent
-psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
+verify_disposable_connection
+"$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 SQL
-bash deploy/init-app.sh >/dev/null
+run_init_app
 verify_role_deny_grants
 
 echo "Verified least-privilege role_deny grants on fresh install and upgrade."
