@@ -42,8 +42,6 @@ The company processing register can be downloaded by an All-scope `admin.setting
 | `core.group_save` | `admin.roles` (All) | Implemented in core. Creates a group or renames one; names are unique ignoring case. A group is a named set of people; it adds no grants or inheritance | `group.changed` |
 | `core.group_member_set` | `admin.roles` (All) | Implemented in core. Adds or removes one person; erased people and unknown groups are not found, a repeat is a conflict | `group.member_changed` |
 | `core.groups_list` (read) | `admin.roles` (All) | Groups with their members; no audit row | (none) |
-| `core.role_plugin_set` | `admin.roles` (All) | Implemented in core. Refuses or restores a plugin's `view` capability for one role (a `role_deny` row, so refusal wins per decision 0018). The owner role is refused; a repeat is a conflict | `role.changed` |
-| `core.plugin_switches` (read) | `admin.roles` (All) | Per plugin for a role: on for the company, open to the role, and which dependent plugins would lose their way in (the warning shown before confirming); no audit row | (none) |
 | `core.view_as` | `admin.roles` (All) | Implemented in core. Read-only preview of a person's effective plugins and capability levels, computed from stored rows with the same rule the server applies. Never signs in as them or runs any action as them; erased people are not found | `person.viewed_as` |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
 | `core.brand_update` | `superadmin` | Changes run-time brand overrides | `brand.changed` |

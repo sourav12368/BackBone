@@ -3023,16 +3023,9 @@ async fn staff_with_plugins(ctx: &Ctx<'_>, pool: &PgPool) -> Uuid {
     role
 }
 
-fn switch(role: Uuid, plugin: &str, enabled: bool) -> roles::PluginSwitchInput {
-    roles::PluginSwitchInput {
-        role,
-        plugin: plugin.to_owned(),
-        enabled,
-    }
-}
-
 #[sqlx::test(migrations = "../../migrations/core")]
-async fn a_role_plugin_switch_changes_effective_access_and_view_as(pool: PgPool) {
+async fn a_refused_plugin_view_shows_in_view_as_and_in_real_access(pool: PgPool) {
+    use roles::Level::*;
     let ctx = fixture(&pool).await;
     grant_roles(&pool).await;
     let role = staff_with_plugins(&ctx, &pool).await;
@@ -3040,102 +3033,31 @@ async fn a_role_plugin_switch_changes_effective_access_and_view_as(pool: PgPool)
         pool: &pool,
         session_hash: &[2; 32],
     };
-    let reach = |c: &'static str| {
-        let target = &target;
-        async move {
-            let mut tx = pool_tx(target).await;
-            authorize_read(target, "leads", c, &mut tx).await.is_ok()
-        }
+    let reaches_leads = async || {
+        let mut tx = target.pool.begin().await.unwrap();
+        authorize_read(&target, "leads", "leads.view", &mut tx)
+            .await
+            .is_ok()
     };
-    assert!(reach("leads.view").await);
     let seen = |p: &view_as::Preview, id: &str| {
         p.plugins.iter().find(|x| x.plugin == id).unwrap().available
     };
+    assert!(reaches_leads().await);
     let before = view_as::preview(&ctx, TARGET).await.unwrap();
     assert!(seen(&before, "leads") && seen(&before, "my_work"));
-
-    run::<roles::SetPlugin>(&ctx, switch(role, "leads", false))
-        .await
-        .unwrap();
-    assert!(!reach("leads.view").await);
+    let staff = |leads| {
+        role_input(
+            Some(role),
+            "Staff",
+            &[("leads.view", leads), ("my_work.view", All)],
+        )
+    };
+    run::<roles::Save>(&ctx, staff(Off)).await.unwrap();
+    assert!(!reaches_leads().await);
     let after = view_as::preview(&ctx, TARGET).await.unwrap();
     assert!(!seen(&after, "leads") && seen(&after, "my_work"));
-    assert_eq!(
-        run::<roles::SetPlugin>(&ctx, switch(role, "leads", false)).await,
-        Err(ActionError::Conflict)
-    );
-
-    run::<roles::SetPlugin>(&ctx, switch(role, "leads", true))
-        .await
-        .unwrap();
-    assert!(reach("leads.view").await);
-    let audits: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.role_plugin_set'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(audits, 2);
-}
-
-async fn pool_tx<'a>(ctx: &Ctx<'a>) -> Tx<'a> {
-    ctx.pool.begin().await.unwrap()
-}
-
-#[sqlx::test(migrations = "../../migrations/core")]
-async fn plugin_switches_warn_about_dependants_and_refuse_bad_requests(pool: PgPool) {
-    let ctx = fixture(&pool).await;
-    let outsider = Ctx {
-        pool: &pool,
-        session_hash: &[2; 32],
-    };
-    grant_roles(&pool).await;
-    let role = staff_with_plugins(&ctx, &pool).await;
-    let rows = roles::plugin_switches(&ctx, role).await.unwrap();
-    let row = |id: &str| rows.iter().find(|r| r.plugin == id).unwrap();
-    assert_eq!(rows.len(), 9);
-    assert!(row("my_work").company_enabled && row("my_work").enabled_for_role);
-    assert!(!row("payroll").company_enabled);
-    assert!(row("my_work").affects.contains(&"leads".to_owned()));
-    assert!(row("leads").affects.is_empty());
-    run::<roles::SetPlugin>(&ctx, switch(role, "leads", false))
-        .await
-        .unwrap();
-    let rows = roles::plugin_switches(&ctx, role).await.unwrap();
-    let my_work = rows.iter().find(|r| r.plugin == "my_work").unwrap();
-    assert!(!my_work.affects.contains(&"leads".to_owned()));
-    assert!(
-        !rows
-            .iter()
-            .find(|r| r.plugin == "leads")
-            .unwrap()
-            .enabled_for_role
-    );
-
-    let owner = add_owner_role(&pool).await;
-    assert_eq!(
-        run::<roles::SetPlugin>(&ctx, switch(owner, "leads", false)).await,
-        Err(ActionError::Denied)
-    );
-    assert_eq!(
-        run::<roles::SetPlugin>(&ctx, switch(Uuid::now_v7(), "leads", false)).await,
-        Err(ActionError::NotFound)
-    );
-    assert_eq!(
-        run::<roles::SetPlugin>(&ctx, switch(role, "nope", false)).await,
-        Err(ActionError::Invalid)
-    );
-    assert_eq!(
-        run::<roles::SetPlugin>(&outsider, switch(role, "leads", true)).await,
-        Err(ActionError::Denied)
-    );
-    assert!(matches!(
-        roles::plugin_switches(&outsider, role).await,
-        Err(ActionError::Denied)
-    ));
-    assert!(matches!(
-        roles::plugin_switches(&ctx, Uuid::now_v7()).await,
-        Err(ActionError::NotFound)
-    ));
+    run::<roles::Save>(&ctx, staff(All)).await.unwrap();
+    assert!(reaches_leads().await);
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
