@@ -41,5 +41,9 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0033](0033-scheduler-authority.md) | Narrow authority for recurring duties | Accepted |
 | [0034](0034-private-file-storage.md) | Private attachment storage on the files volume | Accepted |
 | [0035](0035-register-pdf.md) | Render the breach register with Krilla | Accepted |
+| [0036](0036-duty-destination-and-delegation.md) | Duty destination, delegation and occurrence record | Proposed |
+| [0037](0037-scheduled-authority.md) | How the scheduled authority is built | Proposed |
+| [0038](0038-attachment-quarantine.md) | Attachment metadata, quota and scan gate | Proposed |
+| [0039](0039-plugin-screens.md) | Plugin screens as a declared model | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.
