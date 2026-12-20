@@ -1060,10 +1060,14 @@ pub(super) struct EraseForm {
     code: String,
 }
 
-async fn people_context(
-    auth: &Arc<Auth>,
-    headers: &HeaderMap,
-) -> Result<([u8; 32], Vec<&'static str>, Uuid, Vec<PersonRow>), Response> {
+struct PeopleContext {
+    hash: [u8; 32],
+    enabled: Vec<&'static str>,
+    actor: Uuid,
+    rows: Vec<PersonRow>,
+}
+
+async fn people_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<PeopleContext, Response> {
     let Ok(hash) = session_hash(headers) else {
         return Err(render(
             auth.clone(),
@@ -1081,7 +1085,12 @@ async fn people_context(
         session_hash: &hash,
     };
     match people::list_for_admin(&ctx).await {
-        Ok((actor, rows)) => Ok((hash, enabled, actor, rows)),
+        Ok((actor, rows)) => Ok(PeopleContext {
+            hash,
+            enabled,
+            actor,
+            rows,
+        }),
         Err(ActionError::Denied) => Err(render_with_session(
             auth.clone(),
             Some(&hash),
@@ -1101,22 +1110,19 @@ async fn people_context(
 
 async fn render_people(
     auth: Arc<Auth>,
-    hash: &[u8; 32],
-    enabled: Vec<&'static str>,
-    actor: Uuid,
-    rows: Vec<PersonRow>,
+    state: PeopleContext,
     invite: InviteForm,
     notice: Option<(&'static str, bool)>,
     status: StatusCode,
 ) -> Response {
     render_with_session(
         auth,
-        Some(hash),
+        Some(&state.hash),
         Page::Signed(
-            enabled,
+            state.enabled,
             Box::new(Page::People {
-                actor,
-                rows,
+                actor: state.actor,
+                rows: state.rows,
                 invite,
                 notice,
             }),
@@ -1126,22 +1132,49 @@ async fn render_people(
     .await
 }
 
+async fn refresh_people(
+    auth: Arc<Auth>,
+    mut state: PeopleContext,
+    notice: (&'static str, bool),
+    status: StatusCode,
+) -> Response {
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match people::list_for_admin(&ctx).await {
+        Ok((actor, rows)) => {
+            state.actor = actor;
+            state.rows = rows;
+            render_people(auth, state, InviteForm::default(), Some(notice), status).await
+        }
+        Err(ActionError::Denied) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("access-denied"),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("people-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
 pub(super) async fn people(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
-    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+    let state = match people_context(&auth, &headers).await {
         Ok(ok) => ok,
         Err(refusal) => return refusal,
     };
-    render_people(
-        auth,
-        &hash,
-        enabled,
-        actor,
-        rows,
-        InviteForm::default(),
-        None,
-        StatusCode::OK,
-    )
-    .await
+    render_people(auth, state, InviteForm::default(), None, StatusCode::OK).await
 }
 
 pub(super) async fn invite_person(
@@ -1152,17 +1185,14 @@ pub(super) async fn invite_person(
     if same_origin(&headers, &auth.origin).is_err() {
         return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
     }
-    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+    let state = match people_context(&auth, &headers).await {
         Ok(ok) => ok,
         Err(refusal) => return refusal,
     };
     let Ok(Form(input)) = form else {
         return render_people(
             auth,
-            &hash,
-            enabled,
-            actor,
-            rows,
+            state,
             InviteForm::default(),
             Some(("people-invite-invalid", true)),
             StatusCode::BAD_REQUEST,
@@ -1175,40 +1205,14 @@ pub(super) async fn invite_person(
     };
     let ctx = Ctx {
         pool: &auth.pool,
-        session_hash: &hash,
+        session_hash: &state.hash,
     };
     match actions::run::<people::Invite>(&ctx, input).await {
-        Ok(_) => match people::list_for_admin(&ctx).await {
-            Ok((actor, rows)) => {
-                render_people(
-                    auth,
-                    &hash,
-                    enabled,
-                    actor,
-                    rows,
-                    InviteForm::default(),
-                    Some(("people-invited-ok", false)),
-                    StatusCode::OK,
-                )
-                .await
-            }
-            Err(_) => {
-                render_with_session(
-                    auth,
-                    Some(&hash),
-                    Page::Error("people-retry"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                .await
-            }
-        },
+        Ok(_) => refresh_people(auth, state, ("people-invited-ok", false), StatusCode::OK).await,
         Err(ActionError::Invalid) => {
             render_people(
                 auth,
-                &hash,
-                enabled,
-                actor,
-                rows,
+                state,
                 preserved,
                 Some(("people-invite-invalid", true)),
                 StatusCode::BAD_REQUEST,
@@ -1218,10 +1222,7 @@ pub(super) async fn invite_person(
         Err(ActionError::Conflict) => {
             render_people(
                 auth,
-                &hash,
-                enabled,
-                actor,
-                rows,
+                state,
                 preserved,
                 Some(("people-invite-conflict", true)),
                 StatusCode::CONFLICT,
@@ -1231,7 +1232,7 @@ pub(super) async fn invite_person(
         Err(ActionError::Denied) => {
             render_with_session(
                 auth,
-                Some(&hash),
+                Some(&state.hash),
                 Page::Error("access-denied"),
                 StatusCode::FORBIDDEN,
             )
@@ -1240,7 +1241,7 @@ pub(super) async fn invite_person(
         Err(_) => {
             render_with_session(
                 auth,
-                Some(&hash),
+                Some(&state.hash),
                 Page::Error("people-retry"),
                 StatusCode::SERVICE_UNAVAILABLE,
             )
@@ -1258,17 +1259,14 @@ pub(super) async fn deactivate_person(
     if same_origin(&headers, &auth.origin).is_err() {
         return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
     }
-    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+    let state = match people_context(&auth, &headers).await {
         Ok(ok) => ok,
         Err(refusal) => return refusal,
     };
     let Ok(target) = id.parse::<Uuid>() else {
         return render_people(
             auth,
-            &hash,
-            enabled,
-            actor,
-            rows,
+            state,
             InviteForm::default(),
             Some(("people-deactivate-invalid", true)),
             StatusCode::BAD_REQUEST,
@@ -1278,10 +1276,7 @@ pub(super) async fn deactivate_person(
     let Ok(Form(form)) = form else {
         return render_people(
             auth,
-            &hash,
-            enabled,
-            actor,
-            rows,
+            state,
             InviteForm::default(),
             Some(("people-confirm-required", true)),
             StatusCode::BAD_REQUEST,
@@ -1295,10 +1290,7 @@ pub(super) async fn deactivate_person(
     if !confirmed {
         return render_people(
             auth,
-            &hash,
-            enabled,
-            actor,
-            rows,
+            state,
             InviteForm::default(),
             Some(("people-confirm-required", true)),
             StatusCode::BAD_REQUEST,
@@ -1307,83 +1299,41 @@ pub(super) async fn deactivate_person(
     }
     let ctx = Ctx {
         pool: &auth.pool,
-        session_hash: &hash,
+        session_hash: &state.hash,
     };
     match actions::run::<actions::Deactivate>(&ctx, target).await {
-        Ok(()) => match people::list_for_admin(&ctx).await {
-            Ok((actor, rows)) => {
-                render_people(
-                    auth,
-                    &hash,
-                    enabled,
-                    actor,
-                    rows,
-                    InviteForm::default(),
-                    Some(("people-deactivated-ok", false)),
-                    StatusCode::OK,
-                )
-                .await
-            }
-            Err(_) => {
-                render_with_session(
-                    auth,
-                    Some(&hash),
-                    Page::Error("people-retry"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                .await
-            }
-        },
+        Ok(()) => {
+            refresh_people(
+                auth,
+                state,
+                ("people-deactivated-ok", false),
+                StatusCode::OK,
+            )
+            .await
+        }
         Err(ActionError::Invalid) => {
             render_people(
                 auth,
-                &hash,
-                enabled,
-                actor,
-                rows,
+                state,
                 InviteForm::default(),
                 Some(("people-deactivate-invalid", true)),
                 StatusCode::BAD_REQUEST,
             )
             .await
         }
-        Err(ActionError::Denied) => match people::list_for_admin(&ctx).await {
-            Ok((actor, rows)) => {
-                render_people(
-                    auth,
-                    &hash,
-                    enabled,
-                    actor,
-                    rows,
-                    InviteForm::default(),
-                    Some(("people-deactivate-denied", true)),
-                    StatusCode::FORBIDDEN,
-                )
-                .await
-            }
-            Err(ActionError::Denied) => {
-                render_with_session(
-                    auth,
-                    Some(&hash),
-                    Page::Error("access-denied"),
-                    StatusCode::FORBIDDEN,
-                )
-                .await
-            }
-            Err(_) => {
-                render_with_session(
-                    auth,
-                    Some(&hash),
-                    Page::Error("people-retry"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                .await
-            }
-        },
+        Err(ActionError::Denied) => {
+            refresh_people(
+                auth,
+                state,
+                ("people-deactivate-denied", true),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
         Err(_) => {
             render_with_session(
                 auth,
-                Some(&hash),
+                Some(&state.hash),
                 Page::Error("people-retry"),
                 StatusCode::SERVICE_UNAVAILABLE,
             )
@@ -1402,37 +1352,30 @@ pub(super) async fn erase_person(
     if same_origin(&headers, &auth.origin).is_err() {
         return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
     }
-    let (hash, enabled, actor, rows) = match people_context(&auth, &headers).await {
+    let state = match people_context(&auth, &headers).await {
         Ok(ok) => ok,
         Err(refusal) => return refusal,
     };
     let Ok(target) = id.parse::<Uuid>() else {
         return render_people(
             auth,
-            &hash,
-            enabled,
-            actor,
-            rows,
+            state,
             InviteForm::default(),
             Some(("people-erase-invalid", true)),
             StatusCode::BAD_REQUEST,
         )
         .await;
     };
-    let allowed = auth
-        .erasures
-        .lock()
-        .map_err(|_| ())
-        .map(|mut attempts| attempts.allow(Instant::now(), peer.ip(), &hex::encode(hash)));
+    let allowed =
+        auth.erasures.lock().map_err(|_| ()).map(|mut attempts| {
+            attempts.allow(Instant::now(), peer.ip(), &hex::encode(state.hash))
+        });
     match allowed {
         Ok(true) => {}
         Ok(false) => {
             return render_people(
                 auth,
-                &hash,
-                enabled,
-                actor,
-                rows,
+                state,
                 InviteForm::default(),
                 Some(("people-erase-limited", true)),
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1442,7 +1385,7 @@ pub(super) async fn erase_person(
         Err(_) => {
             return render_with_session(
                 auth,
-                Some(&hash),
+                Some(&state.hash),
                 Page::Error("people-retry"),
                 StatusCode::SERVICE_UNAVAILABLE,
             )
@@ -1452,10 +1395,7 @@ pub(super) async fn erase_person(
     let Ok(Form(form)) = form else {
         return render_people(
             auth,
-            &hash,
-            enabled,
-            actor,
-            rows,
+            state,
             InviteForm::default(),
             Some(("people-erase-invalid", true)),
             StatusCode::BAD_REQUEST,
@@ -1464,7 +1404,7 @@ pub(super) async fn erase_person(
     };
     let ctx = Ctx {
         pool: &auth.pool,
-        session_hash: &hash,
+        session_hash: &state.hash,
     };
     match actions::erase::erase(
         &ctx,
@@ -1474,30 +1414,16 @@ pub(super) async fn erase_person(
     )
     .await
     {
-        Ok(()) => match people::list_for_admin(&ctx).await {
-            Ok((actor, rows)) => {
-                render_people(
-                    auth,
-                    &hash,
-                    enabled,
-                    actor,
-                    rows,
-                    InviteForm::default(),
-                    Some(("people-erased-ok", false)),
-                    StatusCode::OK,
-                )
-                .await
-            }
-            Err(_) => {
-                render_with_session(
-                    auth,
-                    Some(&hash),
-                    Page::Error("people-retry"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                .await
-            }
-        },
+        Ok(()) => refresh_people(auth, state, ("people-erased-ok", false), StatusCode::OK).await,
+        Err(ActionError::Denied) => {
+            refresh_people(
+                auth,
+                state,
+                ("people-erase-denied", true),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
         Err(error) => {
             let (key, status) = match error {
                 ActionError::Invalid => ("people-erase-invalid", StatusCode::BAD_REQUEST),
@@ -1506,45 +1432,10 @@ pub(super) async fn erase_person(
                 ActionError::StepUp => ("people-erase-step-up", StatusCode::BAD_REQUEST),
                 ActionError::Held => ("people-erase-held", StatusCode::CONFLICT),
                 ActionError::Retention(_) => ("people-erase-retention", StatusCode::CONFLICT),
-                ActionError::Denied => {
-                    return match people::list_for_admin(&ctx).await {
-                        Ok((actor, rows)) => {
-                            render_people(
-                                auth,
-                                &hash,
-                                enabled,
-                                actor,
-                                rows,
-                                InviteForm::default(),
-                                Some(("people-erase-denied", true)),
-                                StatusCode::FORBIDDEN,
-                            )
-                            .await
-                        }
-                        Err(ActionError::Denied) => {
-                            render_with_session(
-                                auth,
-                                Some(&hash),
-                                Page::Error("access-denied"),
-                                StatusCode::FORBIDDEN,
-                            )
-                            .await
-                        }
-                        Err(_) => {
-                            render_with_session(
-                                auth,
-                                Some(&hash),
-                                Page::Error("people-retry"),
-                                StatusCode::SERVICE_UNAVAILABLE,
-                            )
-                            .await
-                        }
-                    };
-                }
                 _ => {
                     return render_with_session(
                         auth,
-                        Some(&hash),
+                        Some(&state.hash),
                         Page::Error("people-retry"),
                         StatusCode::SERVICE_UNAVAILABLE,
                     )
@@ -1553,10 +1444,7 @@ pub(super) async fn erase_person(
             };
             render_people(
                 auth,
-                &hash,
-                enabled,
-                actor,
-                rows,
+                state,
                 InviteForm::default(),
                 Some((key, true)),
                 status,
