@@ -72,15 +72,15 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | --- | --- | --- | --- |
 | `my_work.list` | self | Today, week, month, overdue for the caller | — |
 | `my_work.team_list` | `my_work.team` (Team/All) | Done, due and overdue counts per person | — |
-| `my_work.duty_save` | `my_work.duties` | Creates or edits a recurring duty | `duty.changed` |
+| `my_work.duty_save` | `my_work.duties` | Creates or edits a daily, weekly or monthly duty. The assignee must be inside the caller's scope | `duty.changed` |
 | `my_work.task_complete` | owner of task | Marks done | `task.completed` |
 
 ## projects
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `projects.project_save` | `projects.edit` | Create or edit project | `project.created` |
-| `projects.task_save` | `projects.edit` | Create or edit task, assign, due date | `task.created` |
+| `projects.project_save` | `projects.edit` | Create or edit a project with dates and members. The caller owns a new project. Every member and the project owner must be inside the caller's scope (own, team, all). Members replace the old list | `project.created`, `project.updated` |
+| `projects.task_save` | `projects.edit` | Create or edit a dated task on a project and give it to one of the project's members. The caller must be a member or cover the owner, and cover the assignee | `task.created`, `task.updated` |
 | `projects.time_log` | assignee | Log time on a task | `time.logged` |
 
 ## leads

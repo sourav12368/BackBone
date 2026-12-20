@@ -1,0 +1,22 @@
+# Projects plugin
+
+Tables (migration `migrations/projects/0001_projects.sql`):
+
+- `projects_project`: name (unique ignoring case), owner, optional start and end dates (end not before start).
+- `projects_member`: one row per person on a project. The owner is always a member.
+
+## `projects.project_save`
+
+- Capability `projects.edit`. The caller's scope decides who may be a member and whose project may be edited: `own` is the caller only, `team` is people who share an active team with the caller, `all` is everyone active.
+- A project is created owned by the caller. Editing needs the project's owner to be inside the caller's scope.
+- The member list replaces the old one, except the owner who always stays.
+- A person who is unknown, inactive or erased is refused as not found; a person outside the caller's scope is denied. Both leave the database unchanged.
+- Dates are `YYYY-MM-DD` and must exist.
+- Events: `project.created` or `project.updated`. One audit entry per call, from the runner.
+
+## `projects.task_save`
+
+- Table `projects_task` (migration `0002_tasks.sql`): project, assignee, title, due date, status (`todo`, `doing`, `done`; the status only changes through the board and completion actions).
+- Capability `projects.edit`. The caller must be a member of the project or have the project owner inside their scope, and the assignee inside their scope.
+- The assignee must be a member of the project, otherwise the input is refused. A task never moves to another project.
+- Events: `task.created` or `task.updated`, one audit entry per call.
