@@ -22,7 +22,8 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.consent_withdraw` | self | Withdraw the caller's active consent for a purpose; a purpose with no active consent is not found | `consent.withdrawn` |
 | `core.consent_list` | self session | List the caller's own consent records with purpose, capture method, notice version and dates | read only |
 | `core.regional_save` | `admin.settings` (All) | Updates company locale, time zone, currency and week start | `settings.changed` |
-| `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
+| `core.person_invite` | `admin.people` (All) | Implemented in core. Creates a person with status `invited` from a name and email; a duplicate email (any case) is a conflict. Sending the invite link and accepting it are not part of this action | `person.invited` |
+| `core.people_list` (read) | `admin.people` (All) | Lists everyone not yet erased, with status and role names; no audit row, like other list reads | (none) |
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
 | `core.person_erase` | `admin.people` (All) | Anonymises another non-owner after a second confirmation (current email), a fresh single-use authenticator code from the caller and a recorded reason; refused while a legal hold or a legal-obligation retention rule applies; removes credentials/access, detaches consent, records Article 19 notifications and leaves event history untouched | `person.erased` |
 | `core.person_hold_set` | `admin.people` (All) | Sets or releases a legal hold with a required reason, as an append-only record; blocks erasure while held | `person.hold_changed` |
@@ -44,7 +45,9 @@ The company processing register can be downloaded by an All-scope `admin.setting
 | `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV (at most 5,000 incidents, otherwise `action.too_large`) and audits the download | read only |
 
 The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv`. Recording a breach never sends a notification; it only records whether the company decided to notify.
-| `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
+| `core.role_save` | `admin.roles` (All) | Implemented in core. Creates or edits a role card and replaces its whole grid. Each cell is `off` (a refusal), `own`, `team` or `all`; a capability left out is unset. Capabilities must exist in the core list or a plugin manifest; names are unique ignoring case; the owner role cannot be edited | `role.changed` |
+| `core.role_assign` | `admin.roles` (All) | Implemented in core. Gives a person a role or takes it away, including an invited person. The owner role and erased people are refused; a repeat is a conflict | `person.role_changed` |
+| `core.roles_list` (read) | `admin.roles` (All) | Role cards with member counts and grids, owner role first; no audit row | (none) |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
 | `core.brand_update` | `superadmin` | Changes run-time brand overrides | `brand.changed` |

@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 const COOKIE: &str = "__Host-session";
 mod screens;
+mod shell;
 
 struct Auth {
     kit: Arc<backbone_core::brand::Kit>,
@@ -133,6 +134,8 @@ pub(crate) fn build(
             get(download_processing_register),
         )
         .route("/gdpr/breach-register.csv", get(download_breach_register))
+        .route("/menu", get(screens::menu))
+        .route("/app/{id}", get(screens::plugin_home))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Arc::new(Auth {
