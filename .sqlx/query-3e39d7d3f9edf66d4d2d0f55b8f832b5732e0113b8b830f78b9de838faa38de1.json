@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM role_deny WHERE role_id=$1 AND capability=$2 AND source='grid'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e39d7d3f9edf66d4d2d0f55b8f832b5732e0113b8b830f78b9de838faa38de1"
+}

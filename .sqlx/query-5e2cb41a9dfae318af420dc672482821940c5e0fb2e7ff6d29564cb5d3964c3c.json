@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT role_id, capability, scope FROM role_grant ORDER BY capability",
+  "query": "SELECT role_id, capability, scope\n         FROM role_grant\n         WHERE role_id = ANY($1)\n         ORDER BY capability",
   "describe": {
     "columns": [
       {
@@ -38,7 +38,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "UuidArray"
+      ]
     },
     "nullable": [
       false,
@@ -46,5 +48,5 @@
       false
     ]
   },
-  "hash": "00e0493b0e55ae4df9541da106a2ea211f9c9ed2dfa69281525aa2a905c26e5e"
+  "hash": "5e2cb41a9dfae318af420dc672482821940c5e0fb2e7ff6d29564cb5d3964c3c"
 }

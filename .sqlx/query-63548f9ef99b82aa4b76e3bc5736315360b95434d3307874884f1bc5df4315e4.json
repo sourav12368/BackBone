@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id, p.name, p.status,\n            EXISTS (\n                SELECT 1 FROM person_role pr\n                JOIN role r ON r.id = pr.role_id\n                JOIN person creator ON creator.id = r.created_by\n                WHERE pr.person_id = p.id AND creator.company_id = $1 AND r.superadmin\n            ) AS \"is_owner!\",\n            COALESCE((\n                SELECT array_agg(r.id ORDER BY lower(r.name), r.id)\n                FROM person_role pr\n                JOIN role r ON r.id = pr.role_id\n                JOIN person creator ON creator.id = r.created_by\n                WHERE pr.person_id = p.id AND creator.company_id = $1\n            ), '{}') AS \"role_ids!\"\n           FROM person p\n           WHERE p.company_id = $1 AND p.anonymized_at IS NULL\n           ORDER BY p.created_at DESC, p.id DESC\n           LIMIT 1000",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "is_owner!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "role_ids!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "63548f9ef99b82aa4b76e3bc5736315360b95434d3307874884f1bc5df4315e4"
+}

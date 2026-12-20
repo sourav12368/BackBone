@@ -5407,3 +5407,745 @@ async fn set_hold_scopes_targets_to_actor_company(pool: PgPool) {
     .unwrap();
     assert_eq!((holds, events, audits), (2, 2, 2));
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_actions_and_board_isolate_companies_and_prevent_escalation(pool: PgPool) {
+    use roles::Level::*;
+    let admin = fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    let local_role = run::<roles::Save>(
+        &admin,
+        role_input(None, "Local Coordinator", &[("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+    let invited = run::<people::Invite>(&admin, invite("Asha Rao", "asha@example.invalid"))
+        .await
+        .unwrap();
+    run::<roles::Assign>(
+        &admin,
+        roles::AssignInput {
+            person: invited,
+            role: local_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let erased_local = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status,anonymized_at)
+         SELECT $1,company_id,$2,'Erased person','erased@example.invalid','inactive',now()
+         FROM person WHERE id=$2",
+    )
+    .bind(erased_local)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Second company with its own role, owner role, and member.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = Uuid::now_v7();
+    let foreign_owner = Uuid::now_v7();
+    let foreign_staff = Uuid::now_v7();
+    let foreign_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Foreign Co','UTC','GBP',1,'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Foreign Owner','foreign-owner@example.invalid','active'),
+                ($3,$2,$1,'Foreign Staff','foreign-staff@example.invalid','active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .bind(foreign_staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_owner_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name,superadmin)
+         VALUES (gen_random_uuid(),$1,'Foreign Owner',true) RETURNING id",
+    )
+    .bind(foreign_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(foreign_owner)
+    .bind(&foreign_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_ctx = Ctx {
+        pool: &pool,
+        session_hash: &foreign_hash,
+    };
+    let foreign_role = run::<roles::Save>(
+        &foreign_ctx,
+        role_input(None, "Foreign Secret", &[("admin.people", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &foreign_ctx,
+        roles::AssignInput {
+            person: foreign_staff,
+            role: foreign_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Limited-scope caller (Team, not All) cannot read, edit, or assign roles.
+    let team_role = run::<roles::Save>(
+        &admin,
+        role_input(
+            None,
+            "Team RolesOnly",
+            &[("admin.roles", Team), ("admin.people", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &admin,
+        roles::AssignInput {
+            person: TARGET,
+            role: team_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_admin = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let app_target = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+
+    // Board and list return only same-company roles and same-company non-erased people.
+    let board = roles::board(&app_admin).await.unwrap();
+    let listed = roles::list(&app_admin).await.unwrap();
+    assert_eq!(board.roles, listed);
+    assert!(
+        board
+            .roles
+            .iter()
+            .all(|r| r.name != "Foreign Secret" && r.name != "Foreign Owner")
+    );
+    assert!(
+        board
+            .roles
+            .iter()
+            .any(|r| r.id == local_role && r.members == 1)
+    );
+    assert!(
+        board
+            .people
+            .iter()
+            .any(|p| p.id == invited && p.status == "invited" && p.role_ids == vec![local_role])
+    );
+    assert!(
+        board
+            .people
+            .iter()
+            .all(|p| p.id != erased_local && p.id != foreign_owner && p.id != foreign_staff)
+    );
+
+    // Foreign role edits and assignments return NotFound and never leak or mutate foreign rows.
+    for foreign in [foreign_role, foreign_owner_role] {
+        assert_eq!(
+            run::<roles::Save>(&app_admin, role_input(Some(foreign), "Hijacked", &[])).await,
+            Err(ActionError::NotFound)
+        );
+        assert_eq!(
+            run::<roles::Assign>(
+                &app_admin,
+                roles::AssignInput {
+                    person: TARGET,
+                    role: foreign,
+                    assigned: true,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: foreign_staff,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: erased_local,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: TARGET,
+                role: owner_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Save>(&app_admin, role_input(Some(owner_role), "Owner", &[])).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Save>(&app_admin, role_input(None, "Root", &[("superadmin", All)])).await,
+        Err(ActionError::Invalid)
+    );
+
+    // Team-scope admin.roles caller is refused on read, save, and assign.
+    assert_eq!(roles::board(&app_target).await, Err(ActionError::Denied));
+    assert_eq!(roles::list(&app_target).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<roles::Save>(
+            &app_target,
+            role_input(None, "Escalate", &[("admin.roles", All)])
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_target,
+            roles::AssignInput {
+                person: TARGET,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    let (foreign_name, foreign_grants): (String, i64) = sqlx::query_as(
+        "SELECT name, (SELECT count(*) FROM role_grant WHERE role_id=$1) FROM role WHERE id=$1",
+    )
+    .bind(foreign_role)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (foreign_name.as_str(), foreign_grants),
+        ("Foreign Secret", 1)
+    );
+    let target_local_roles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_role WHERE person_id=$1 AND role_id=$2")
+            .bind(TARGET)
+            .bind(local_role)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target_local_roles, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn owner_plugin_restriction_survives_role_edits_and_restores_original_grant(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    use roles::Level::*;
+
+    let owner = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    enable_plugins(&pool, &["my_work", "leads"]).await;
+
+    // Delegated role admin (TARGET) with admin.roles=all (NOT owner) and a Staff role with leads.view=own.
+    let role_admin_role = run::<roles::Save>(
+        &owner,
+        role_input(None, "Role Admin", &[("admin.roles", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &owner,
+        roles::AssignInput {
+            person: TARGET,
+            role: role_admin_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let staff_person = Uuid::now_v7();
+    let staff_hash = [8u8; 32];
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Staff Member','staff-member@example.invalid','active'
+         FROM person WHERE id=$2",
+    )
+    .bind(staff_person)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(staff_person)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let staff_role = run::<roles::Save>(
+        &owner,
+        role_input(
+            None,
+            "Sales Rep",
+            &[("my_work.view", All), ("leads.view", Own)],
+        ),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &owner,
+        roles::AssignInput {
+            person: staff_person,
+            role: staff_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let unset_role = run::<roles::Save>(
+        &owner,
+        role_input(None, "Unset Leads Role", &[("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_owner = Ctx {
+        pool: &app,
+        session_hash: owner.session_hash,
+    };
+    let app_delegated = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &staff_hash,
+    };
+
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+
+    // 1. Owner restricts leads for Sales Rep (has leads.view=own) and Unset Leads Role (unset).
+    for role_id in [staff_role, unset_role] {
+        run::<SetForRole>(
+            &app_owner,
+            RoleSwitch {
+                role_id,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 2. Role card / grid must truthfully report leads.view as Off (never duplicate, never Own).
+    let cards = roles::list(&app_delegated).await.unwrap();
+    let card = cards.iter().find(|c| c.id == staff_role).unwrap();
+    let leads_cells: Vec<_> = card
+        .grid
+        .iter()
+        .filter(|c| c.capability == "leads.view")
+        .collect();
+    assert_eq!(leads_cells.len(), 1);
+    assert_eq!(leads_cells[0].level, Off);
+
+    // 3. Delegated admin trying to bypass restriction with leads.view=All or stale Own is refused on both roles.
+    for role_id in [staff_role, unset_role] {
+        assert_eq!(
+            run::<roles::Save>(
+                &app_delegated,
+                role_input(
+                    Some(role_id),
+                    "Bypass Attempt",
+                    &[("my_work.view", All), ("leads.view", All)],
+                ),
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+    }
+    assert_eq!(
+        run::<roles::Save>(
+            &app_delegated,
+            role_input(
+                Some(staff_role),
+                "Stale Form",
+                &[("my_work.view", All), ("leads.view", Own)],
+            ),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 4. Rename / unrelated edit (omitting leads.view OR echoing Off) succeeds while preserving restriction AND underlying Own grant.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(Some(staff_role), "Field Rep", &[("my_work.view", Team)]),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(staff_role),
+            "Field Rep II",
+            &[("my_work.view", All), ("leads.view", Off)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 5. Owner restores leads via SetForRole; the original Own grant becomes effective again!
+    run::<SetForRole>(
+        &app_owner,
+        RoleSwitch {
+            role_id: staff_role,
+            plugin: "leads".into(),
+            available: true,
+            acknowledged: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+    let mut tx = app_staff.pool.begin().await.unwrap();
+    let restored_access = authorize_read(&app_staff, "leads", "leads.view", &mut tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(restored_access.scope == Scope::Own);
+}
+
+#[sqlx::test]
+async fn upgrade_preserves_legacy_plugin_view_denies_without_matching_grant(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    use roles::Level::*;
+
+    let migrations_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/core");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&migrations_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+        .collect();
+    files.sort();
+
+    // Apply pre-0019 schema (0001..0018).
+    for path in files
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() < "0019_")
+    {
+        let sql = std::fs::read_to_string(path).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let owner = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    enable_plugins(&pool, &["my_work", "leads"]).await;
+
+    let delegated_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Delegated') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$2,'admin.roles','all')",
+    )
+    .bind(ACTOR)
+    .bind(delegated_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind(delegated_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Staff member holds two roles:
+    // 1. Restricted Role: NO leads.view grant, pre-upgrade leads.view deny + non-plugin leads.edit deny.
+    // 2. Inherited Role: grants leads.view=all (inherited access if Restricted Role's deny is dropped).
+    let staff_person = Uuid::now_v7();
+    let staff_hash = [10u8; 32];
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Legacy Staff','legacy-staff@example.invalid','active'
+         FROM person WHERE id=$2",
+    )
+    .bind(staff_person)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(staff_person)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let restricted_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Restricted Legacy') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let inherited_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Inherited Leads') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$2,'leads.view','all')",
+    )
+    .bind(ACTOR)
+    .bind(inherited_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_deny (id,created_by,role_id,capability)
+         VALUES (gen_random_uuid(),$1,$2,'leads.view'),
+                (gen_random_uuid(),$1,$2,'leads.edit')",
+    )
+    .bind(ACTOR)
+    .bind(restricted_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for role_id in [restricted_role, inherited_role] {
+        sqlx::query(
+            "INSERT INTO person_role (id,created_by,person_id,role_id)
+             VALUES (gen_random_uuid(),$1,$2,$3)",
+        )
+        .bind(ACTOR)
+        .bind(staff_person)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Apply 0019 + 0020 in-place upgrade migrations.
+    for path in files
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() >= "0019_")
+    {
+        let sql = std::fs::read_to_string(path).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let app = deployed_app_pool(&pool).await;
+    let app_owner = Ctx {
+        pool: &app,
+        session_hash: owner.session_hash,
+    };
+    let app_delegated = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &staff_hash,
+    };
+
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // Ambiguous legacy plugin-view deny is owner-restricted; legacy non-plugin deny remains editable.
+    let cards = roles::list(&app_delegated).await.unwrap();
+    let card = cards.iter().find(|c| c.id == restricted_role).unwrap();
+    assert_eq!(card.owner_restricted, vec!["leads.view"]);
+    assert!(card.grid.contains(&roles::Cell {
+        capability: "leads.edit".to_owned(),
+        level: Off,
+    }));
+
+    // Omitting leads.view (and clearing leads.edit) preserves the legacy leads.view deny and keeps inherited access blocked.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+    let updated_cards = roles::list(&app_delegated).await.unwrap();
+    let updated = updated_cards
+        .iter()
+        .find(|c| c.id == restricted_role)
+        .unwrap();
+    assert!(!updated.grid.iter().any(|c| c.capability == "leads.edit"));
+    assert_eq!(updated.owner_restricted, vec!["leads.view"]);
+
+    // Delegated role admin still cannot clear or raise leads.view via Save.
+    assert_eq!(
+        run::<roles::Save>(
+            &app_delegated,
+            role_input(
+                Some(restricted_role),
+                "Renamed Legacy",
+                &[("leads.view", All)],
+            ),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // Explicit owner restore lifts the legacy restriction and exposes inherited access.
+    run::<SetForRole>(
+        &app_owner,
+        RoleSwitch {
+            role_id: restricted_role,
+            plugin: "leads".into(),
+            available: true,
+            acknowledged: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+
+    // A new grid edit setting leads.view=Off remains editable via Save.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All), ("leads.view", Off)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+    let post_grid_cards = roles::list(&app_delegated).await.unwrap();
+    assert!(
+        post_grid_cards
+            .iter()
+            .find(|c| c.id == restricted_role)
+            .unwrap()
+            .owner_restricted
+            .is_empty()
+    );
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+}

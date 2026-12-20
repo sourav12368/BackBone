@@ -87,6 +87,39 @@ impl Validate for RoleInput {
     }
 }
 
+async fn actor_company(actor: Uuid, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+    sqlx::query_scalar!(
+        "SELECT company_id FROM person
+         WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        actor
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::Denied)
+}
+
+async fn owner_restricted_capabilities(
+    role_id: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<BTreeSet<String>, ActionError> {
+    let rows = sqlx::query_scalar!(
+        "SELECT d.capability
+         FROM role_deny d
+         WHERE d.role_id = $1
+           AND (
+               d.source = 'owner_switch'
+               OR EXISTS (
+                   SELECT 1 FROM role_grant g
+                   WHERE g.role_id = d.role_id AND g.capability = d.capability
+               )
+           )",
+        role_id
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub struct Save;
 
 impl Action for Save {
@@ -99,11 +132,37 @@ impl Action for Save {
 
     async fn authorize(
         access: &Access,
-        _: &RoleInput,
-        _: &mut Tx<'_>,
+        input: &RoleInput,
+        tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
         if access.scope != Scope::All {
             return Err(ActionError::Denied);
+        }
+        let company_id = actor_company(access.actor, tx).await?;
+        if let Some(id) = input.id {
+            let role = sqlx::query!(
+                "SELECT r.superadmin
+                 FROM role r
+                 JOIN person creator ON creator.id = r.created_by
+                 WHERE r.id = $1 AND creator.company_id = $2
+                 FOR UPDATE OF r",
+                id,
+                company_id
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(ActionError::NotFound)?;
+            if role.superadmin {
+                return Err(ActionError::Denied);
+            }
+            let restricted = owner_restricted_capabilities(id, tx).await?;
+            if input
+                .grid
+                .iter()
+                .any(|cell| restricted.contains(&cell.capability) && cell.level != Level::Off)
+            {
+                return Err(ActionError::Denied);
+            }
         }
         Ok(Scope::All)
     }
@@ -114,15 +173,8 @@ impl Action for Save {
         tx: &mut Tx<'_>,
     ) -> Result<(Uuid, Vec<Event>), ActionError> {
         let name = input.name.trim();
-        let id = match input.id {
+        let (id, restricted) = match input.id {
             Some(id) => {
-                let role = sqlx::query!("SELECT superadmin FROM role WHERE id=$1 FOR UPDATE", id)
-                    .fetch_optional(&mut **tx)
-                    .await?
-                    .ok_or(ActionError::NotFound)?;
-                if role.superadmin {
-                    return Err(ActionError::Denied);
-                }
                 let clash = sqlx::query_scalar!(
                     r#"SELECT EXISTS(SELECT 1 FROM role WHERE lower(name)=lower($1) AND id<>$2) AS "e!""#,
                     name,
@@ -140,13 +192,23 @@ impl Action for Save {
                 )
                 .execute(&mut **tx)
                 .await?;
-                sqlx::query!("DELETE FROM role_grant WHERE role_id=$1", id)
-                    .execute(&mut **tx)
-                    .await?;
-                sqlx::query!("DELETE FROM role_deny WHERE role_id=$1", id)
-                    .execute(&mut **tx)
-                    .await?;
-                id
+                let restricted = owner_restricted_capabilities(id, tx).await?;
+                let restricted_list: Vec<String> = restricted.iter().cloned().collect();
+                sqlx::query!(
+                    "DELETE FROM role_grant WHERE role_id=$1 AND NOT (capability = ANY($2))",
+                    id,
+                    &restricted_list
+                )
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query!(
+                    "DELETE FROM role_deny WHERE role_id=$1 AND NOT (capability = ANY($2))",
+                    id,
+                    &restricted_list
+                )
+                .execute(&mut **tx)
+                .await?;
+                (id, restricted)
             }
             None => {
                 let id = Uuid::now_v7();
@@ -167,10 +229,13 @@ impl Action for Save {
                 )
                 .execute(&mut **tx)
                 .await?;
-                id
+                (id, BTreeSet::new())
             }
         };
         for cell in &input.grid {
+            if restricted.contains(&cell.capability) {
+                continue;
+            }
             match cell.level.scope() {
                 Some(scope) => {
                     sqlx::query!(
@@ -187,8 +252,8 @@ impl Action for Save {
                 }
                 None => {
                     sqlx::query!(
-                        "INSERT INTO role_deny (id, created_by, role_id, capability)
-                         VALUES ($1,$2,$3,$4)",
+                        "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+                         VALUES ($1,$2,$3,$4,'grid')",
                         Uuid::now_v7(),
                         access.actor,
                         id,
@@ -245,27 +310,28 @@ impl Action for Assign {
         if access.scope != Scope::All {
             return Err(ActionError::Denied);
         }
-        let role = sqlx::query!("SELECT superadmin FROM role WHERE id=$1", input.role)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(ActionError::NotFound)?;
+        let company_id = actor_company(access.actor, tx).await?;
+        let role = sqlx::query!(
+            "SELECT r.superadmin
+             FROM role r
+             JOIN person creator ON creator.id = r.created_by
+             WHERE r.id = $1 AND creator.company_id = $2",
+            input.role,
+            company_id
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::NotFound)?;
         // The owner role is never handed out or taken away from a screen.
         if role.superadmin {
             return Err(ActionError::Denied);
         }
-        let actor_company = sqlx::query_scalar!(
-            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
-            access.actor
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ActionError::Denied)?;
         let exists = sqlx::query_scalar!(
             r#"SELECT EXISTS(
                 SELECT 1 FROM person WHERE id=$1 AND company_id=$2 AND anonymized_at IS NULL
             ) AS "e!""#,
             input.person,
-            actor_company
+            company_id
         )
         .fetch_one(&mut **tx)
         .await?;
@@ -313,73 +379,170 @@ impl Action for Assign {
     }
 }
 
-#[derive(Serialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct RoleCard {
     pub id: Uuid,
     pub name: String,
     pub superadmin: bool,
     pub members: i64,
     pub grid: Vec<Cell>,
+    /// Capabilities locked by an owner plugin switch (`core.plugin_role_set`).
+    pub owner_restricted: Vec<String>,
 }
 
-/// All role cards with their grids, owner role first.
-pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<RoleCard>, ActionError> {
-    let mut tx = ctx.pool.begin().await?;
-    let access = authorize_read(ctx, "core", Save::CAPABILITY, &mut tx).await?;
-    if access.scope != Scope::All {
-        return Err(ActionError::Denied);
-    }
-    let actor_company = sqlx::query_scalar!(
-        "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
-        access.actor
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ActionError::Denied)?;
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RoleMember {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+    pub is_owner: bool,
+    pub role_ids: Vec<Uuid>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RolesBoard {
+    pub roles: Vec<RoleCard>,
+    pub people: Vec<RoleMember>,
+}
+
+async fn load_roles(company_id: Uuid, tx: &mut Tx<'_>) -> Result<Vec<RoleCard>, ActionError> {
     let roles = sqlx::query!(
         r#"SELECT r.id, r.name, r.superadmin,
             (SELECT count(*) FROM person_role pr
              JOIN person p ON p.id=pr.person_id
              WHERE pr.role_id=r.id AND p.company_id=$1 AND p.anonymized_at IS NULL) AS "members!"
-           FROM role r ORDER BY r.superadmin DESC, lower(r.name), r.id"#,
-        actor_company
+           FROM role r
+           JOIN person creator ON creator.id=r.created_by
+           WHERE creator.company_id=$1
+           ORDER BY r.superadmin DESC, lower(r.name), r.id"#,
+        company_id
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
-    let grants =
-        sqlx::query!("SELECT role_id, capability, scope FROM role_grant ORDER BY capability")
-            .fetch_all(&mut *tx)
-            .await?;
-    let denies = sqlx::query!("SELECT role_id, capability FROM role_deny ORDER BY capability")
-        .fetch_all(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    let role_ids: Vec<Uuid> = roles.iter().map(|r| r.id).collect();
+    let grants = sqlx::query!(
+        "SELECT role_id, capability, scope
+         FROM role_grant
+         WHERE role_id = ANY($1)
+         ORDER BY capability",
+        &role_ids
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let denies = sqlx::query!(
+        "SELECT role_id, capability, source
+         FROM role_deny
+         WHERE role_id = ANY($1)
+         ORDER BY capability",
+        &role_ids
+    )
+    .fetch_all(&mut **tx)
+    .await?;
     let order: Vec<String> = catalogue()?;
     Ok(roles
         .into_iter()
         .map(|r| {
-            let mut grid: Vec<Cell> = grants
+            let role_denies: Vec<_> = denies.iter().filter(|d| d.role_id == r.id).collect();
+            let role_grants: Vec<_> = grants.iter().filter(|g| g.role_id == r.id).collect();
+            let denied_caps: BTreeSet<&str> =
+                role_denies.iter().map(|d| d.capability.as_str()).collect();
+            // A role_deny overrides any underlying grant for the same capability so the
+            // grid always shows the effective Off state without duplicate entries.
+            let mut grid: Vec<Cell> = role_grants
                 .iter()
-                .filter(|g| g.role_id == r.id)
+                .filter(|g| !denied_caps.contains(g.capability.as_str()))
                 .filter_map(|g| {
                     Some(Cell {
                         capability: g.capability.clone(),
                         level: Level::from_scope(&g.scope)?,
                     })
                 })
-                .chain(denies.iter().filter(|d| d.role_id == r.id).map(|d| Cell {
+                .chain(role_denies.iter().map(|d| Cell {
                     capability: d.capability.clone(),
                     level: Level::Off,
                 }))
                 .collect();
             grid.sort_by_key(|c| order.iter().position(|o| *o == c.capability));
+            let mut owner_restricted: Vec<String> = role_denies
+                .iter()
+                .filter(|d| {
+                    d.source == "owner_switch"
+                        || role_grants.iter().any(|g| g.capability == d.capability)
+                })
+                .map(|d| d.capability.clone())
+                .collect();
+            owner_restricted.sort_by_key(|c| order.iter().position(|o| o == c));
             RoleCard {
                 id: r.id,
                 name: r.name,
                 superadmin: r.superadmin,
                 members: r.members,
                 grid,
+                owner_restricted,
             }
         })
         .collect())
+}
+
+async fn load_people(company_id: Uuid, tx: &mut Tx<'_>) -> Result<Vec<RoleMember>, ActionError> {
+    let rows = sqlx::query!(
+        r#"SELECT p.id, p.name, p.status,
+            EXISTS (
+                SELECT 1 FROM person_role pr
+                JOIN role r ON r.id = pr.role_id
+                JOIN person creator ON creator.id = r.created_by
+                WHERE pr.person_id = p.id AND creator.company_id = $1 AND r.superadmin
+            ) AS "is_owner!",
+            COALESCE((
+                SELECT array_agg(r.id ORDER BY lower(r.name), r.id)
+                FROM person_role pr
+                JOIN role r ON r.id = pr.role_id
+                JOIN person creator ON creator.id = r.created_by
+                WHERE pr.person_id = p.id AND creator.company_id = $1
+            ), '{}') AS "role_ids!"
+           FROM person p
+           WHERE p.company_id = $1 AND p.anonymized_at IS NULL
+           ORDER BY p.created_at DESC, p.id DESC
+           LIMIT 1000"#,
+        company_id
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RoleMember {
+            id: r.id,
+            name: r.name,
+            status: r.status,
+            is_owner: r.is_owner,
+            role_ids: r.role_ids,
+        })
+        .collect())
+}
+
+/// All same-company role cards with their grids, owner role first.
+pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<RoleCard>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "core", Save::CAPABILITY, &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let company_id = actor_company(access.actor, &mut tx).await?;
+    let cards = load_roles(company_id, &mut tx).await?;
+    tx.commit().await?;
+    Ok(cards)
+}
+
+/// Same-company role cards and same-company non-erased staff choices for `/admin/roles`.
+pub async fn board(ctx: &Ctx<'_>) -> Result<RolesBoard, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "core", Save::CAPABILITY, &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let company_id = actor_company(access.actor, &mut tx).await?;
+    let roles = load_roles(company_id, &mut tx).await?;
+    let people = load_people(company_id, &mut tx).await?;
+    tx.commit().await?;
+    Ok(RolesBoard { roles, people })
 }

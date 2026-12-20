@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT superadmin FROM role WHERE id=$1 FOR UPDATE",
+  "query": "SELECT r.superadmin\n                 FROM role r\n                 JOIN person creator ON creator.id = r.created_by\n                 WHERE r.id = $1 AND creator.company_id = $2\n                 FOR UPDATE OF r",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "c79225ef0704fc29b786eb738bba8427d2120ba6ad61329ae9c88d1cd033abca"
+  "hash": "69c77db3f136f052d08ea6d314720e6b346f8acecf8d308360645b5f5468aae0"
 }
