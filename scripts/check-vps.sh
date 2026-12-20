@@ -18,12 +18,25 @@ BRAND_KIT=default
 APP_IMAGE=install-app:local
 RESTIC_REPOSITORY=rest:http://store:8000/
 EOF
+if [[ -n ${1:-} ]]; then
+    # The old app needs the matching grants before migration 0016.
+    cp "$1/deploy/init-app.sh" /opt/install/deploy/init-app.sh
+    chmod 0644 /opt/install/deploy/init-app.sh
+    install -d -o 999 -m 0700 /var/lib/install/test-store
+    sed -i '/^  recovery:/,$ { /    volumes:/a\      - /var/lib/install/test-store:/store
+    }' /opt/install/deploy/production.yml
+    sed -i 's|^RESTIC_REPOSITORY=.*|RESTIC_REPOSITORY=/store|' site.conf
+    echo IMAGE_REPOSITORY=localhost:5000/drill >> site.conf
+fi
 installer=/opt/install/deploy/install.sh
 python3 -m http.server 80 --bind 127.0.0.1 --directory /var/empty >/dev/null 2>&1 &
 listener=$!
 sleep 1
 if script -qec "$installer" /dev/null; then exit 1; fi
 kill "$listener"
+wait "$listener" || true
+# The conflicting process must have released the port before enrolment.
+test -z "$(ss -H -ltn '( sport = :80 or sport = :443 )')"
 test ! -e keys
 # Resume after credential provisioning. Trust only this disposable local CA.
 python3 /opt/install/deploy/credentials.py init /etc/install/keys recipient
@@ -34,7 +47,11 @@ export CURL_CA_BUNDLE=/etc/install/root.crt
 ) &
 ca=$!
 cd - >/dev/null
-python3 scripts/check-install.py --vps
+if ! python3 scripts/check-install.py --vps; then
+    kill "$ca" 2>/dev/null || true
+    docker ps -a --filter label=com.docker.compose.project=private-install --format '{{.Names}} {{.State}}'
+    exit 1
+fi
 wait "$ca"
 db() { docker exec private-install-db-1 psql -XAt -U postgres -v ON_ERROR_STOP=1 -c "$1"; }
 before=$(db 'SELECT id FROM company')
