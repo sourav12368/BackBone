@@ -215,3 +215,86 @@ async fn a_caller_without_view_or_with_the_plugin_off_gets_nothing(pool: PgPool)
         Err(ActionError::PluginDisabled)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_calendar_groups_a_month_by_day_and_marks_today_in_company_time(pool: PgPool) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Crew job", vec![MATE]).await;
+    task(&pool, &OWNER_HASH, p, "Later", MATE, "2031-03-31").await;
+    task(&pool, &OWNER_HASH, p, "Second", MATE, "2031-03-10").await;
+    task(&pool, &OWNER_HASH, p, "First", OWNER, "2031-03-10").await;
+    task(&pool, &OWNER_HASH, p, "Next month", MATE, "2031-04-01").await;
+    task(&pool, &OWNER_HASH, p, "Before", MATE, "2031-02-28").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let march = calendar(&c, "2031-03").await.unwrap();
+    let shape: Vec<(&str, Vec<&str>)> = march
+        .days
+        .iter()
+        .map(|d| {
+            (
+                d.date.as_str(),
+                d.tasks.iter().map(|t| t.title.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("2031-03-10", vec!["Second", "First"]),
+            ("2031-03-31", vec!["Later"])
+        ]
+    );
+    // "Today" is read in the company's own timezone, whatever the server's is.
+    for zone in ["Atlantic/Azores", "Europe/Helsinki"] {
+        sqlx::query("UPDATE company SET timezone=$1")
+            .bind(zone)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let expected: String = sqlx::query_scalar("SELECT (now() AT TIME ZONE $1)::date::text")
+            .bind(zone)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            calendar(&c, "2031-03").await.unwrap().today,
+            expected,
+            "{zone}"
+        );
+    }
+    // February has 28 days in 2031 and the boundary day is included.
+    assert_eq!(calendar(&c, "2031-02").await.unwrap().days.len(), 1);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_calendar_respects_scope_and_rejects_a_bad_month(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Crew job", vec![]).await;
+    task(&pool, &OWNER_HASH, p, "Private", OWNER, "2031-03-10").await;
+    view_grant(&pool, MATE, "own").await;
+    view_grant(&pool, OWNER, "own").await;
+    let mate = calendar(&ctx(&pool, &MATE_HASH), "2031-03").await.unwrap();
+    assert!(mate.days.is_empty());
+    let owner = calendar(&ctx(&pool, &OWNER_HASH), "2031-03").await.unwrap();
+    assert_eq!(owner.days.len(), 1);
+    for bad in [
+        "2031-13",
+        "2031-00",
+        "2031",
+        "31-03",
+        "2031-3",
+        "2031-03-01",
+        "",
+    ] {
+        assert_eq!(
+            calendar(&ctx(&pool, &OWNER_HASH), bad).await,
+            Err(ActionError::Invalid),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        calendar(&ctx(&pool, &OUTSIDER_HASH), "2031-03").await,
+        Err(ActionError::Denied)
+    );
+}

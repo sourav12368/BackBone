@@ -1,6 +1,7 @@
 //! Reads. Every query resolves the caller's scope first and filters in SQL.
 use crate::actions::board::Column;
 use backbone_core::actions::{ActionError, Ctx, Scope, authorize_read};
+use backbone_core::dates;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -15,6 +16,10 @@ pub struct TaskFilter {
     /// Only tasks due before today in the company's timezone and not done.
     #[serde(default)]
     pub overdue: bool,
+    /// `YYYY-MM-DD`, first due day to include.
+    pub due_from: Option<String>,
+    /// `YYYY-MM-DD`, last due day to include.
+    pub due_to: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -42,6 +47,13 @@ fn status_name(column: Column) -> &'static str {
 /// `own` sees tasks on projects they belong to. `team` adds tasks on projects owned by,
 /// or assigned to, someone who shares a team with them. `all` sees every task.
 pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow>, ActionError> {
+    fetch(ctx, filter, LIMIT).await
+}
+
+async fn fetch(ctx: &Ctx<'_>, filter: TaskFilter, limit: i64) -> Result<Vec<TaskRow>, ActionError> {
+    for day in [&filter.due_from, &filter.due_to].into_iter().flatten() {
+        dates::parse(day).ok_or(ActionError::Invalid)?;
+    }
     let mut tx = ctx.pool.begin().await?;
     let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
     let scope = match access.scope {
@@ -59,6 +71,8 @@ pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow
              AND ($3::uuid IS NULL OR t.assignee_id = $3)
              AND ($4::text IS NULL OR t.status = $4)
              AND (NOT $5 OR (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date))
+             AND ($8::text IS NULL OR t.due_on >= $8::text::date)
+             AND ($9::text IS NULL OR t.due_on <= $9::text::date)
              AND ($6 = 'all'
                OR EXISTS (SELECT 1 FROM projects_member m WHERE m.project_id = t.project_id AND m.person_id = $1)
                OR ($6 = 'team' AND EXISTS (
@@ -72,7 +86,9 @@ pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow
         filter.status.map(status_name),
         filter.overdue,
         scope,
-        LIMIT
+        limit,
+        filter.due_from,
+        filter.due_to
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -89,6 +105,54 @@ pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow
             overdue: r.overdue,
         })
         .collect())
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CalendarDay {
+    /// `YYYY-MM-DD`
+    pub date: String,
+    pub tasks: Vec<TaskRow>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Calendar {
+    /// Today's date in the company's timezone, so the screen can mark it.
+    pub today: String,
+    /// Only days that have tasks, earliest first.
+    pub days: Vec<CalendarDay>,
+}
+
+/// The caller's tasks due in one month (`YYYY-MM`), grouped by due day. Days and "today"
+/// follow the company's timezone, not the browser's or the server's.
+pub async fn calendar(ctx: &Ctx<'_>, month: &str) -> Result<Calendar, ActionError> {
+    let first = format!("{month}-01");
+    let (year, number, _) = dates::parse(&first).ok_or(ActionError::Invalid)?;
+    let last_day = (28..=31)
+        .rev()
+        .find(|d| dates::parse(&format!("{year:04}-{number:02}-{d}")).is_some())
+        .ok_or(ActionError::Invalid)?;
+    let filter = TaskFilter {
+        due_from: Some(first),
+        due_to: Some(format!("{year:04}-{number:02}-{last_day}")),
+        ..Default::default()
+    };
+    let tasks = fetch(ctx, filter, 2000).await?;
+    let today = sqlx::query_scalar!(
+        r#"SELECT (now() AT TIME ZONE timezone)::date::text AS "today!" FROM company"#
+    )
+    .fetch_one(ctx.pool)
+    .await?;
+    let mut days: Vec<CalendarDay> = Vec::new();
+    for task in tasks {
+        match days.last_mut() {
+            Some(day) if day.date == task.due_on => day.tasks.push(task),
+            _ => days.push(CalendarDay {
+                date: task.due_on.clone(),
+                tasks: vec![task],
+            }),
+        }
+    }
+    Ok(Calendar { today, days })
 }
 
 #[cfg(test)]

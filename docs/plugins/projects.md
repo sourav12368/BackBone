@@ -52,3 +52,9 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - A read, so no event or audit entry. Needs `projects.view`; the scope decides which tasks come back (own: projects the caller belongs to; team: also projects owned by, or tasks assigned to, someone on a shared team; all: everything). Filtering happens in SQL, not on the screen.
 - Filters: project, assignee, board column, and overdue. Overdue means not done and due before today in the company's timezone.
 - Ordered by due date, then creation order, and capped at 200 rows. The list screen itself is not part of this change.
+
+## `projects::queries::calendar`
+
+- A read for one month (`YYYY-MM`). It returns only the days that have tasks, earliest first, with the same scope rules as `list_tasks`, and `today` as the date in the company's timezone (not the server's or browser's) so the screen can mark it. Up to 2000 tasks per month. A malformed month is refused.
+- `TaskFilter` also takes `due_from` and `due_to` (`YYYY-MM-DD`).
+- The calendar screen is not part of this change.
