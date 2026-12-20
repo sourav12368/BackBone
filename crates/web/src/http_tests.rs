@@ -1039,7 +1039,13 @@ async fn deployed_app_pool(pool: &PgPool) -> PgPool {
         .unwrap();
     let statements: String = body
         .lines()
-        .filter(|l| !l.trim_start().starts_with("--") && !l.starts_with('\\'))
+        .filter(|l| {
+            let trimmed = l.trim_start();
+            !trimmed.starts_with("--")
+                && !trimmed.starts_with('\\')
+                && !trimmed.starts_with("SELECT 'CREATE ROLE app")
+                && !trimmed.starts_with("ALTER ROLE app ")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     sqlx::raw_sql(
@@ -1048,15 +1054,10 @@ async fn deployed_app_pool(pool: &PgPool) -> PgPool {
     .execute(pool)
     .await
     .unwrap();
-    for statement in statements.split(';') {
-        let statement = statement.trim();
-        if statement.starts_with("GRANT") || statement.starts_with("REVOKE") {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
-                .execute(pool)
-                .await
-                .unwrap();
-        }
-    }
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statements))
+        .execute(pool)
+        .await
+        .unwrap();
     PgPoolOptions::new()
         .max_connections(2)
         .after_connect(|conn, _| {
@@ -4480,4 +4481,521 @@ async fn gdpr_tools_hides_oversized_breach_downloads_and_refuses_pdf_over_limit(
             .await
             .unwrap();
     assert_eq!(after_audits, before_audits);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn projects_task_list_enforces_session_plugin_scope_filters_and_deployed_grants(
+    pool: PgPool,
+) {
+    use backbone_core::actions::{Ctx, people, role_plugins, roles, run, sessions};
+    use backbone_plugin_projects::actions::{
+        ProjectInput, Save as ProjectSave,
+        board::{Column, Move, MoveInput},
+        tasks::{TaskInput, TaskSave},
+    };
+
+    backbone_plugin_projects::migrate(&pool).await.unwrap();
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+
+    // Signed-out requests are refused 401 without disclosing plugins or filters.
+    for path in ["/app/projects", "/app/projects?status=invalid"] {
+        let (status, html) = body_text(&router, path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "signed-out {path}");
+        assert!(!html.contains("Filter tasks"));
+    }
+
+    let owner_cookie = sign_in(&router, &owner, None).await;
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    // Disabled plugin returns 404 even when query parameters are malformed.
+    for path in ["/app/projects", "/app/projects?status=invalid"] {
+        let (status, html) = body_text(&router, path, Some(&owner_cookie)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "disabled {path}");
+        assert!(!html.contains("Filter tasks"));
+    }
+
+    // Enable my_work and its dependant projects via /api/plugins under SET ROLE app.
+    for plugin in ["my_work", "projects"] {
+        let (status, _) = send(
+            &router,
+            post(
+                "/api/plugins",
+                Some(&owner_cookie),
+                vec![ORIGIN],
+                &format!("plugin={plugin}&enabled=true"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    // Empty state before any tasks exist.
+    let (empty_status, empty_html) = body_text(&router, "/app/projects", Some(&owner_cookie)).await;
+    assert_eq!(empty_status, StatusCode::OK);
+    assert!(empty_html.contains("No tasks yet"));
+    assert!(empty_html.contains(r#"href="/app/projects" aria-current="page""#));
+
+    let (owner_id,): (uuid::Uuid,) =
+        sqlx::query_as("SELECT id FROM person WHERE email = 'owner@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Invite Mate (shares a team with Owner), Outsider (different team / no team),
+    // and NoAccess (no projects.view capability).
+    let mut make_staff =
+        async |name: &str, email: &str, raw_token: &str, cap: Option<(&str, roles::Level)>| {
+            let person_id = run::<people::Invite>(
+                &owner_ctx,
+                people::InviteInput {
+                    name: name.to_owned(),
+                    email: email.to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+                .bind(person_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let grid = match cap {
+                Some((c, level)) => vec![
+                    roles::Cell {
+                        capability: "my_work.view".to_owned(),
+                        level: roles::Level::Own,
+                    },
+                    roles::Cell {
+                        capability: c.to_owned(),
+                        level,
+                    },
+                ],
+                None => vec![roles::Cell {
+                    capability: "my_work.view".to_owned(),
+                    level: roles::Level::Own,
+                }],
+            };
+            let role_id = run::<roles::Save>(
+                &owner_ctx,
+                roles::RoleInput {
+                    id: None,
+                    name: format!("{name} Role"),
+                    grid,
+                },
+            )
+            .await
+            .unwrap();
+            run::<roles::Assign>(
+                &owner_ctx,
+                roles::AssignInput {
+                    person: person_id,
+                    role: role_id,
+                    assigned: true,
+                },
+            )
+            .await
+            .unwrap();
+            let hash = sessions::digest(raw_token).unwrap();
+            sqlx::query(
+                "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+             VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+            )
+            .bind(uuid::Uuid::now_v7())
+            .bind(person_id)
+            .bind(&hash[..])
+            .execute(&pool)
+            .await
+            .unwrap();
+            (person_id, role_id, format!("__Host-session={raw_token}"))
+        };
+
+    let (mate_id, mate_role_id, mate_cookie) = make_staff(
+        "Mate Staff",
+        "mate@example.invalid",
+        &"61".repeat(32),
+        Some(("projects.view", roles::Level::Own)),
+    )
+    .await;
+    let (outsider_id, outsider_role_id, outsider_cookie) = make_staff(
+        "Outsider Staff",
+        "outsider@example.invalid",
+        &"62".repeat(32),
+        Some(("projects.view", roles::Level::Own)),
+    )
+    .await;
+    let (_, _, no_access_cookie) = make_staff(
+        "No Projects",
+        "noprojects@example.invalid",
+        &"63".repeat(32),
+        None,
+    )
+    .await;
+
+    // Put Owner and Mate in the same active team.
+    let team_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO team (id, created_by, name, manager_id)
+         VALUES ($1, $2, 'Delivery Team', $2)",
+    )
+    .bind(team_id)
+    .bind(owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for member in [owner_id, mate_id] {
+        sqlx::query(
+            "INSERT INTO team_member (id, created_by, team_id, person_id)
+             VALUES (gen_random_uuid(), $1, $2, $3)",
+        )
+        .bind(owner_id)
+        .bind(team_id)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Create synthetic projects and tasks via public actions under SET ROLE app.
+    let crew_project = run::<ProjectSave>(
+        &owner_ctx,
+        ProjectInput {
+            id: None,
+            name: "Crew Project".to_owned(),
+            starts_on: None,
+            ends_on: None,
+            members: vec![mate_id],
+        },
+    )
+    .await
+    .unwrap();
+    let solo_project = run::<ProjectSave>(
+        &owner_ctx,
+        ProjectInput {
+            id: None,
+            name: "Solo Project".to_owned(),
+            starts_on: None,
+            ends_on: None,
+            members: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    let (yesterday, tomorrow, later): (String, String, String) = sqlx::query_as(
+        "SELECT (current_date - 1)::text, (current_date + 1)::text, (current_date + 3)::text",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let overdue_task = run::<TaskSave>(
+        &owner_ctx,
+        TaskInput {
+            id: None,
+            project: crew_project,
+            title: "Overdue Crew Task".to_owned(),
+            assignee: mate_id,
+            due_on: yesterday.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let done_late_task = run::<TaskSave>(
+        &owner_ctx,
+        TaskInput {
+            id: None,
+            project: crew_project,
+            title: "Done Late Crew Task".to_owned(),
+            assignee: mate_id,
+            due_on: yesterday.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let doing_task = run::<TaskSave>(
+        &owner_ctx,
+        TaskInput {
+            id: None,
+            project: crew_project,
+            title: "Doing Crew Task".to_owned(),
+            assignee: owner_id,
+            due_on: tomorrow.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<TaskSave>(
+        &owner_ctx,
+        TaskInput {
+            id: None,
+            project: solo_project,
+            title: "Solo Team Task".to_owned(),
+            assignee: owner_id,
+            due_on: later.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    run::<Move>(
+        &owner_ctx,
+        MoveInput {
+            task: done_late_task,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &owner_ctx,
+        MoveInput {
+            task: doing_task,
+            to: Column::Doing,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!overdue_task.is_nil());
+
+    // Refusal state: person without projects.view gets 403 even on malformed query, with no writes.
+    let before = snapshot(&pool).await;
+    for path in ["/app/projects", "/app/projects?status=invalid"] {
+        let (status, html) = body_text(&router, path, Some(&no_access_cookie)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no access {path}");
+        assert!(html.contains(r#"role="alert""#));
+        assert!(!html.contains("Overdue Crew Task"));
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Scope Own: Mate sees only Crew Project tasks; Outsider sees empty state.
+    let (mate_own_status, mate_own_html) =
+        body_text(&router, "/app/projects", Some(&mate_cookie)).await;
+    assert_eq!(mate_own_status, StatusCode::OK);
+    for needle in [
+        "Overdue Crew Task",
+        "Done Late Crew Task",
+        "Doing Crew Task",
+        "Overdue",
+    ] {
+        assert!(mate_own_html.contains(needle), "mate own missing {needle}");
+    }
+    assert!(!mate_own_html.contains("Solo Team Task"));
+
+    let (outsider_own_status, outsider_own_html) =
+        body_text(&router, "/app/projects", Some(&outsider_cookie)).await;
+    assert_eq!(outsider_own_status, StatusCode::OK);
+    assert!(outsider_own_html.contains("No tasks yet"));
+    assert!(!outsider_own_html.contains("Overdue Crew Task"));
+    assert!(!outsider_own_html.contains("Solo Team Task"));
+
+    // Raise Mate to Team scope: Solo Project task becomes visible via shared team with Owner.
+    run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: Some(mate_role_id),
+            name: "Mate Staff Role".to_owned(),
+            grid: vec![
+                roles::Cell {
+                    capability: "my_work.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+                roles::Cell {
+                    capability: "projects.view".to_owned(),
+                    level: roles::Level::Team,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    let (mate_team_status, mate_team_html) =
+        body_text(&router, "/app/projects", Some(&mate_cookie)).await;
+    assert_eq!(mate_team_status, StatusCode::OK);
+    assert!(mate_team_html.contains("Solo Team Task"));
+    assert!(mate_team_html.contains("Overdue Crew Task"));
+
+    // Raise Outsider to All scope: all 4 tasks are visible.
+    run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: Some(outsider_role_id),
+            name: "Outsider Staff Role".to_owned(),
+            grid: vec![
+                roles::Cell {
+                    capability: "my_work.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+                roles::Cell {
+                    capability: "projects.view".to_owned(),
+                    level: roles::Level::All,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    let (outsider_all_status, outsider_all_html) =
+        body_text(&router, "/app/projects", Some(&outsider_cookie)).await;
+    assert_eq!(outsider_all_status, StatusCode::OK);
+    assert!(outsider_all_html.contains("Tasks shown: 4 (up to 200)"));
+
+    // Ordering (earliest due first) and filters for Owner.
+    let (all_status, all_html) = body_text(&router, "/app/projects", Some(&owner_cookie)).await;
+    assert_eq!(all_status, StatusCode::OK);
+    assert!(all_html.contains("Tasks shown: 4 (up to 200)"));
+    let doing_pos = all_html.find("Doing Crew Task").unwrap();
+    let solo_pos = all_html.find("Solo Team Task").unwrap();
+    assert!(doing_pos < solo_pos);
+
+    let (_, proj_html) = body_text(
+        &router,
+        &format!("/app/projects?project={solo_project}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert!(proj_html.contains("Solo Team Task"));
+    assert!(!proj_html.contains("Overdue Crew Task"));
+    assert!(proj_html.contains("Clear filters"));
+
+    let (_, assignee_html) = body_text(
+        &router,
+        &format!("/app/projects?assignee={mate_id}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert!(assignee_html.contains("Overdue Crew Task"));
+    assert!(assignee_html.contains("Done Late Crew Task"));
+    assert!(!assignee_html.contains("Doing Crew Task"));
+
+    let (_, status_html) =
+        body_text(&router, "/app/projects?status=doing", Some(&owner_cookie)).await;
+    assert!(status_html.contains("Doing Crew Task"));
+    assert!(!status_html.contains("Overdue Crew Task"));
+    assert!(!status_html.contains("Done Late Crew Task"));
+
+    let (_, overdue_html) =
+        body_text(&router, "/app/projects?overdue=true", Some(&owner_cookie)).await;
+    assert!(overdue_html.contains("Overdue Crew Task"));
+    assert!(!overdue_html.contains("Done Late Crew Task"));
+    assert!(!overdue_html.contains("Doing Crew Task"));
+    assert!(!overdue_html.contains("Solo Team Task"));
+
+    // Empty filtered result preserves filter values and offers Clear filters.
+    let missing_project = uuid::Uuid::now_v7();
+    let (filtered_empty_status, filtered_empty_html) = body_text(
+        &router,
+        &format!("/app/projects?project={missing_project}&overdue=true"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(filtered_empty_status, StatusCode::OK);
+    assert!(filtered_empty_html.contains("No matching tasks"));
+    assert!(filtered_empty_html.contains("Clear filters"));
+
+    // Invalid query parameters return 400 Bad Request with accessible alert.
+    for bad in [
+        "/app/projects?project=bad",
+        "/app/projects?project=00000000-0000-0000-0000-000000000000",
+        "/app/projects?assignee=bad",
+        "/app/projects?status=bogus",
+        "/app/projects?overdue=yes",
+        "/app/projects?unknown=1",
+        "/app/projects?status=todo&status=done",
+        "/app/projects?flag",
+    ] {
+        let (bad_status, bad_html) = body_text(&router, bad, Some(&owner_cookie)).await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(bad_html.contains(r#"role="alert""#), "{bad}");
+        assert!(bad_html.contains("Check your task filters and try again."));
+    }
+
+    // Role-scoped plugin restriction denies access even when role has projects.view.
+    run::<role_plugins::SetForRole>(
+        &owner_ctx,
+        role_plugins::RoleSwitch {
+            role_id: mate_role_id,
+            plugin: "projects".to_owned(),
+            available: false,
+            acknowledged: true,
+        },
+    )
+    .await
+    .unwrap();
+    let (restricted_status, restricted_html) =
+        body_text(&router, "/app/projects", Some(&mate_cookie)).await;
+    assert_eq!(restricted_status, StatusCode::FORBIDDEN);
+    assert!(restricted_html.contains(r#"role="alert""#));
+    assert!(!restricted_html.contains("Overdue Crew Task"));
+
+    // Cross-company isolation: another company's project and task never leak to Owner.
+    sqlx::raw_sql("DROP INDEX company_single_install;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = uuid::Uuid::from_u128(0xf1);
+    let foreign_person = uuid::Uuid::from_u128(0xf2);
+    let foreign_project = uuid::Uuid::from_u128(0xf3);
+    sqlx::query(
+        "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+         VALUES ($1, $2, 'Other Co', 'UTC', 'GBP', 1, 'GB')",
+    )
+    .bind(foreign_company)
+    .bind(owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $3, 'Other', 'other@example.invalid', 'active')",
+    )
+    .bind(foreign_person)
+    .bind(foreign_company)
+    .bind(owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO projects_project (id, created_by, company_id, owner_id, name)
+         VALUES ($1, $2, $3, $2, 'Other Project')",
+    )
+    .bind(foreign_project)
+    .bind(foreign_person)
+    .bind(foreign_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on)
+         VALUES (gen_random_uuid(), $1, $2, $1, 'Foreign Secret Task', '2020-01-01')",
+    )
+    .bind(foreign_person)
+    .bind(foreign_project)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for path in [
+        "/app/projects".to_owned(),
+        format!("/app/projects?project={foreign_project}"),
+        format!("/app/projects?assignee={foreign_person}"),
+    ] {
+        let (st, html) = body_text(&router, &path, Some(&owner_cookie)).await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+        assert!(!html.contains("Foreign Secret Task"), "{path}");
+    }
+
+    // Expired session returns 401 under SET ROLE app.
+    sqlx::query("UPDATE session SET expires_at = clock_timestamp() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (expired_status, _) = body_text(&router, "/app/projects", Some(&owner_cookie)).await;
+    assert_eq!(expired_status, StatusCode::UNAUTHORIZED);
 }

@@ -334,6 +334,7 @@ dependencies = [
  "any_spawner",
  "axum",
  "backbone-core",
+ "backbone-plugin-projects",
  "crc32fast",
  "getrandom 0.4.4",
  "hex",

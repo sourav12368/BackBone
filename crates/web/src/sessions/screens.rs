@@ -21,6 +21,10 @@ use backbone_core::{
     },
     brand::{BrandOverride, Kit},
 };
+use backbone_plugin_projects::{
+    actions::board::Column as ProjectColumn,
+    queries::{self as project_queries, TaskFilter, TaskRow},
+};
 use leptos::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -228,6 +232,11 @@ enum Page {
     Signed(Vec<&'static str>, Box<Page>),
     /// Landing page of an enabled plugin, until the plugin has screens of its own.
     Plugin(&'static str),
+    /// Scoped, filterable task list for the Projects plugin.
+    ProjectsTasks {
+        filter: TaskFilter,
+        tasks: Vec<TaskRow>,
+    },
     /// The whole menu as a page, for small screens.
     Menu,
 }
@@ -493,6 +502,7 @@ fn document(
     let title = match &page {
         Page::Login(_) => t("sign-in"),
         Page::Plugin(id) => plugin_title(id),
+        Page::ProjectsTasks { .. } => plugin_title("projects"),
         Page::Menu => t("nav-menu"),
         Page::Signed(..) => String::new(),
         Page::Reset(..) => t("reset-title"),
@@ -522,6 +532,7 @@ fn document(
         Page::GdprRetention { .. } => "/admin/gdpr/retention".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
         Page::Plugin(id) => format!("/app/{id}"),
+        Page::ProjectsTasks { .. } => "/app/projects".to_owned(),
         Page::Menu => "/menu".to_owned(),
         _ => String::new(),
     };
@@ -1945,6 +1956,118 @@ fn document(
         },
         Page::Signed(..)=>().into_any(),
         Page::Plugin(_)=>shell::empty_state(t("plugin-empty-title"),t("plugin-empty-text")).into_any(),
+        Page::ProjectsTasks { filter, tasks } => {
+            let has_filters = filter.project.is_some()
+                || filter.assignee.is_some()
+                || filter.status.is_some()
+                || filter.overdue;
+            let project_value = filter.project.map(|id| id.to_string()).unwrap_or_default();
+            let assignee_value = filter.assignee.map(|id| id.to_string()).unwrap_or_default();
+            let list_view = if tasks.is_empty() {
+                let (empty_title, empty_text) = if has_filters {
+                    (
+                        t("projects-tasks-filtered-empty-title"),
+                        t("projects-tasks-filtered-empty-text"),
+                    )
+                } else {
+                    (t("projects-tasks-empty-title"), t("projects-tasks-empty-text"))
+                };
+                shell::empty_state(empty_title, empty_text).into_any()
+            } else {
+                let count = tasks.len().to_string();
+                let count_text = t_with("projects-tasks-count", &[("count", &count)]);
+                let cards = tasks
+                    .iter()
+                    .map(|task| {
+                        let status_label = match task.status.as_str() {
+                            "todo" => t("projects-status-todo"),
+                            "doing" => t("projects-status-doing"),
+                            "done" => t("projects-status-done"),
+                            other => plain(other),
+                        };
+                        let project_ref = task.project.to_string();
+                        let assignee_ref = task.assignee.to_string();
+                        view! {
+                            <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                                <div class="flex flex-wrap items-start justify-between gap-2">
+                                    <h3 class="text-lg font-semibold wrap-anywhere">{task.title.clone()}</h3>
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <span class="badge badge-outline">{status_label}</span>
+                                        {task.overdue.then(|| view! {
+                                            <span class="badge badge-error">{t("projects-task-overdue")}</span>
+                                        })}
+                                    </div>
+                                </div>
+                                <dl class="grid min-w-0 gap-1 text-sm text-base-content/80">
+                                    <div class="flex flex-wrap items-baseline gap-x-2">
+                                        <dt class="font-semibold">{t("projects-task-due")}</dt>
+                                        <dd><time datetime=task.due_on.clone()>{task.due_on.clone()}</time></dd>
+                                    </div>
+                                    <div class="flex flex-wrap items-baseline gap-x-2">
+                                        <dt class="font-semibold">{t("projects-task-project")}</dt>
+                                        <dd class="min-w-0 wrap-anywhere font-mono text-xs">{project_ref}</dd>
+                                    </div>
+                                    <div class="flex flex-wrap items-baseline gap-x-2">
+                                        <dt class="font-semibold">{t("projects-task-assignee")}</dt>
+                                        <dd class="min-w-0 wrap-anywhere font-mono text-xs">{assignee_ref}</dd>
+                                    </div>
+                                </dl>
+                            </li>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <section class="grid min-w-0 gap-3">
+                        <div class="flex flex-wrap items-baseline justify-between gap-2">
+                            <h2 class="text-xl font-semibold">{t("projects-tasks-title")}</h2>
+                            <p class="text-sm text-base-content/80">{count_text}</p>
+                        </div>
+                        <ul class="grid min-w-0 gap-3">{cards}</ul>
+                    </section>
+                }
+                .into_any()
+            };
+            view! {
+                <p class="text-base-content/80">{t("projects-tasks-info")}</p>
+                <section class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-4">
+                    <h2 class="text-xl font-semibold">{t("projects-filter-title")}</h2>
+                    <form method="get" action="/app/projects" class="grid min-w-0 gap-4">
+                        <div class="grid min-w-0 gap-4 sm:grid-cols-2">
+                            <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("projects-filter-project")}
+                                <input class="input w-full min-w-0 font-mono text-xs" name="project" type="text" value=project_value/>
+                                <span class="font-normal text-base-content/80">{t("projects-filter-id-hint")}</span>
+                            </label>
+                            <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("projects-filter-assignee")}
+                                <input class="input w-full min-w-0 font-mono text-xs" name="assignee" type="text" value=assignee_value/>
+                                <span class="font-normal text-base-content/80">{t("projects-filter-id-hint")}</span>
+                            </label>
+                        </div>
+                        <div class="grid min-w-0 gap-4 sm:grid-cols-2 sm:items-end">
+                            <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("projects-filter-status")}
+                                <select class="select w-full min-w-0" name="status">
+                                    <option value="" selected=filter.status.is_none()>{t("projects-filter-status-all")}</option>
+                                    <option value="todo" selected=filter.status == Some(ProjectColumn::Todo)>{t("projects-status-todo")}</option>
+                                    <option value="doing" selected=filter.status == Some(ProjectColumn::Doing)>{t("projects-status-doing")}</option>
+                                    <option value="done" selected=filter.status == Some(ProjectColumn::Done)>{t("projects-status-done")}</option>
+                                </select>
+                            </label>
+                            <label class="flex min-h-11 items-center gap-3 text-sm font-semibold cursor-pointer">
+                                <input class="checkbox" type="checkbox" name="overdue" value="true" checked=filter.overdue/>
+                                <span>{t("projects-filter-overdue")}</span>
+                            </label>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-3">
+                            <button class="btn btn-primary min-h-11 w-full sm:w-auto" type="submit">{t("projects-filter-apply")}</button>
+                            {has_filters.then(|| view! {
+                                <a class="btn btn-outline min-h-11 w-full sm:w-auto" href="/app/projects">{t("projects-filter-clear")}</a>
+                            })}
+                        </div>
+                    </form>
+                </section>
+                {list_view}
+            }
+            .into_any()
+        },
         Page::Menu=>{
             let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
             shell::menu_list(&menu,&active,kit).into_any()
@@ -2171,12 +2294,71 @@ pub(super) async fn menu(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> R
     .await
 }
 
+fn parse_projects_query(query: Option<&str>) -> Result<TaskFilter, ()> {
+    let mut filter = TaskFilter::default();
+    let Some(raw) = query.filter(|q| !q.is_empty()) else {
+        return Ok(filter);
+    };
+    let mut seen_project = false;
+    let mut seen_assignee = false;
+    let mut seen_status = false;
+    let mut seen_overdue = false;
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(());
+        };
+        match key {
+            "project" if !seen_project => {
+                seen_project = true;
+                if !value.is_empty() {
+                    let id = value.parse::<Uuid>().map_err(|_| ())?;
+                    if id.is_nil() {
+                        return Err(());
+                    }
+                    filter.project = Some(id);
+                }
+            }
+            "assignee" if !seen_assignee => {
+                seen_assignee = true;
+                if !value.is_empty() {
+                    let id = value.parse::<Uuid>().map_err(|_| ())?;
+                    if id.is_nil() {
+                        return Err(());
+                    }
+                    filter.assignee = Some(id);
+                }
+            }
+            "status" if !seen_status => {
+                seen_status = true;
+                filter.status = match value {
+                    "" => None,
+                    "todo" => Some(ProjectColumn::Todo),
+                    "doing" => Some(ProjectColumn::Doing),
+                    "done" => Some(ProjectColumn::Done),
+                    _ => return Err(()),
+                };
+            }
+            "overdue" if !seen_overdue => {
+                seen_overdue = true;
+                filter.overdue = match value {
+                    "" | "false" => false,
+                    "true" => true,
+                    _ => return Err(()),
+                };
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(filter)
+}
+
 /// Landing page for an enabled plugin. Disabled, unknown or forbidden plugins get a plain
 /// refusal, decided by the same server check as `/api/plugins/{id}`.
 pub(super) async fn plugin_home(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> Response {
     let Ok(hash) = session_hash(&headers) else {
         return render(
@@ -2205,6 +2387,62 @@ pub(super) async fn plugin_home(
         None => Err(ActionError::PluginDisabled),
     };
     match result {
+        Ok("projects") => {
+            let Ok(filter) = parse_projects_query(uri.query()) else {
+                return render_themed(
+                    auth,
+                    Some(&hash),
+                    theme,
+                    Page::Signed(enabled, Box::new(Page::Error("projects-invalid"))),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+            };
+            match project_queries::list_tasks(&ctx, filter.clone()).await {
+                Ok(tasks) => {
+                    let page =
+                        Page::Signed(enabled, Box::new(Page::ProjectsTasks { filter, tasks }));
+                    render_themed(auth, Some(&hash), theme, page, StatusCode::OK).await
+                }
+                Err(ActionError::Invalid) => {
+                    render_themed(
+                        auth,
+                        Some(&hash),
+                        theme,
+                        Page::Signed(enabled, Box::new(Page::Error("projects-invalid"))),
+                        StatusCode::BAD_REQUEST,
+                    )
+                    .await
+                }
+                Err(error)
+                    if matches!(error, ActionError::PluginDisabled | ActionError::Denied) =>
+                {
+                    let status = plugin_failure(error);
+                    let key = if status == StatusCode::NOT_FOUND {
+                        "page-missing"
+                    } else {
+                        "access-denied"
+                    };
+                    render_themed(
+                        auth,
+                        Some(&hash),
+                        theme,
+                        Page::Signed(enabled, Box::new(Page::Error(key))),
+                        status,
+                    )
+                    .await
+                }
+                Err(_) => {
+                    render_with_session(
+                        auth,
+                        Some(&hash),
+                        Page::Error("projects-retry"),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                    .await
+                }
+            }
+        }
         Ok(key) => {
             let page = Page::Signed(enabled, Box::new(Page::Plugin(key)));
             render_themed(auth, Some(&hash), theme, page, StatusCode::OK).await
@@ -6907,4 +7145,150 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     }
     assert!(!populated_retention.contains("action=\"/admin/gdpr"));
     assert_eq!(populated_retention.matches("<h1").count(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn parse_projects_query_accepts_filters_and_rejects_bad_input() {
+    let p = Uuid::from_u128(0x1111);
+    let a = Uuid::from_u128(0x2222);
+
+    let empty = parse_projects_query(None).unwrap();
+    assert_eq!(empty.project, None);
+    assert_eq!(empty.assignee, None);
+    assert_eq!(empty.status, None);
+    assert!(!empty.overdue);
+
+    let blank_form = parse_projects_query(Some("project=&assignee=&status=&overdue=")).unwrap();
+    assert_eq!(blank_form.project, None);
+    assert_eq!(blank_form.assignee, None);
+    assert_eq!(blank_form.status, None);
+    assert!(!blank_form.overdue);
+
+    let full = parse_projects_query(Some(&format!(
+        "project={p}&assignee={a}&status=doing&overdue=true"
+    )))
+    .unwrap();
+    assert_eq!(full.project, Some(p));
+    assert_eq!(full.assignee, Some(a));
+    assert_eq!(full.status, Some(ProjectColumn::Doing));
+    assert!(full.overdue);
+
+    let explicit_false = parse_projects_query(Some("status=done&overdue=false")).unwrap();
+    assert_eq!(explicit_false.status, Some(ProjectColumn::Done));
+    assert!(!explicit_false.overdue);
+
+    for bad in [
+        "flag",
+        "unknown=1",
+        "project=not-a-uuid",
+        "project=00000000-0000-0000-0000-000000000000",
+        "assignee=not-a-uuid",
+        "assignee=00000000-0000-0000-0000-000000000000",
+        "status=archived",
+        "overdue=yes",
+        "status=todo&status=done",
+        &format!("project={p}&project={p}"),
+    ] {
+        assert!(parse_projects_query(Some(bad)).is_err(), "{bad}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn projects_task_list_screen_renders_empty_filtered_and_populated_states() {
+    let project_id = Uuid::from_u128(0x3333);
+    let assignee_id = Uuid::from_u128(0x4444);
+
+    let empty_unfiltered = body_of(Page::Signed(
+        vec!["my_work", "projects"],
+        Box::new(Page::ProjectsTasks {
+            filter: TaskFilter::default(),
+            tasks: vec![],
+        }),
+    ))
+    .await;
+    for needle in [
+        "Projects",
+        "No tasks yet",
+        r#"action="/app/projects""#,
+        r#"href="/app/projects" aria-current="page""#,
+    ] {
+        assert!(
+            empty_unfiltered.contains(needle),
+            "empty unfiltered missing {needle}"
+        );
+    }
+    assert!(!empty_unfiltered.contains("Clear filters"));
+    assert_eq!(empty_unfiltered.matches("<h1").count(), 1);
+
+    let empty_filtered = body_of(Page::Signed(
+        vec!["my_work", "projects"],
+        Box::new(Page::ProjectsTasks {
+            filter: TaskFilter {
+                project: Some(project_id),
+                assignee: Some(assignee_id),
+                status: Some(ProjectColumn::Doing),
+                overdue: true,
+            },
+            tasks: vec![],
+        }),
+    ))
+    .await;
+    for needle in [
+        "No matching tasks",
+        "Clear filters",
+        &project_id.to_string(),
+        &assignee_id.to_string(),
+        r#"value="doing" selected"#,
+        r#"name="overdue" value="true" checked"#,
+    ] {
+        assert!(
+            empty_filtered.contains(needle),
+            "empty filtered missing {needle}"
+        );
+    }
+
+    let populated = body_of(Page::Signed(
+        vec!["my_work", "projects"],
+        Box::new(Page::ProjectsTasks {
+            filter: TaskFilter::default(),
+            tasks: vec![
+                TaskRow {
+                    id: Uuid::from_u128(0x5555),
+                    project: project_id,
+                    title: "Send client update".to_owned(),
+                    assignee: assignee_id,
+                    due_on: "2026-12-19".to_owned(),
+                    status: "todo".to_owned(),
+                    overdue: true,
+                },
+                TaskRow {
+                    id: Uuid::from_u128(0x6666),
+                    project: project_id,
+                    title: "Finish checklist".to_owned(),
+                    assignee: assignee_id,
+                    due_on: "2026-12-22".to_owned(),
+                    status: "done".to_owned(),
+                    overdue: false,
+                },
+            ],
+        }),
+    ))
+    .await;
+    for needle in [
+        "Tasks shown: 2 (up to 200)",
+        "Send client update",
+        "Finish checklist",
+        "To do",
+        "Done",
+        "Overdue",
+        "2026-12-19",
+        "2026-12-22",
+        &project_id.to_string(),
+        &assignee_id.to_string(),
+    ] {
+        assert!(populated.contains(needle), "populated missing {needle}");
+    }
+    assert_eq!(populated.matches("<h1").count(), 1);
 }

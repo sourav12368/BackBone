@@ -629,6 +629,85 @@ async function check() {
     assert.equal(new URL(page.url()).pathname, '/admin/gdpr');
     assert.equal(await page.locator('h1').innerText(), 'GDPR tools');
     await checkAxeAndOverflow(page, '/admin/gdpr#returned', 360);
+
+    // Verify Projects task list screen at 360 px (and 768 / 1280 px + dark mode):
+    // disabled 404 -> enabled nav + empty state -> filter form + filtered empty -> invalid query -> disabled 404.
+    await page.setViewportSize({width: 360, height: 850});
+    assert.equal((await page.goto(origin + '/app/projects')).status(), 404);
+    await checkAxeAndOverflow(page, '/app/projects#disabled', 360);
+
+    for (const plugin of ['my_work', 'projects']) {
+      const resp = await page.request.post(origin + '/api/plugins', {
+        headers: {Origin: origin},
+        form: {plugin, enabled: 'true'},
+      });
+      assert.equal(resp.status(), 204);
+    }
+
+    await page.goto(origin + '/menu');
+    assert((await page.locator('nav:visible a[href="/app/projects"]').count()) >= 1);
+    await checkAxeAndOverflow(page, '/menu#with-projects', 360);
+
+    await page.locator('nav[aria-label="Quick links"] a[href="/app/projects"]').focus();
+    await Promise.all([
+      page.waitForNavigation(),
+      page.keyboard.press('Enter'),
+    ]);
+    assert.equal(new URL(page.url()).pathname, '/app/projects');
+    assert.equal(await page.locator('h1').innerText(), 'Projects');
+    assert((await page.locator('main').innerText()).includes('No tasks yet'));
+    assert((await page.locator('nav:visible a[href="/app/projects"][aria-current="page"]').count()) >= 1);
+    for (const width of [360, 768, 1280]) {
+      await checkAxeAndOverflow(page, '/app/projects', width);
+    }
+
+    await page.setViewportSize({width: 360, height: 850});
+    await page.locator('form[action="/app/projects"] select[name="status"]').selectOption('todo');
+    await page.locator('form[action="/app/projects"] input[name="overdue"]').check();
+    await Promise.all([
+      page.waitForNavigation(),
+      page.locator('form[action="/app/projects"] button[type="submit"]').click(),
+    ]);
+    const filteredUrl = new URL(page.url());
+    assert.equal(filteredUrl.pathname, '/app/projects');
+    assert.equal(filteredUrl.searchParams.get('status'), 'todo');
+    assert.equal(filteredUrl.searchParams.get('overdue'), 'true');
+    assert((await page.locator('main').innerText()).includes('No matching tasks'));
+    await checkAxeAndOverflow(page, '/app/projects#filtered-empty', 360);
+
+    await Promise.all([
+      page.waitForNavigation(),
+      page.locator('form[action="/app/projects"] a[href="/app/projects"]').click(),
+    ]);
+    assert.equal(new URL(page.url()).search, '');
+    assert((await page.locator('main').innerText()).includes('No tasks yet'));
+
+    const invalidResp = await page.goto(origin + '/app/projects?status=invalid');
+    assert.equal(invalidResp.status(), 400);
+    assert((await page.locator('main [role="alert"]').innerText()).includes('Check your task filters and try again.'));
+    await checkAxeAndOverflow(page, '/app/projects#invalid', 360);
+
+    await page.goto(origin + '/app/projects');
+    await Promise.all([
+      page.waitForNavigation(),
+      page.locator('form[action="/theme"] button').click(),
+    ]);
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+    await checkAxeAndOverflow(page, '/app/projects#dark', 360);
+    await Promise.all([
+      page.waitForNavigation(),
+      page.locator('form[action="/theme"] button').click(),
+    ]);
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+
+    for (const plugin of ['projects', 'my_work']) {
+      const resp = await page.request.post(origin + '/api/plugins', {
+        headers: {Origin: origin},
+        form: {plugin, enabled: 'false'},
+      });
+      assert.equal(resp.status(), 204);
+    }
+    assert.equal((await page.goto(origin + '/app/projects')).status(), 404);
   } finally {
     await browser.close();
   }
