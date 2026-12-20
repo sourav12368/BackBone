@@ -2607,6 +2607,9 @@ async fn activity_sentences_cover_every_action_and_safe_fallbacks() {
     .await;
     assert!(page_html.contains("2026-12-20 18:30:05 UTC"));
     assert!(page_html.contains("2026-12-20 18:29:00 UTC"));
+    assert!(page_html.contains("newest first"));
+    assert!(page_html.contains("Reference numbers are shown instead of names"));
+    assert!(!page_html.to_ascii_lowercase().contains("opaque"));
     assert!(page_html.contains(r#"href="/admin/activity""#));
     assert!(page_html.contains(&format!(
         r#"href="/admin/activity?before={}""#,
@@ -2624,6 +2627,30 @@ async fn activity_sentences_cover_every_action_and_safe_fallbacks() {
     let main_end = page_html.find("</main>").unwrap();
     assert!(!page_html[main_start..main_end].contains("<form"));
     assert_eq!(page_html.matches("<h1").count(), 1);
+
+    let people_html = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::People {
+            actor: Uuid::from_u128(1),
+            rows: vec![PersonRow {
+                id: Uuid::from_u128(2),
+                name: "Staff Member".to_owned(),
+                email: "staff@example.invalid".to_owned(),
+                status: "active".to_owned(),
+                roles: vec![],
+                is_owner: false,
+                held: false,
+            }],
+            invite: InviteForm::default(),
+            notice: None,
+        }),
+    ))
+    .await;
+    assert!(people_html.contains("Cannot be undone."));
+    assert!(
+        people_html.contains("keeps activity history using reference numbers instead of names")
+    );
+    assert!(!people_html.to_ascii_lowercase().contains("opaque"));
 }
 
 #[cfg(test)]
