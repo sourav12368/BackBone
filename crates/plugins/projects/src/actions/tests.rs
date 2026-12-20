@@ -263,3 +263,52 @@ async fn a_caller_without_the_capability_or_with_the_plugin_off_is_refused(pool:
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_reaches_a_project_or_person_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    let before = counts(&pool).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let mut edit = input("Taken over", vec![]);
+    edit.id = Some(FOREIGN_PROJECT);
+    assert_eq!(run::<Save>(&c, edit).await, Err(ActionError::NotFound));
+    assert_eq!(
+        run::<Save>(&c, input("With a stranger", vec![FOREIGN])).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+    let name: String = sqlx::query_scalar("SELECT name FROM projects_project WHERE id=$1")
+        .bind(FOREIGN_PROJECT)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "Foreign project");
+}
+
+const FOREIGN: Uuid = Uuid::from_u128(0x21);
+const FOREIGN_PROJECT: Uuid = Uuid::from_u128(0xe1);
+
+/// A second company with one person who owns one project. An install has a single
+/// company, so lift that guard here to prove the actions refuse to cross companies.
+async fn foreign_company(pool: &PgPool) {
+    sqlx::raw_sql(
+        r#"
+        DROP INDEX company_single_install;
+        INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+        VALUES ('00000000-0000-0000-0000-0000000000a2','00000000-0000-0000-0000-000000000011','Two','UTC','GBP',1,'GB');
+        INSERT INTO person (id,company_id,created_by,name,email,status)
+        VALUES ('00000000-0000-0000-0000-000000000021','00000000-0000-0000-0000-0000000000a2',
+                '00000000-0000-0000-0000-000000000011','Foreign','f@example.invalid','active');
+        INSERT INTO projects_project (id,created_by,owner_id,name)
+        VALUES ('00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000021',
+                '00000000-0000-0000-0000-000000000021','Foreign project');
+        INSERT INTO projects_member (id,created_by,project_id,person_id)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000021',
+                '00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000021');
+        "#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
