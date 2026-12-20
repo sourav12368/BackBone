@@ -2616,3 +2616,108 @@ async fn role_plugin_switches_are_enforced_warned_and_audited(pool: PgPool) {
             .unwrap();
     assert_eq!(audited, 5);
 }
+
+/// Run the deployed grant script's GRANT and REVOKE statements, then connect as `app`.
+async fn deployed_app_pool(pool: &PgPool) -> PgPool {
+    use sqlx::postgres::PgPoolOptions;
+    let script = include_str!("../../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    let statements: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--") && !l.starts_with('\\'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for statement in statements.split(';') {
+        let statement = statement.trim();
+        if statement.starts_with("GRANT") || statement.starts_with("REVOKE") {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_switches_work_as_the_deployed_app_role(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    let admin = fixture(&pool).await;
+    sqlx::raw_sql(
+        "UPDATE role SET superadmin=true;
+        INSERT INTO role (id,created_by,name) SELECT gen_random_uuid(),created_by,'Staff' FROM company;
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',p,true
+        FROM unnest(ARRAY['my_work','leads']) p;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name='Staff'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let app = deployed_app_pool(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let set = |available| {
+        run::<SetForRole>(
+            &ctx,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: "leads".into(),
+                available,
+                acknowledged: false,
+            },
+        )
+    };
+    let denies = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM role_deny WHERE role_id=$1 AND capability='leads.view'",
+        )
+        .bind(staff_role)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    set(false).await.unwrap();
+    assert_eq!(denies().await, 1);
+    // Repeating is a no-op that still succeeds under the app grants.
+    set(false).await.unwrap();
+    assert_eq!(denies().await, 1);
+    set(true).await.unwrap();
+    assert_eq!(denies().await, 0);
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='plugin.role_changed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.plugin_role_set'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((events, audits), (3, 3));
+}
