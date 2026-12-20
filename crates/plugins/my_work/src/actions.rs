@@ -1,0 +1,189 @@
+//! My Work actions. Every write goes through `backbone_core::actions::run`.
+use backbone_core::actions::{
+    Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate,
+};
+use backbone_core::dates;
+use serde::Deserialize;
+use uuid::Uuid;
+
+const TITLE_MAX: usize = 120;
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Cadence {
+    Daily,
+    /// On this day of the week, 1 (Monday) to 7 (Sunday).
+    Weekly {
+        weekday: u8,
+    },
+    /// On this day of the month, 1 to 31. A shorter month runs on its last day.
+    Monthly {
+        day: u8,
+    },
+}
+
+impl Cadence {
+    fn columns(self) -> (&'static str, Option<i16>, Option<i16>) {
+        match self {
+            Self::Daily => ("daily", None, None),
+            Self::Weekly { weekday } => ("weekly", Some(weekday.into()), None),
+            Self::Monthly { day } => ("monthly", None, Some(day.into())),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct DutyInput {
+    /// `None` creates a duty; `Some` edits that duty.
+    pub id: Option<Uuid>,
+    pub title: String,
+    /// Who receives the tasks this duty creates.
+    pub assignee: Uuid,
+    pub cadence: Cadence,
+    /// `YYYY-MM-DD`
+    pub starts_on: String,
+    /// `YYYY-MM-DD`, not before `starts_on`. Empty means it never stops.
+    pub ends_on: Option<String>,
+}
+
+impl Validate for DutyInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        let title = self.title.trim();
+        if title.is_empty()
+            || title.chars().count() > TITLE_MAX
+            || title.chars().any(char::is_control)
+        {
+            return Err(ActionError::Invalid);
+        }
+        match self.cadence {
+            Cadence::Weekly { weekday } if !(1..=7).contains(&weekday) => {
+                return Err(ActionError::Invalid);
+            }
+            Cadence::Monthly { day } if !(1..=31).contains(&day) => {
+                return Err(ActionError::Invalid);
+            }
+            _ => {}
+        }
+        let start = dates::parse(&self.starts_on).ok_or(ActionError::Invalid)?;
+        if let Some(end) = &self.ends_on
+            && dates::parse(end).ok_or(ActionError::Invalid)? < start
+        {
+            return Err(ActionError::Invalid);
+        }
+        if self.assignee.is_nil() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+pub struct DutySave;
+
+impl Action for DutySave {
+    const NAME: &'static str = "my_work.duty_save";
+    const CAPABILITY: &'static str = "my_work.duties";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = DutyInput;
+    type Output = Uuid;
+
+    async fn authorize(
+        access: &Access,
+        input: &DutyInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        // Everything is bound to the caller's company before scope is applied: scope `all`
+        // means everyone in this company, never another one.
+        let company = sqlx::query_scalar!(
+            "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+            access.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        if let Some(id) = input.id {
+            let current = sqlx::query!(
+                "SELECT d.assignee_id, p.company_id FROM my_work_duty d
+                 JOIN person p ON p.id = d.assignee_id
+                 WHERE d.id=$1 FOR UPDATE OF d",
+                id
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+            .filter(|row| row.company_id == company)
+            .ok_or(ActionError::NotFound)?;
+            if !access.covers(current.assignee_id, tx).await? {
+                return Err(ActionError::Denied);
+            }
+        }
+        let active = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM person
+               WHERE id=$1 AND company_id=$2 AND status='active' AND anonymized_at IS NULL) AS "e!""#,
+            input.assignee,
+            company
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !active {
+            return Err(ActionError::NotFound);
+        }
+        if !access.covers(input.assignee, tx).await? {
+            return Err(ActionError::Denied);
+        }
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: DutyInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Uuid, Vec<Event>), ActionError> {
+        let id = input.id.unwrap_or_else(Uuid::now_v7);
+        let title = input.title.trim();
+        let (cadence, weekday, month_day) = input.cadence.columns();
+        if input.id.is_some() {
+            sqlx::query!(
+                "UPDATE my_work_duty SET assignee_id=$1, title=$2, cadence=$3, weekday=$4, month_day=$5,
+                 starts_on=$6::text::date, ends_on=$7::text::date, updated_at=now() WHERE id=$8",
+                input.assignee,
+                title,
+                cadence,
+                weekday,
+                month_day,
+                input.starts_on,
+                input.ends_on,
+                id
+            )
+            .execute(&mut **tx)
+            .await?;
+        } else {
+            sqlx::query!(
+                "INSERT INTO my_work_duty
+                 (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::date,$9::text::date)",
+                id,
+                access.actor,
+                input.assignee,
+                title,
+                cadence,
+                weekday,
+                month_day,
+                input.starts_on,
+                input.ends_on
+            )
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok((
+            id,
+            vec![Event {
+                kind: "duty.changed",
+                subject: id,
+            }],
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

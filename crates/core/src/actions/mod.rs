@@ -7,6 +7,7 @@ pub mod brand;
 pub mod breach;
 pub mod consent;
 mod deactivate;
+pub mod dpia;
 pub mod erase;
 pub mod gdpr;
 pub mod groups;
