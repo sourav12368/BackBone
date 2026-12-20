@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM \"group\" WHERE id=$1) AS \"group!\",\n                      EXISTS(SELECT 1 FROM person WHERE id=$2 AND anonymized_at IS NULL) AS \"person!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "group!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "person!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "59fb3ab07d488c5e104d970a80f33298ca574748cf50d0f522e4d2fbe2c434fb"
+}
