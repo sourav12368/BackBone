@@ -15,5 +15,5 @@ section = "plugin-projects"
 icon = "projects"
 
 [events]
-publishes = ["project.created","project.updated","task.created","task.updated","checklist.changed"]
+publishes = ["project.created","project.updated","task.created","task.updated","checklist.changed","comment.added"]
 listens = []

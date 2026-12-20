@@ -148,6 +148,11 @@ BEGIN
         EXECUTE 'GRANT INSERT (id, created_by, task_id, title) ON projects_checklist_item TO app';
         EXECUTE 'GRANT UPDATE (done_at, done_by, updated_at) ON projects_checklist_item TO app';
     END IF;
+    IF to_regclass('public.projects_comment') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_comment FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, task_id, body, created_at) ON projects_comment TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, task_id, body) ON projects_comment TO app';
+    END IF;
 END
 $$;
 
