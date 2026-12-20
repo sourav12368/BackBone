@@ -5892,3 +5892,260 @@ async fn owner_plugin_restriction_survives_role_edits_and_restores_original_gran
     tx.commit().await.unwrap();
     assert!(restored_access.scope == Scope::Own);
 }
+
+#[sqlx::test]
+async fn upgrade_preserves_legacy_plugin_view_denies_without_matching_grant(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    use roles::Level::*;
+
+    let migrations_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/core");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&migrations_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+        .collect();
+    files.sort();
+
+    // Apply pre-0019 schema (0001..0018).
+    for path in files
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() < "0019_")
+    {
+        let sql = std::fs::read_to_string(path).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let owner = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    enable_plugins(&pool, &["my_work", "leads"]).await;
+
+    let delegated_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Delegated') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$2,'admin.roles','all')",
+    )
+    .bind(ACTOR)
+    .bind(delegated_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind(delegated_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Staff member holds two roles:
+    // 1. Restricted Role: NO leads.view grant, pre-upgrade leads.view deny + non-plugin leads.edit deny.
+    // 2. Inherited Role: grants leads.view=all (inherited access if Restricted Role's deny is dropped).
+    let staff_person = Uuid::now_v7();
+    let staff_hash = [10u8; 32];
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Legacy Staff','legacy-staff@example.invalid','active'
+         FROM person WHERE id=$2",
+    )
+    .bind(staff_person)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(staff_person)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let restricted_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Restricted Legacy') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let inherited_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Inherited Leads') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$2,'leads.view','all')",
+    )
+    .bind(ACTOR)
+    .bind(inherited_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_deny (id,created_by,role_id,capability)
+         VALUES (gen_random_uuid(),$1,$2,'leads.view'),
+                (gen_random_uuid(),$1,$2,'leads.edit')",
+    )
+    .bind(ACTOR)
+    .bind(restricted_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for role_id in [restricted_role, inherited_role] {
+        sqlx::query(
+            "INSERT INTO person_role (id,created_by,person_id,role_id)
+             VALUES (gen_random_uuid(),$1,$2,$3)",
+        )
+        .bind(ACTOR)
+        .bind(staff_person)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Apply 0019 + 0020 in-place upgrade migrations.
+    for path in files
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() >= "0019_")
+    {
+        let sql = std::fs::read_to_string(path).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let app = deployed_app_pool(&pool).await;
+    let app_owner = Ctx {
+        pool: &app,
+        session_hash: owner.session_hash,
+    };
+    let app_delegated = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &staff_hash,
+    };
+
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // Ambiguous legacy plugin-view deny is owner-restricted; legacy non-plugin deny remains editable.
+    let cards = roles::list(&app_delegated).await.unwrap();
+    let card = cards.iter().find(|c| c.id == restricted_role).unwrap();
+    assert_eq!(card.owner_restricted, vec!["leads.view"]);
+    assert!(card.grid.contains(&roles::Cell {
+        capability: "leads.edit".to_owned(),
+        level: Off,
+    }));
+
+    // Omitting leads.view (and clearing leads.edit) preserves the legacy leads.view deny and keeps inherited access blocked.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+    let updated_cards = roles::list(&app_delegated).await.unwrap();
+    let updated = updated_cards
+        .iter()
+        .find(|c| c.id == restricted_role)
+        .unwrap();
+    assert!(!updated.grid.iter().any(|c| c.capability == "leads.edit"));
+    assert_eq!(updated.owner_restricted, vec!["leads.view"]);
+
+    // Delegated role admin still cannot clear or raise leads.view via Save.
+    assert_eq!(
+        run::<roles::Save>(
+            &app_delegated,
+            role_input(
+                Some(restricted_role),
+                "Renamed Legacy",
+                &[("leads.view", All)],
+            ),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // Explicit owner restore lifts the legacy restriction and exposes inherited access.
+    run::<SetForRole>(
+        &app_owner,
+        RoleSwitch {
+            role_id: restricted_role,
+            plugin: "leads".into(),
+            available: true,
+            acknowledged: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+
+    // A new grid edit setting leads.view=Off remains editable via Save.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All), ("leads.view", Off)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+    let post_grid_cards = roles::list(&app_delegated).await.unwrap();
+    assert!(
+        post_grid_cards
+            .iter()
+            .find(|c| c.id == restricted_role)
+            .unwrap()
+            .owner_restricted
+            .is_empty()
+    );
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+}

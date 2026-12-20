@@ -252,8 +252,8 @@ impl Action for Save {
                 }
                 None => {
                     sqlx::query!(
-                        "INSERT INTO role_deny (id, created_by, role_id, capability)
-                         VALUES ($1,$2,$3,$4)",
+                        "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+                         VALUES ($1,$2,$3,$4,'grid')",
                         Uuid::now_v7(),
                         access.actor,
                         id,
