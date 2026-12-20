@@ -50,9 +50,7 @@ impl Action for TaskSave {
     ) -> Result<Scope, ActionError> {
         let company = super::actor_company(access.actor, tx).await?;
         let owner = sqlx::query_scalar!(
-            "SELECT p.owner_id FROM projects_project p
-             JOIN person o ON o.id = p.owner_id
-             WHERE p.id=$1 AND o.company_id=$2 FOR SHARE OF p",
+            "SELECT owner_id FROM projects_project WHERE id=$1 AND company_id=$2 FOR SHARE",
             input.project,
             company
         )
@@ -61,8 +59,11 @@ impl Action for TaskSave {
         .ok_or(ActionError::NotFound)?;
         if let Some(id) = input.id {
             let project = sqlx::query_scalar!(
-                "SELECT project_id FROM projects_task WHERE id=$1 FOR UPDATE",
-                id
+                "SELECT t.project_id FROM projects_task t
+                 JOIN projects_project p ON p.id = t.project_id
+                 WHERE t.id=$1 AND p.company_id=$2 FOR UPDATE OF t",
+                id,
+                company
             )
             .fetch_optional(&mut **tx)
             .await?
@@ -85,7 +86,16 @@ impl Action for TaskSave {
         {
             return Err(ActionError::Denied);
         }
-        if !member(input.assignee).await.fetch_one(&mut **tx).await? {
+        // A membership row outlives a person's deactivation, so check the person too.
+        let active = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM person
+               WHERE id=$1 AND company_id=$2 AND status='active' AND anonymized_at IS NULL) AS "e!""#,
+            input.assignee,
+            company
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !active || !member(input.assignee).await.fetch_one(&mut **tx).await? {
             return Err(ActionError::Invalid);
         }
         if !access.covers(input.assignee, tx).await? {

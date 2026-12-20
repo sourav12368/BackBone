@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT EXISTS(SELECT 1 FROM projects_project\n               WHERE lower(name)=lower($1) AND id<>$2) AS \"e!\"",
+  "query": "SELECT EXISTS(SELECT 1 FROM projects_project\n               WHERE company_id=$1 AND lower(name)=lower($2) AND id<>$3) AS \"e!\"",
   "describe": {
     "columns": [
       {
@@ -12,6 +12,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Text",
         "Uuid"
       ]
@@ -20,5 +21,5 @@
       null
     ]
   },
-  "hash": "f2a212c4d2a3f323cbaf3aa7cb1a59302c421399997506a8461950fdd4d77d50"
+  "hash": "10225e82c4e880222b3731af28552b2b6388cc1d3a44df87702efe3988f6c42b"
 }

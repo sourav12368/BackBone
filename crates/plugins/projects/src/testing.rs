@@ -70,9 +70,9 @@ pub async fn foreign_company(pool: &PgPool) {
         INSERT INTO person (id,company_id,created_by,name,email,status)
         VALUES ('00000000-0000-0000-0000-000000000021','00000000-0000-0000-0000-0000000000a2',
                 '00000000-0000-0000-0000-000000000011','Foreign','f@example.invalid','active');
-        INSERT INTO projects_project (id,created_by,owner_id,name)
+        INSERT INTO projects_project (id,created_by,company_id,owner_id,name)
         VALUES ('00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000021',
-                '00000000-0000-0000-0000-000000000021','Foreign project');
+                '00000000-0000-0000-0000-0000000000a2','00000000-0000-0000-0000-000000000021','Foreign project');
         INSERT INTO projects_member (id,created_by,project_id,person_id)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000021',
                 '00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000021');

@@ -234,3 +234,16 @@ async fn scope_all_never_reaches_a_project_or_person_of_another_company(pool: Pg
         .unwrap();
     assert_eq!(name, "Foreign project");
 }
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_same_project_name_is_allowed_in_another_company_but_not_twice_in_one(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    run::<Save>(&c, input("Foreign project", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<Save>(&c, input("FOREIGN PROJECT", vec![])).await,
+        Err(ActionError::Conflict)
+    );
+}
