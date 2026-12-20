@@ -1907,7 +1907,11 @@ async fn activity_route_renders_m2_sentences_paginates_and_enforces_owner_and_co
         .unwrap();
     let other_company = uuid::Uuid::now_v7();
     let other_person = uuid::Uuid::now_v7();
-    let foreign_audit_id = uuid::Uuid::now_v7();
+    let owner_role_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE superadmin LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     sqlx::query(
         "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
          VALUES ($1, $2, 'Foreign Co', 'UTC', 'GBP', 1, 'GB')",
@@ -1927,15 +1931,47 @@ async fn activity_route_renders_m2_sentences_paginates_and_enforces_owner_and_co
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO audit_entry (id, created_by, actor, action, subject)
-         VALUES ($1, $2, $2, 'core.brand_update', $3)",
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES ($1, $2, $2, $3)",
     )
-    .bind(foreign_audit_id)
+    .bind(uuid::Uuid::now_v7())
     .bind(other_person)
-    .bind(other_company)
+    .bind(owner_role_id)
     .execute(&pool)
     .await
     .unwrap();
+    let other_raw = "33".repeat(32);
+    let other_hash = sessions::digest(&other_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(other_person)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &other_hash,
+    };
+    actions::run::<actions::brand::Update>(
+        &other_ctx,
+        actions::brand::BrandUpdate {
+            display_name: "Foreign Co".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: actions::brand::LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    let foreign_audit_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM audit_entry WHERE actor = $1")
+            .bind(other_person)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let (foreign_status, _) = body_text(
         &router,
         &format!("/admin/activity?before={foreign_audit_id}"),
