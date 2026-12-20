@@ -136,10 +136,12 @@ async function check() {
     // Light and dark themes (prefers-color-scheme and explicit shell toggle) maintain contrast.
     const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     await page.emulateMedia({colorScheme: 'dark'});
+    await page.reload();
     const systemDarkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     assert.notEqual(systemDarkBg, lightBg);
     await checkAxeAndOverflow(page, '/menu#system-dark', 360);
     await page.emulateMedia({colorScheme: 'light'});
+    await page.reload();
 
     await Promise.all([
       page.waitForNavigation(),
