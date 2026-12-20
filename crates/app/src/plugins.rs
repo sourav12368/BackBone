@@ -1,0 +1,105 @@
+//! The plugins compiled into this binary, in the order their migrations run.
+use backbone_core::db;
+use sqlx::PgPool;
+
+type Migrate = for<'a> fn(
+    &'a PgPool,
+) -> std::pin::Pin<
+    Box<dyn Future<Output = Result<(), sqlx::migrate::MigrateError>> + Send + 'a>,
+>;
+
+/// A plugin always comes after the plugins it requires.
+const LINKED: &[(&str, Migrate)] = &[
+    (backbone_plugin_my_work::ID, |p| {
+        Box::pin(backbone_plugin_my_work::migrate(p))
+    }),
+    (backbone_plugin_projects::ID, |p| {
+        Box::pin(backbone_plugin_projects::migrate(p))
+    }),
+    (backbone_plugin_leads::ID, |p| {
+        Box::pin(backbone_plugin_leads::migrate(p))
+    }),
+    (backbone_plugin_people::ID, |p| {
+        Box::pin(backbone_plugin_people::migrate(p))
+    }),
+    (backbone_plugin_payroll::ID, |p| {
+        Box::pin(backbone_plugin_payroll::migrate(p))
+    }),
+    (backbone_plugin_finance::ID, |p| {
+        Box::pin(backbone_plugin_finance::migrate(p))
+    }),
+];
+
+/// Core first, then every linked plugin.
+pub async fn migrate_all(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    db::migrate(pool).await?;
+    for (_, migrate) in LINKED {
+        migrate(pool).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_plugins_are_registered_and_ordered_after_their_prerequisites() {
+        let registry = backbone_core::plugin::registry().unwrap();
+        let mut seen: Vec<&str> = Vec::new();
+        for (id, _) in LINKED {
+            let manifest = registry.get(*id).expect("linked plugin has a manifest");
+            for need in manifest.prerequisites() {
+                assert!(seen.contains(&need), "{id} must come after {need}");
+            }
+            seen.push(id);
+        }
+        assert_eq!(
+            seen,
+            [
+                "my_work", "projects", "leads", "people", "payroll", "finance"
+            ]
+        );
+    }
+
+    #[test]
+    fn plugin_crates_depend_on_core_and_never_on_each_other() {
+        for (id, _) in LINKED {
+            let path = format!("{}/../plugins/{id}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+            let manifest = std::fs::read_to_string(path).unwrap();
+            let own = format!("backbone-plugin-{}", id.replace('_', "-"));
+            for line in manifest.lines() {
+                if line.contains("backbone-plugin-") && !line.contains(&format!("name = \"{own}\""))
+                {
+                    panic!("{id} depends on another plugin: {line}");
+                }
+            }
+            assert!(manifest.contains("backbone-core.workspace = true"));
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn migrate_all_runs_core_then_every_plugin_twice_without_error(pool: PgPool) {
+        migrate_all(&pool).await.unwrap();
+        migrate_all(&pool).await.unwrap();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.tables
+             WHERE table_schema = current_schema() AND table_name LIKE '\\_sqlx\\_migrations%' ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            tables,
+            [
+                "_sqlx_migrations",
+                "_sqlx_migrations_finance",
+                "_sqlx_migrations_leads",
+                "_sqlx_migrations_my_work",
+                "_sqlx_migrations_payroll",
+                "_sqlx_migrations_people",
+                "_sqlx_migrations_projects",
+            ]
+        );
+    }
+}

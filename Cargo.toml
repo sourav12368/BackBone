@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/app", "crates/core", "crates/web", "crates/worker", "crates/cli"]
+members = ["crates/app", "crates/core", "crates/web", "crates/worker", "crates/cli", "crates/plugins/my_work", "crates/plugins/projects", "crates/plugins/leads", "crates/plugins/people", "crates/plugins/payroll", "crates/plugins/finance"]
 resolver = "3"
 
 [workspace.package]
@@ -40,3 +40,9 @@ leptos_axum = "0.8"
 backbone-worker = { path = "crates/worker" }
 subtle = "2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+backbone-plugin-my-work = { path = "crates/plugins/my_work" }
+backbone-plugin-projects = { path = "crates/plugins/projects" }
+backbone-plugin-leads = { path = "crates/plugins/leads" }
+backbone-plugin-people = { path = "crates/plugins/people" }
+backbone-plugin-payroll = { path = "crates/plugins/payroll" }
+backbone-plugin-finance = { path = "crates/plugins/finance" }

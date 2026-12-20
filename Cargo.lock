@@ -205,8 +205,15 @@ dependencies = [
  "axum",
  "backbone-cli",
  "backbone-core",
+ "backbone-plugin-finance",
+ "backbone-plugin-leads",
+ "backbone-plugin-my-work",
+ "backbone-plugin-payroll",
+ "backbone-plugin-people",
+ "backbone-plugin-projects",
  "backbone-web",
  "backbone-worker",
+ "sqlx",
  "tokio",
 ]
 
@@ -244,6 +251,60 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "backbone-plugin-finance"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "backbone-plugin-leads"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "backbone-plugin-my-work"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "backbone-plugin-payroll"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "backbone-plugin-people"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "backbone-plugin-projects"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

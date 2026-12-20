@@ -23,7 +23,7 @@ pub mod view_as;
 pub use deactivate::Deactivate;
 pub use erase::{Erase, SetHold};
 
-pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
+pub type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ActionError {

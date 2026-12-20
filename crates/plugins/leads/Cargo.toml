@@ -1,0 +1,12 @@
+[package]
+name = "backbone-plugin-leads"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+backbone-core.workspace = true
+sqlx.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
