@@ -46,6 +46,19 @@ async function check() {
     assert.equal(await page.locator('[name=currency]').inputValue(), 'EUR');
     assert.equal(await page.locator('[name=timezone]').inputValue(), 'Europe/Paris');
     assert.equal(await page.locator('[name=week_start]').inputValue(), '7');
+    // The signed-in frame: full menu page, no overflow, reachable navigation, no serious axe issues.
+    for (const width of [360, 768, 1280]) {
+      await page.setViewportSize({width, height: 850});
+      await page.goto(origin + '/menu');
+      assert.equal(await page.locator('h1').count(), 1);
+      assert((await page.locator('nav:visible').count()) >= 1);
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.evaluate(axe.source);
+      const issues = await page.evaluate(async () => (await axe.run()).violations
+        .filter(v => ['serious','critical'].includes(v.impact)).map(v => v.id));
+      assert.deepEqual(issues, []);
+      console.log('/menu', width, 'frame, layout and axe passed');
+    }
   } finally {
     await browser.close();
   }
