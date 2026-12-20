@@ -5,7 +5,7 @@ use backbone_core::{
         Validate,
         activity::{self, ActivityAction, ActivityEntry, ActivityPage, ActivityQuery, ActorRef},
         brand::{BrandUpdate, LogoUpdate},
-        breach, consent,
+        breach, consent, dpia,
         erase::EraseInput,
         groups::{self, GroupInput, GroupPerson, GroupRow, GroupsBoard, MemberInput},
         people::{self, InviteInput, PersonRow},
@@ -139,6 +139,7 @@ impl GroupEditorForm {
 struct GdprSettingsTools {
     processing_count: usize,
     breach_count: usize,
+    dpia_count: usize,
     retention_count: usize,
     retention_in_force: usize,
 }
@@ -410,6 +411,9 @@ fn activity_action_key(action: ActivityAction) -> &'static str {
         ActivityAction::BreachRecorded => "activity-action-breach-recorded",
         ActivityAction::BreachRevised => "activity-action-breach-revised",
         ActivityAction::BreachRegisterExported => "activity-action-breach-register-exported",
+        ActivityAction::DpiaRecorded => "activity-action-dpia-recorded",
+        ActivityAction::DpiaRevised => "activity-action-dpia-revised",
+        ActivityAction::DpiaRegisterExported => "activity-action-dpia-register-exported",
         ActivityAction::RoleSaved => "activity-action-role-saved",
         ActivityAction::RoleAssigned => "activity-action-role-assigned",
         ActivityAction::GroupSaved => "activity-action-group-saved",
@@ -1713,6 +1717,34 @@ fn document(
                         </li>
                     }
                 };
+                let dpia_card = {
+                    let status_view = if s.dpia_count == 0 {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-dpia-empty")}</p>
+                            <a class=link_class href="/gdpr/dpia-register.csv">{t("gdpr-dpia-download")}</a>
+                        }
+                        .into_any()
+                    } else if s.dpia_count > dpia::REGISTER_ROW_CAP {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("gdpr-register-too-large")}</p>
+                        }
+                        .into_any()
+                    } else {
+                        let count = s.dpia_count.to_string();
+                        view! {
+                            <p class="text-sm font-medium">{t_with("gdpr-dpia-count", &[("count", &count)])}</p>
+                            <a class=link_class href="/gdpr/dpia-register.csv">{t("gdpr-dpia-download")}</a>
+                        }
+                        .into_any()
+                    };
+                    view! {
+                        <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
+                            <h3 class="text-lg font-semibold wrap-anywhere">{t("gdpr-dpia-title")}</h3>
+                            <p class="text-sm text-base-content/80">{t("gdpr-dpia-info")}</p>
+                            {status_view}
+                        </li>
+                    }
+                };
                 let retention_summary = if s.retention_count == 0 {
                     view! {
                         <p class="text-sm text-base-content/80">{t("gdpr-retention-empty-summary")}</p>
@@ -1732,6 +1764,7 @@ fn document(
                         <ul class="grid min-w-0 gap-4">
                             {processing_card}
                             {breach_card}
+                            {dpia_card}
                             <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
                                 <h3 class="text-lg font-semibold wrap-anywhere">{t("gdpr-retention-title")}</h3>
                                 <p class="text-sm text-base-content/80">{t("gdpr-retention-info")}</p>
@@ -3271,9 +3304,32 @@ pub(super) async fn gdpr_tools(State(auth): State<Arc<Auth>>, headers: HeaderMap
                     .await;
                 }
             };
+            let dpia_count = match dpia::list(&ctx).await {
+                Ok(list) => list.len(),
+                Err(ActionError::Denied) => {
+                    return render_themed(
+                        auth,
+                        Some(&hash),
+                        theme,
+                        Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+                        StatusCode::FORBIDDEN,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    return render_with_session(
+                        auth,
+                        Some(&hash),
+                        Page::Error("gdpr-retry"),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                    .await;
+                }
+            };
             Some(GdprSettingsTools {
                 processing_count,
                 breach_count,
+                dpia_count,
                 retention_count: rules.len(),
                 retention_in_force: rules.iter().filter(|r| r.in_force).count(),
             })
@@ -5717,6 +5773,7 @@ async fn every_screen_renders_with_every_label_present() {
             settings: Some(GdprSettingsTools {
                 processing_count: 8,
                 breach_count: 0,
+                dpia_count: 0,
                 retention_count: 8,
                 retention_in_force: 1,
             }),
@@ -5731,6 +5788,7 @@ async fn every_screen_renders_with_every_label_present() {
             settings: Some(GdprSettingsTools {
                 processing_count: 0,
                 breach_count: 2,
+                dpia_count: 3,
                 retention_count: 0,
                 retention_in_force: 0,
             }),
@@ -5745,6 +5803,7 @@ async fn every_screen_renders_with_every_label_present() {
             settings: Some(GdprSettingsTools {
                 processing_count: processing::REGISTER_ROW_CAP + 1,
                 breach_count: breach::REGISTER_ROW_CAP + 1,
+                dpia_count: dpia::REGISTER_ROW_CAP + 1,
                 retention_count: 8,
                 retention_in_force: 0,
             }),
@@ -6090,6 +6149,9 @@ async fn activity_sentences_cover_every_action_and_safe_fallbacks() {
         ActivityAction::BreachRecorded,
         ActivityAction::BreachRevised,
         ActivityAction::BreachRegisterExported,
+        ActivityAction::DpiaRecorded,
+        ActivityAction::DpiaRevised,
+        ActivityAction::DpiaRegisterExported,
         ActivityAction::RoleSaved,
         ActivityAction::RoleAssigned,
         ActivityAction::GroupSaved,
@@ -6676,6 +6738,7 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
             settings: Some(GdprSettingsTools {
                 processing_count: 8,
                 breach_count: 0,
+                dpia_count: 0,
                 retention_count: 8,
                 retention_in_force: 0,
             }),
@@ -6692,6 +6755,8 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
         "GDPR tools",
         r#"href="/gdpr/processing-register.csv""#,
         r#"href="/gdpr/breach-register.csv""#,
+        r#"href="/gdpr/dpia-register.csv""#,
+        "No impact assessments recorded yet.",
         r#"href="/admin/gdpr/retention""#,
         r#"href="/admin/people""#,
         r#"href="/gdpr/consent""#,
@@ -6704,7 +6769,6 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
         assert!(full_html.contains(needle), "gdpr tools missing {needle}");
     }
     assert!(!full_html.contains("breach-register.pdf"));
-    assert!(!full_html.to_lowercase().contains("dpia"));
     assert_eq!(full_html.matches("<h1").count(), 1);
 
     let settings_only = body_of(Page::Signed(
@@ -6713,6 +6777,7 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
             settings: Some(GdprSettingsTools {
                 processing_count: processing::REGISTER_ROW_CAP + 1,
                 breach_count: 1,
+                dpia_count: dpia::REGISTER_ROW_CAP + 1,
                 retention_count: 0,
                 retention_in_force: 0,
             }),
@@ -6728,6 +6793,13 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     assert!(!settings_only_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(settings_only_main.contains("5,000-row single-download limit"));
     assert!(settings_only_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!settings_only_main.contains(r#"href="/gdpr/dpia-register.csv""#));
+    assert_eq!(
+        settings_only_main
+            .matches("5,000-row single-download limit")
+            .count(),
+        2
+    );
     assert!(settings_only_main.contains("No retention rules configured yet."));
     assert!(settings_only_main.contains("1 active consent records (2 total)."));
 
@@ -6751,6 +6823,7 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     assert!(people_only_main.contains("1 currently under legal hold."));
     assert!(!people_only_main.contains(r#"href="/gdpr/processing-register.csv""#));
     assert!(!people_only_main.contains(r#"href="/gdpr/breach-register.csv""#));
+    assert!(!people_only_main.contains(r#"href="/gdpr/dpia-register.csv""#));
     assert!(!people_only_main.contains(r#"href="/admin/gdpr/retention""#));
 
     let empty_retention = body_of(Page::Signed(

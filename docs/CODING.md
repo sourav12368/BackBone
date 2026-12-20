@@ -52,7 +52,7 @@ A plugin crate depends on `core` and on nothing else in `crates/plugins/`. Cross
 | Passwords and TOTP | `argon2`, `totp-rs` |
 | Field encryption | `chacha20poly1305` with the key from the environment, never from the database |
 | Labels | `fluent` |
-| PDFs | `typst` (as a library) |
+| PDFs | Use Krilla with bundled typst-assets fonts for the breach register only ([0035](decisions/0035-register-pdf.md)). Reconsider Typst as a library before adding other document types. |
 | Email | `lettre` |
 | Errors | `thiserror` in libraries, `anyhow` only in `app` and `cli` |
 | Logs | `tracing` with a redaction layer |
