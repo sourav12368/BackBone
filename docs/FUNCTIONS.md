@@ -22,7 +22,8 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.consent_withdraw` | self | Withdraw the caller's active consent for a purpose; a purpose with no active consent is not found | `consent.withdrawn` |
 | `core.consent_list` | self session | List the caller's own consent records with purpose, capture method, notice version and dates | read only |
 | `core.regional_save` | `admin.settings` (All) | Updates company locale, time zone, currency and week start | `settings.changed` |
-| `core.person_invite` | `admin.people` | Creates a person, sends invite link | `person.invited` |
+| `core.person_invite` | `admin.people` (All) | Implemented in core. Creates a person with status `invited` from a name and email; a duplicate email (any case) is a conflict. Sending the invite link and accepting it are not part of this action | `person.invited` |
+| `core.people_list` (read) | `admin.people` (All) | Lists everyone not yet erased, with status and role names; no audit row, like other list reads | (none) |
 | `core.person_deactivate` | `admin.people` (All) | Implemented in core. Deactivates another non-owner, ends all sessions and keeps history | `person.deactivated` |
 | `core.person_erase` | `admin.people` (All) | Anonymises another non-owner after a second confirmation (current email), a fresh single-use authenticator code from the caller and a recorded reason; refused while a legal hold or a legal-obligation retention rule applies; removes credentials/access, detaches consent, records Article 19 notifications and leaves event history untouched | `person.erased` |
 | `core.person_hold_set` | `admin.people` (All) | Sets or releases a legal hold with a required reason, as an append-only record; blocks erasure while held | `person.hold_changed` |
