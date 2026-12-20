@@ -3,6 +3,7 @@ use super::*;
 mod activity;
 mod breach_register;
 mod dpia_register;
+mod events;
 
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
