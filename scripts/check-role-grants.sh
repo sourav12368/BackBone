@@ -211,6 +211,7 @@ verify_projects_grants() {
     expect_app_denied "task UPDATE project" "UPDATE projects_task SET project_id = project_id WHERE id = '$task_id';"
     expect_app_denied "task INSERT status" \
         "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on, status) VALUES (gen_random_uuid(), '$person_id', '$project_id', '$person_id', 'x', '2027-01-15', 'done');"
+    test "$(run_app_sql "SELECT count(*) FROM projects_task t JOIN person me ON me.id = '$person_id' JOIN company c ON c.id = me.company_id JOIN projects_project p ON p.id = t.project_id AND p.company_id = c.id WHERE t.due_on < (now() AT TIME ZONE c.timezone)::date + 3650;")" = "1"
     local item_id="00000000-0000-4000-8000-000000000034"
     run_app_sql "INSERT INTO projects_checklist_item (id, created_by, task_id, title)
                  VALUES ('$item_id', '$person_id', '$task_id', 'Call the hall');" >/dev/null

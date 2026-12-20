@@ -46,3 +46,9 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Moves a task between the board columns `todo`, `doing` and `done` (the task's `status`). Capability `projects.edit`; the caller must be a member of the project or have its owner inside their scope.
 - The action returns the column the card is in afterwards, so the board screen can update without a page reload. The drag-and-drop screen itself is not part of this change.
 - Event `task.moved` only when the column actually changed; one audit entry per call either way.
+
+## `projects::queries::list_tasks`
+
+- A read, so no event or audit entry. Needs `projects.view`; the scope decides which tasks come back (own: projects the caller belongs to; team: also projects owned by, or tasks assigned to, someone on a shared team; all: everything). Filtering happens in SQL, not on the screen.
+- Filters: project, assignee, board column, and overdue. Overdue means not done and due before today in the company's timezone.
+- Ordered by due date, then creation order, and capped at 200 rows. The list screen itself is not part of this change.
