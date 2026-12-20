@@ -3,6 +3,7 @@ use backbone_core::db;
 use sqlx::PgPool;
 
 pub mod actions;
+pub mod occurrences;
 
 pub const ID: &str = "my_work";
 
