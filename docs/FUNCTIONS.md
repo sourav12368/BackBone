@@ -28,14 +28,14 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.person_erase` | `admin.people` (All) | Implemented in core and `/admin/people/{id}/erase` (rate-limited). Anonymises another non-owner in the actor's own company while the actor is active, after a second confirmation (current email), a fresh single-use authenticator code from the caller and a recorded reason; other companies' people, erased people and owners are refused without writing, events, audit or disclosing holds or retention; refused while a legal hold or a legal-obligation retention rule applies; removes credentials/access, detaches consent, records Article 19 notifications and leaves event history untouched | `person.erased` |
 | `core.person_hold_set` | `admin.people` (All) | Sets or releases a legal hold for another non-erased person in the actor's own company with a required reason, as an append-only record; other companies' people and erased people are refused without writing; blocks erasure while held | `person.hold_changed` |
 | `core.retention_save` | `admin.settings` (All) | Creates or updates one retention period for a type in the closed set, requires a justification and appends a revision; saving never deletes | `retention.changed` |
-| `core.retention_list` | `admin.settings` (All) | Lists configured retention periods with the `in_force` switch | read only |
+| `core.retention_list` | `admin.settings` (All) | Lists configured retention periods with the `in_force` switch (surfaced read-only at `GET /admin/gdpr/retention` and summarised at `GET /admin/gdpr`) | read only |
 | `core.retention_history` | `admin.settings` (All) | Lists the append-only change history for one data type, newest first | read only |
 | `core.processing_activity_save` | `admin.settings` (All) | Creates or updates the company's GDPR processing register | `processing.activity_changed` |
 | `core.processing_activity_list` | `admin.settings` (All) | Lists the company's processing activities | read only |
 | `core.processing_activity_history` | `admin.settings` (All) | Lists append-only snapshots for one processing activity | read only |
 | `core.processing_activity_export` | `admin.settings` (All) | Exports the company processing register as CSV (at most 5,000 activities, otherwise `action.too_large`) and audits the download | read only |
 
-The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`.
+The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`. `GET /admin/gdpr` surfaces only the privacy tools each administrator is allowed to use (`admin.settings` All for processing CSV, breach CSV and read-only retention rules; `admin.people` All for erasure in `/admin/people`; self-session `/gdpr/consent` for consent records).
 
 | Action | Needs | Does | Emits |
 | --- | --- | --- | --- |
