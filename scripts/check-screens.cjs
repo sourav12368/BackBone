@@ -572,6 +572,11 @@ async function check() {
     await page.keyboard.press('Enter');
     const eraseForm = journeyEraseCard.locator('form[action$="/erase"]');
     await eraseForm.waitFor({state: 'visible'});
+    await page.keyboard.press('Tab');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('name')),
+      'confirm_email',
+    );
     assert.equal(await eraseForm.locator('input[name="confirm_email"]').count(), 1);
     assert.equal(await eraseForm.locator('input[name="reason"]').count(), 1);
     assert.equal(await eraseForm.locator('input[name="code"]').count(), 1);
