@@ -1,5 +1,6 @@
 use super::*;
 
+mod activity;
 mod breach_register;
 
 const ACTOR: Uuid = Uuid::from_u128(1);

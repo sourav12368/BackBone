@@ -1,0 +1,73 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT a.id,\n               a.actor,\n               a.action,\n               a.subject,\n               to_char(a.at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS \"occurred_at!\"\n        FROM audit_entry a\n        LEFT JOIN person actor_p ON actor_p.id = a.actor\n        LEFT JOIN person subject_p ON subject_p.id = a.subject\n        WHERE (\n            (a.actor IS NOT NULL AND actor_p.company_id = $1\n             AND (subject_p.id IS NULL OR subject_p.company_id = $1))\n            OR\n            (a.actor IS NULL AND (subject_p.company_id = $1 OR a.subject = $1))\n        )\n        AND (\n            $2::uuid IS NULL\n            OR (a.at, a.id) < (\n                (SELECT anchor.at FROM audit_entry anchor WHERE anchor.id = $2::uuid),\n                $2::uuid\n            )\n        )\n        ORDER BY a.at DESC, a.id DESC\n        LIMIT $3\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_entry",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "actor",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_entry",
+            "name": "actor"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "action",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_entry",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "subject",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_entry",
+            "name": "subject"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "occurred_at!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "b9d209d71ec8cbc3304f2ed96a9d30f1c1a79bccab22fc977c09951f45a19247"
+}
