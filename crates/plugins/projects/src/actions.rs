@@ -43,6 +43,17 @@ impl Validate for ProjectInput {
     }
 }
 
+/// The caller's company. Scope `all` means everyone in this company, never another one.
+pub(crate) async fn actor_company(actor: Uuid, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+    sqlx::query_scalar!(
+        "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        actor
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::Denied)
+}
+
 pub struct Save;
 
 impl Action for Save {
@@ -58,10 +69,14 @@ impl Action for Save {
         input: &ProjectInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
+        let company = actor_company(access.actor, tx).await?;
         if let Some(id) = input.id {
             let owner = sqlx::query_scalar!(
-                "SELECT owner_id FROM projects_project WHERE id=$1 FOR UPDATE",
-                id
+                "SELECT p.owner_id FROM projects_project p
+                 JOIN person o ON o.id = p.owner_id
+                 WHERE p.id=$1 AND o.company_id=$2 FOR UPDATE OF p",
+                id,
+                company
             )
             .fetch_optional(&mut **tx)
             .await?
@@ -73,8 +88,9 @@ impl Action for Save {
         for member in &input.members {
             let active = sqlx::query_scalar!(
                 r#"SELECT EXISTS(SELECT 1 FROM person
-                   WHERE id=$1 AND status='active' AND anonymized_at IS NULL) AS "e!""#,
-                member
+                   WHERE id=$1 AND company_id=$2 AND status='active' AND anonymized_at IS NULL) AS "e!""#,
+                member,
+                company
             )
             .fetch_one(&mut **tx)
             .await?;

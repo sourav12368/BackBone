@@ -223,3 +223,19 @@ async fn bad_titles_and_dates_and_a_switched_off_plugin_are_refused(pool: PgPool
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_reaches_a_task_on_a_project_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<TaskSave>(
+            &ctx(&pool, &OWNER_HASH),
+            task(FOREIGN_PROJECT, "Sneaky", FOREIGN, "2027-01-15")
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+}

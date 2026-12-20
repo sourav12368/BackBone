@@ -212,3 +212,25 @@ async fn a_caller_without_the_capability_or_with_the_plugin_off_is_refused(pool:
     );
     assert_eq!(counts(&pool).await, before);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_all_never_reaches_a_project_or_person_of_another_company(pool: PgPool) {
+    fixture(&pool, "all").await;
+    foreign_company(&pool).await;
+    let before = counts(&pool).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let mut edit = input("Taken over", vec![]);
+    edit.id = Some(FOREIGN_PROJECT);
+    assert_eq!(run::<Save>(&c, edit).await, Err(ActionError::NotFound));
+    assert_eq!(
+        run::<Save>(&c, input("With a stranger", vec![FOREIGN])).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before);
+    let name: String = sqlx::query_scalar("SELECT name FROM projects_project WHERE id=$1")
+        .bind(FOREIGN_PROJECT)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "Foreign project");
+}

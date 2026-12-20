@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT owner_id FROM projects_project WHERE id=$1 FOR SHARE",
+  "query": "SELECT p.owner_id FROM projects_project p\n                 JOIN person o ON o.id = p.owner_id\n                 WHERE p.id=$1 AND o.company_id=$2 FOR UPDATE OF p",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "cccb502951e0988451e0d10778a9a5f163d179a9503911953078f1c7c3683f1a"
+  "hash": "51a203fe32afce1bf63c53590b20cc294a7f925d4e92e79097cee1aee359d4ad"
 }
