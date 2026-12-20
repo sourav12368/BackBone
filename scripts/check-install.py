@@ -42,7 +42,10 @@ def wait_for(marker):
         except OSError:
             chunk = b""
         if not chunk:
-            raise RuntimeError(f"Setup exited before {marker!r}")
+            # Never include terminal output, credentials or TOTP material.
+            stage = re.findall(rb"Installer step ([a-z]+)", output)
+            step_name = stage[-1].decode() if stage else "startup"
+            raise RuntimeError(f"Setup exited during {step_name} before {marker!r}")
         output += chunk
     if password in output:
         raise RuntimeError("Password echoed by terminal")

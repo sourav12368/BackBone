@@ -4,6 +4,8 @@
 - Date: 2026-12-14
 - Decided by: Owner
 
+[Decision 0030](0030-milestone-workflow.md) supersedes the single-writer rule in this decision.
+
 ## Context
 
 The owner wants the whole of v1 written by one coding agent (Codex, or Gemini) using its own token budget, and the result audited afterwards, rather than issue-by-issue work through the design gate.
