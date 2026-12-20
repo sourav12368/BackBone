@@ -325,15 +325,42 @@ pub(super) async fn authenticate(
     }
 }
 
-/// Put a screen inside the signed-in frame. If the menu cannot be read, the screen still
-/// shows, with a menu that has no plugins, rather than failing a page the person asked for.
-async fn signed(auth: &Auth, hash: &[u8; 32], page: Page) -> Page {
+/// Read the menu, which is also the active-session check for screens that have no action
+/// of their own: an ended session gets the sign-in page and a storage fault gets a retry
+/// page, never a signed-in frame.
+async fn session_menu(auth: &Arc<Auth>, hash: &[u8; 32]) -> Result<Vec<&'static str>, Response> {
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: hash,
     };
-    let enabled = plugins::menu(&ctx).await.unwrap_or_default();
-    Page::Signed(enabled, Box::new(page))
+    match plugins::menu(&ctx).await {
+        Ok(enabled) => Ok(enabled),
+        Err(ActionError::Storage) => Err(render(
+            auth.clone(),
+            Page::Error("settings-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await),
+        Err(_) => Err(render(
+            auth.clone(),
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await),
+    }
+}
+
+/// Render a screen inside the signed-in frame, after checking the session.
+async fn signed_render(
+    auth: Arc<Auth>,
+    hash: &[u8; 32],
+    page: Page,
+    status: StatusCode,
+) -> Response {
+    match session_menu(&auth, hash).await {
+        Ok(enabled) => render(auth, Page::Signed(enabled, Box::new(page)), status).await,
+        Err(refusal) => refusal,
+    }
 }
 
 /// The whole menu as a page, reached from the bottom bar on small screens.
@@ -346,8 +373,7 @@ pub(super) async fn menu(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> R
         )
         .await;
     };
-    let page = signed(&auth, &hash, Page::Menu).await;
-    render(auth, page, StatusCode::OK).await
+    signed_render(auth, &hash, Page::Menu, StatusCode::OK).await
 }
 
 /// Landing page for an enabled plugin. Disabled, unknown or forbidden plugins get a plain
@@ -365,6 +391,11 @@ pub(super) async fn plugin_home(
         )
         .await;
     };
+    // Check the session first, so an ended one never learns which plugins exist.
+    let enabled = match session_menu(&auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return refusal,
+    };
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &hash,
@@ -379,7 +410,7 @@ pub(super) async fn plugin_home(
     };
     match result {
         Ok(key) => {
-            let page = signed(&auth, &hash, Page::Plugin(key)).await;
+            let page = Page::Signed(enabled, Box::new(Page::Plugin(key)));
             render(auth, page, StatusCode::OK).await
         }
         Err(error) => {
@@ -422,10 +453,7 @@ async fn settings_response(
     }
     .await;
     match result {
-        Ok(data) => {
-            let page = signed(&auth, &hash, Page::Region(data, saved)).await;
-            render(auth, page, StatusCode::OK).await
-        }
+        Ok(data) => signed_render(auth, &hash, Page::Region(data, saved), StatusCode::OK).await,
         Err(error) => {
             let status = plugin_failure(error);
             let key = match status {
@@ -501,10 +529,7 @@ async fn consent_response(
         session_hash: &hash,
     };
     match actions::consent::list(&ctx).await {
-        Ok(records) => {
-            let page = signed(&auth, &hash, Page::Consent(records, message)).await;
-            render(auth, page, status).await
-        }
+        Ok(records) => signed_render(auth, &hash, Page::Consent(records, message), status).await,
         Err(error) => {
             let key = consent_key(&error);
             render(auth, Page::Error(key), consent_status(&error)).await
