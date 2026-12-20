@@ -1,5 +1,5 @@
 //! Checklist items on a task: add one, tick one off or untick it.
-use super::tasks::require_worker;
+use super::tasks::{require_worker, task_project};
 use super::*;
 
 const TITLE_MAX: usize = 120;
@@ -25,13 +25,6 @@ impl Validate for AddInput {
     }
 }
 
-async fn task_project(task: Uuid, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
-    sqlx::query_scalar!("SELECT project_id FROM projects_task WHERE id=$1", task)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ActionError::NotFound)
-}
-
 pub struct Add;
 
 impl Action for Add {
@@ -47,7 +40,8 @@ impl Action for Add {
         input: &AddInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
-        let project = task_project(input.task, tx).await?;
+        let company = super::actor_company(access.actor, tx).await?;
+        let project = task_project(input.task, company, tx).await?;
         require_worker(access, project, tx).await?;
         Ok(access.scope)
     }
@@ -109,14 +103,19 @@ impl Action for Complete {
         input: &CompleteInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
-        let task = sqlx::query_scalar!(
-            "SELECT task_id FROM projects_checklist_item WHERE id=$1 FOR UPDATE",
-            input.item
+        let company = super::actor_company(access.actor, tx).await?;
+        // The company check comes before the lock, so a foreign row is never locked.
+        let project = sqlx::query_scalar!(
+            "SELECT t.project_id FROM projects_checklist_item i
+             JOIN projects_task t ON t.id = i.task_id
+             JOIN projects_project p ON p.id = t.project_id
+             WHERE i.id=$1 AND p.company_id=$2 FOR UPDATE OF i",
+            input.item,
+            company
         )
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::NotFound)?;
-        let project = task_project(task, tx).await?;
         require_worker(access, project, tx).await?;
         Ok(access.scope)
     }

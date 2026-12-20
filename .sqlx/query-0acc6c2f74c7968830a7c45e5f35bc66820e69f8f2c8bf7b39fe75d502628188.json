@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT owner_id FROM projects_project WHERE id=$1 FOR UPDATE",
+  "query": "SELECT owner_id FROM projects_project WHERE id=$1 AND company_id=$2 FOR SHARE",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "2caa4219f62b73ff651e45d367ef0677d8123f27f3f152b8ab1e4d2eb6653155"
+  "hash": "0acc6c2f74c7968830a7c45e5f35bc66820e69f8f2c8bf7b39fe75d502628188"
 }
