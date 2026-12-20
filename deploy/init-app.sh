@@ -117,6 +117,21 @@ GRANT UPDATE (
     owner_id, review_due_on, follow_ups, updated_at
 ) ON breach_incident TO app;
 GRANT SELECT, INSERT ON breach_incident_revision TO app;
+
+-- My Work duties: the table exists only once the my_work migrations have run, so grant
+-- on first sight and on every later run. Rows are never deleted by the app, and the
+-- server sets created_at, so neither is granted.
+DO $$
+BEGIN
+    IF to_regclass('public.my_work_duty') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON my_work_duty FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, created_at, updated_at) ON my_work_duty TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on) ON my_work_duty TO app';
+        EXECUTE 'GRANT UPDATE (assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, updated_at) ON my_work_duty TO app';
+    END IF;
+END
+$$;
+
 -- DPIA register: same shape as the breach register. The app never chooses the
 -- server timestamps, updates only editable columns and appends revisions.
 GRANT SELECT ON dpia_record, dpia_record_read TO app;
