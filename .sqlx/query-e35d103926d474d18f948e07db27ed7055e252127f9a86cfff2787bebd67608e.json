@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO projects_project (id, created_by, owner_id, name, starts_on, ends_on)\n                 VALUES ($1,$2,$2,$3,$4::text::date,$5::text::date)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e35d103926d474d18f948e07db27ed7055e252127f9a86cfff2787bebd67608e"
+}
