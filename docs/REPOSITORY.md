@@ -27,7 +27,7 @@ Settings in GitHub: Settings, Rules, Rulesets, New branch ruleset, target `main`
 | Require conversation resolution | On | Review findings must be answered before merge |
 | Require status checks to pass | Off while Actions billing blocks runs | GitHub Actions fails with zero steps while billing is blocked; replaced by the local gate until Actions runs again (then require `Layout and docs`, `Rust`) |
 | Require branches to be up to date | On | Checks run against current target branch |
-| Allowed merge method | Merge commits for `milestone/M<n>` → `main`; squash for `issue-<n>-<slug>` → `milestone/M<n>` | Preserves milestone integration commits on `main` so stacked `milestone/M<n+1>` rebases cleanly |
+| Allowed merge method | Merge commits for `milestone/M<n>` → `main`; squash for `issue-<n>-<slug>` → `milestone/M<n>` | Preserves milestone integration commits on `main` without rewriting history |
 | Bypass list | Empty | Rules apply to the owner too; change the ruleset if an emergency needs it |
 
 Also in Settings, General: turn on "Automatically delete head branches", and keep merge commits enabled for milestone PRs alongside squash merging for issue PRs.
@@ -38,15 +38,16 @@ Note: rulesets and branch protection on a **private** repository need a paid Git
 
 ### Issue PR (`issue-<n>-<slug>` → `milestone/M<n>`)
 
-1. Draft PR targets `milestone/M<n>` (or the parent PR in a stack, merged in order) using `.github/pull_request_template.md`.
-2. Local gate passed on the head commit (`scripts/check-layout.sh`, `cargo fmt --check`, `cargo build --locked`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, `SQLX_OFFLINE=false cargo test --workspace`, `cargo sqlx prepare --workspace --check -- --all-targets`, `target/debug/backbone brand check`); step exit codes and output tails pasted in the PR body.
-3. Codex independent audit done (bugs, security, nine rules, `FUNCTIONS.md`, glossary, brand kit); every finding answered.
-4. Codex merges into `milestone/M<n>`.
+1. Draft PR targets `milestone/M<n>` before audit and merge (existing stacked PRs must be retargeted to `milestone/M<n>` and merged in dependency order) using `.github/pull_request_template.md`.
+2. Author runs the local gate on the head commit (`scripts/check-layout.sh`, `cargo fmt --check`, `cargo build --locked`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, `SQLX_OFFLINE=false cargo test --workspace`, `cargo sqlx prepare --workspace --check -- --all-targets`, `target/debug/backbone brand check`) and pastes step exit codes and output tails in the PR body.
+3. Codex independently reruns the local gate on the reviewed head commit and completes the audit (bugs, security, nine rules, `FUNCTIONS.md`, glossary, brand kit); every finding answered.
+4. For conflicts on unpublished issue work, ask the later author to rebase their unpublished work onto a fresh branch from the updated target and regenerate `Cargo.lock` (`cargo build`) and `.sqlx/` (`cargo sqlx prepare --workspace -- --all-targets`); never force-push or rewrite shared history.
+5. Codex merges into `milestone/M<n>`.
 
 ### Milestone PR (`milestone/M<n>` → `main`)
 
 1. Every `docs/BUILD.md` "Done when" box for `M<n>` is proved by a test name or `file:line`.
 2. Local gate rerun on `milestone/M<n>` head with output tails and date; `docs/audits/M<n>-<area>.md` has 0 critical and 0 high open findings; `docs/FUNCTIONS.md`, `UBIQUITOUS_LANGUAGE.md`, and ADRs are current; owner stop-list items listed (`none` or explicit).
 3. Evidence block posted on the milestone PR (labelled `needs-claude`) and milestone tracking issue.
-4. Claude checks out `milestone/M<n>`, reruns the local gate, spot-checks the audit against code, and merges to `main` with a **merge commit**.
-5. For stacked `milestone/M<n+1>`, if Claude requires fixes on `milestone/M<n>`, land fixes on `milestone/M<n>` and rebase `milestone/M<n+1>`. See proposed [decision 0030](decisions/0030-milestone-workflow.md).
+4. Claude checks out `milestone/M<n>`, reruns the local gate on the reviewed head, spot-checks the audit against code, and merges to `main` with a **merge commit**.
+5. For published milestones or fixes requested on `milestone/M<n>` with stacked `milestone/M<n+1>`, carry fixes forward via a reviewed merge PR—never rebase published/shared branches or force-push. Effective upon amendment PR merge; see proposed [decision 0030](decisions/0030-milestone-workflow.md).
