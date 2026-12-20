@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT role_id, capability\n         FROM role_deny\n         WHERE role_id = ANY($1)\n         ORDER BY capability",
+  "query": "SELECT role_id, capability, source\n         FROM role_deny\n         WHERE role_id = ANY($1)\n         ORDER BY capability",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,17 @@
             "name": "capability"
           }
         }
+      },
+      {
+        "ordinal": 2,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "role_deny",
+            "name": "source"
+          }
+        }
       }
     ],
     "parameters": {
@@ -33,8 +44,9 @@
     },
     "nullable": [
       false,
+      false,
       false
     ]
   },
-  "hash": "ebb03f45cdb9f5c9eb50c4d026d7e58f9a778f731767c5b2db2f9e6391131cd3"
+  "hash": "1a80e27e25f544b6773819192fe93c18725c2c081214069da98798127ba7a136"
 }

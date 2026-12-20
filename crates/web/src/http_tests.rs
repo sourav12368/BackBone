@@ -2798,3 +2798,225 @@ async fn roles_routes_manage_cards_grid_assignment_effective_access_and_isolate_
         .unwrap();
     assert_eq!(foreign_role_name, "Foreign Secret");
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn owner_plugin_restriction_is_preserved_across_roles_ui_edits_and_restores_grant(
+    pool: PgPool,
+) {
+    use backbone_core::actions::{self, Ctx, people, plugins, roles, sessions};
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+    let owner_cookie = sign_in(&router, &owner, None).await;
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    for plugin in ["my_work", "leads"] {
+        actions::run::<plugins::Toggle>(
+            &owner_ctx,
+            plugins::Switch {
+                plugin: plugin.to_owned(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let send_post = |path: &str, cookie: &str, body: &str| {
+        let router = router.clone();
+        let path = path.to_owned();
+        let cookie = cookie.to_owned();
+        let body = body.to_owned();
+        async move {
+            let request = Request::post(path)
+                .header(header::ACCEPT, "text/html")
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+
+    // Delegated role admin (non-owner) with admin.roles=all and staff member holding Sales Rep.
+    let delegated_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Delegated Admin".to_owned(),
+            email: "delegated@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let staff_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Sales Staff".to_owned(),
+            email: "sales-staff@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'active' WHERE id IN ($1, $2)")
+        .bind(delegated_id)
+        .bind(staff_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let delegated_role = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Role Admin".to_owned(),
+            grid: vec![roles::Cell {
+                capability: "admin.roles".to_owned(),
+                level: roles::Level::All,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let sales_role = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Sales Rep".to_owned(),
+            grid: vec![
+                roles::Cell {
+                    capability: "my_work.view".to_owned(),
+                    level: roles::Level::All,
+                },
+                roles::Cell {
+                    capability: "leads.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    for (person, role) in [(delegated_id, delegated_role), (staff_id, sales_role)] {
+        actions::run::<roles::Assign>(
+            &owner_ctx,
+            roles::AssignInput {
+                person,
+                role,
+                assigned: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let make_cookie = |person: uuid::Uuid, byte: &str| {
+        let pool = pool.clone();
+        let raw = byte.repeat(32);
+        async move {
+            let hash = sessions::digest(&raw).unwrap();
+            sqlx::query(
+                "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+                 VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+            )
+            .bind(uuid::Uuid::now_v7())
+            .bind(person)
+            .bind(&hash[..])
+            .execute(&pool)
+            .await
+            .unwrap();
+            format!("__Host-session={raw}")
+        }
+    };
+    let delegated_cookie = make_cookie(delegated_id, "44").await;
+    let staff_cookie = make_cookie(staff_id, "55").await;
+
+    let (before_leads, _) = body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(before_leads, StatusCode::OK);
+
+    // 1. Owner restricts Leads on Sales Rep via /admin/plugins.
+    let (restrict_status, _) = send_post(
+        "/admin/plugins",
+        &owner_cookie,
+        &format!("role_id={sales_role}&plugin=leads&available=false&acknowledged=true"),
+    )
+    .await;
+    assert_eq!(restrict_status, StatusCode::OK);
+    let (after_restrict_leads, _) = body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(after_restrict_leads, StatusCode::FORBIDDEN);
+
+    // 2. /admin/roles?role={sales_role} shows leads.view truthfully as Off (owner switch), locked, with Plugins link.
+    let (edit_get_status, edit_get_html) = body_text(
+        &router,
+        &format!("/admin/roles?role={sales_role}"),
+        Some(&delegated_cookie),
+    )
+    .await;
+    assert_eq!(edit_get_status, StatusCode::OK);
+    assert!(edit_get_html.contains("View leads: Off (owner switch)"));
+    assert!(!edit_get_html.contains("View leads: Own"));
+    assert!(edit_get_html.contains(r#"id="locked-leads.view" disabled"#));
+    assert!(edit_get_html.contains(&format!("/admin/plugins?role={sales_role}")));
+
+    // 3. Stale form / delegated admin bypass attempt (perm:leads.view=own or all) is refused 403 with truthful refresh.
+    for level in ["own", "all"] {
+        let (bypass_status, bypass_html) = send_post(
+            "/admin/roles/save",
+            &delegated_cookie,
+            &format!(
+                "role_id={sales_role}&name=Bypass&perm%3Amy_work.view=all&perm%3Aleads.view={level}"
+            ),
+        )
+        .await;
+        assert_eq!(bypass_status, StatusCode::FORBIDDEN);
+        assert!(bypass_html.contains("restricted by the company owner"));
+        assert!(bypass_html.contains(&format!("/admin/plugins?role={sales_role}")));
+    }
+    let (still_denied_after_bypass, _) =
+        body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(still_denied_after_bypass, StatusCode::FORBIDDEN);
+
+    // 4. Delegated admin renames Sales Rep (omitting disabled perm:leads.view): rename succeeds and restriction stays.
+    let (rename_status, rename_html) = send_post(
+        "/admin/roles/save",
+        &delegated_cookie,
+        &format!("role_id={sales_role}&name=Field+Sales+Rep&perm%3Amy_work.view=all"),
+    )
+    .await;
+    assert_eq!(rename_status, StatusCode::OK);
+    assert!(rename_html.contains("Field Sales Rep"));
+    assert!(rename_html.contains("View leads: Off (owner switch)"));
+    let (still_denied_after_rename, _) =
+        body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(still_denied_after_rename, StatusCode::FORBIDDEN);
+
+    // 5. Owner restores Leads via /admin/plugins; original Own grant is effective and visible again.
+    let (restore_status, _) = send_post(
+        "/admin/plugins",
+        &owner_cookie,
+        &format!("role_id={sales_role}&plugin=leads&available=true&acknowledged=false"),
+    )
+    .await;
+    assert_eq!(restore_status, StatusCode::OK);
+    let (restored_leads, _) = body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(restored_leads, StatusCode::OK);
+    let (_, restored_roles_html) = body_text(
+        &router,
+        &format!("/admin/roles?role={sales_role}"),
+        Some(&delegated_cookie),
+    )
+    .await;
+    assert!(restored_roles_html.contains("View leads: Own"));
+    assert!(!restored_roles_html.contains("View leads: Off (owner switch)"));
+}

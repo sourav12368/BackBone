@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.capability\n         FROM role_deny d\n         WHERE d.role_id = $1\n           AND (\n               d.source = 'owner_switch'\n               OR EXISTS (\n                   SELECT 1 FROM role_grant g\n                   WHERE g.role_id = d.role_id AND g.capability = d.capability\n               )\n           )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "capability",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "role_deny",
+            "name": "capability"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b56e300c0949710f0b5b827b14341acd112d0b18e1361ca5493ae0024865c63c"
+}

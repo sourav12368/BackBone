@@ -98,6 +98,28 @@ async fn actor_company(actor: Uuid, tx: &mut Tx<'_>) -> Result<Uuid, ActionError
     .ok_or(ActionError::Denied)
 }
 
+async fn owner_restricted_capabilities(
+    role_id: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<BTreeSet<String>, ActionError> {
+    let rows = sqlx::query_scalar!(
+        "SELECT d.capability
+         FROM role_deny d
+         WHERE d.role_id = $1
+           AND (
+               d.source = 'owner_switch'
+               OR EXISTS (
+                   SELECT 1 FROM role_grant g
+                   WHERE g.role_id = d.role_id AND g.capability = d.capability
+               )
+           )",
+        role_id
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub struct Save;
 
 impl Action for Save {
@@ -133,6 +155,14 @@ impl Action for Save {
             if role.superadmin {
                 return Err(ActionError::Denied);
             }
+            let restricted = owner_restricted_capabilities(id, tx).await?;
+            if input
+                .grid
+                .iter()
+                .any(|cell| restricted.contains(&cell.capability) && cell.level != Level::Off)
+            {
+                return Err(ActionError::Denied);
+            }
         }
         Ok(Scope::All)
     }
@@ -143,7 +173,7 @@ impl Action for Save {
         tx: &mut Tx<'_>,
     ) -> Result<(Uuid, Vec<Event>), ActionError> {
         let name = input.name.trim();
-        let id = match input.id {
+        let (id, restricted) = match input.id {
             Some(id) => {
                 let clash = sqlx::query_scalar!(
                     r#"SELECT EXISTS(SELECT 1 FROM role WHERE lower(name)=lower($1) AND id<>$2) AS "e!""#,
@@ -162,13 +192,23 @@ impl Action for Save {
                 )
                 .execute(&mut **tx)
                 .await?;
-                sqlx::query!("DELETE FROM role_grant WHERE role_id=$1", id)
-                    .execute(&mut **tx)
-                    .await?;
-                sqlx::query!("DELETE FROM role_deny WHERE role_id=$1", id)
-                    .execute(&mut **tx)
-                    .await?;
-                id
+                let restricted = owner_restricted_capabilities(id, tx).await?;
+                let restricted_list: Vec<String> = restricted.iter().cloned().collect();
+                sqlx::query!(
+                    "DELETE FROM role_grant WHERE role_id=$1 AND NOT (capability = ANY($2))",
+                    id,
+                    &restricted_list
+                )
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query!(
+                    "DELETE FROM role_deny WHERE role_id=$1 AND NOT (capability = ANY($2))",
+                    id,
+                    &restricted_list
+                )
+                .execute(&mut **tx)
+                .await?;
+                (id, restricted)
             }
             None => {
                 let id = Uuid::now_v7();
@@ -189,10 +229,13 @@ impl Action for Save {
                 )
                 .execute(&mut **tx)
                 .await?;
-                id
+                (id, BTreeSet::new())
             }
         };
         for cell in &input.grid {
+            if restricted.contains(&cell.capability) {
+                continue;
+            }
             match cell.level.scope() {
                 Some(scope) => {
                     sqlx::query!(
@@ -343,6 +386,8 @@ pub struct RoleCard {
     pub superadmin: bool,
     pub members: i64,
     pub grid: Vec<Cell>,
+    /// Capabilities locked by an owner plugin switch (`core.plugin_role_set`).
+    pub owner_restricted: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -385,7 +430,7 @@ async fn load_roles(company_id: Uuid, tx: &mut Tx<'_>) -> Result<Vec<RoleCard>, 
     .fetch_all(&mut **tx)
     .await?;
     let denies = sqlx::query!(
-        "SELECT role_id, capability
+        "SELECT role_id, capability, source
          FROM role_deny
          WHERE role_id = ANY($1)
          ORDER BY capability",
@@ -397,27 +442,43 @@ async fn load_roles(company_id: Uuid, tx: &mut Tx<'_>) -> Result<Vec<RoleCard>, 
     Ok(roles
         .into_iter()
         .map(|r| {
-            let mut grid: Vec<Cell> = grants
+            let role_denies: Vec<_> = denies.iter().filter(|d| d.role_id == r.id).collect();
+            let role_grants: Vec<_> = grants.iter().filter(|g| g.role_id == r.id).collect();
+            let denied_caps: BTreeSet<&str> =
+                role_denies.iter().map(|d| d.capability.as_str()).collect();
+            // A role_deny overrides any underlying grant for the same capability so the
+            // grid always shows the effective Off state without duplicate entries.
+            let mut grid: Vec<Cell> = role_grants
                 .iter()
-                .filter(|g| g.role_id == r.id)
+                .filter(|g| !denied_caps.contains(g.capability.as_str()))
                 .filter_map(|g| {
                     Some(Cell {
                         capability: g.capability.clone(),
                         level: Level::from_scope(&g.scope)?,
                     })
                 })
-                .chain(denies.iter().filter(|d| d.role_id == r.id).map(|d| Cell {
+                .chain(role_denies.iter().map(|d| Cell {
                     capability: d.capability.clone(),
                     level: Level::Off,
                 }))
                 .collect();
             grid.sort_by_key(|c| order.iter().position(|o| *o == c.capability));
+            let mut owner_restricted: Vec<String> = role_denies
+                .iter()
+                .filter(|d| {
+                    d.source == "owner_switch"
+                        || role_grants.iter().any(|g| g.capability == d.capability)
+                })
+                .map(|d| d.capability.clone())
+                .collect();
+            owner_restricted.sort_by_key(|c| order.iter().position(|o| o == c));
             RoleCard {
                 id: r.id,
                 name: r.name,
                 superadmin: r.superadmin,
                 members: r.members,
                 grid,
+                owner_restricted,
             }
         })
         .collect())

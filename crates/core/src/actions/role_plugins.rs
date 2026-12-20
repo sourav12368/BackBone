@@ -154,8 +154,15 @@ impl Action for SetForRole {
             .await?;
         } else {
             sqlx::query!(
-                "INSERT INTO role_deny (id,created_by,role_id,capability)
-                VALUES ($1,$2,$3,$4) ON CONFLICT (role_id,capability) DO NOTHING",
+                "DELETE FROM role_deny WHERE role_id=$1 AND capability=$2 AND source='grid'",
+                input.role_id,
+                capability
+            )
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query!(
+                "INSERT INTO role_deny (id,created_by,role_id,capability,source)
+                VALUES ($1,$2,$3,$4,'owner_switch') ON CONFLICT (role_id,capability) DO NOTHING",
                 Uuid::now_v7(),
                 access.actor,
                 input.role_id,

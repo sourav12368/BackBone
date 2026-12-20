@@ -5692,3 +5692,203 @@ async fn roles_actions_and_board_isolate_companies_and_prevent_escalation(pool: 
             .unwrap();
     assert_eq!(target_local_roles, 0);
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn owner_plugin_restriction_survives_role_edits_and_restores_original_grant(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    use roles::Level::*;
+
+    let owner = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    enable_plugins(&pool, &["my_work", "leads"]).await;
+
+    // Delegated role admin (TARGET) with admin.roles=all (NOT owner) and a Staff role with leads.view=own.
+    let role_admin_role = run::<roles::Save>(
+        &owner,
+        role_input(None, "Role Admin", &[("admin.roles", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &owner,
+        roles::AssignInput {
+            person: TARGET,
+            role: role_admin_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let staff_person = Uuid::now_v7();
+    let staff_hash = [8u8; 32];
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Staff Member','staff-member@example.invalid','active'
+         FROM person WHERE id=$2",
+    )
+    .bind(staff_person)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(staff_person)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let staff_role = run::<roles::Save>(
+        &owner,
+        role_input(
+            None,
+            "Sales Rep",
+            &[("my_work.view", All), ("leads.view", Own)],
+        ),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &owner,
+        roles::AssignInput {
+            person: staff_person,
+            role: staff_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let unset_role = run::<roles::Save>(
+        &owner,
+        role_input(None, "Unset Leads Role", &[("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_owner = Ctx {
+        pool: &app,
+        session_hash: owner.session_hash,
+    };
+    let app_delegated = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &staff_hash,
+    };
+
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+
+    // 1. Owner restricts leads for Sales Rep (has leads.view=own) and Unset Leads Role (unset).
+    for role_id in [staff_role, unset_role] {
+        run::<SetForRole>(
+            &app_owner,
+            RoleSwitch {
+                role_id,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 2. Role card / grid must truthfully report leads.view as Off (never duplicate, never Own).
+    let cards = roles::list(&app_delegated).await.unwrap();
+    let card = cards.iter().find(|c| c.id == staff_role).unwrap();
+    let leads_cells: Vec<_> = card
+        .grid
+        .iter()
+        .filter(|c| c.capability == "leads.view")
+        .collect();
+    assert_eq!(leads_cells.len(), 1);
+    assert_eq!(leads_cells[0].level, Off);
+
+    // 3. Delegated admin trying to bypass restriction with leads.view=All or stale Own is refused on both roles.
+    for role_id in [staff_role, unset_role] {
+        assert_eq!(
+            run::<roles::Save>(
+                &app_delegated,
+                role_input(
+                    Some(role_id),
+                    "Bypass Attempt",
+                    &[("my_work.view", All), ("leads.view", All)],
+                ),
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+    }
+    assert_eq!(
+        run::<roles::Save>(
+            &app_delegated,
+            role_input(
+                Some(staff_role),
+                "Stale Form",
+                &[("my_work.view", All), ("leads.view", Own)],
+            ),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 4. Rename / unrelated edit (omitting leads.view OR echoing Off) succeeds while preserving restriction AND underlying Own grant.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(Some(staff_role), "Field Rep", &[("my_work.view", Team)]),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(staff_role),
+            "Field Rep II",
+            &[("my_work.view", All), ("leads.view", Off)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 5. Owner restores leads via SetForRole; the original Own grant becomes effective again!
+    run::<SetForRole>(
+        &app_owner,
+        RoleSwitch {
+            role_id: staff_role,
+            plugin: "leads".into(),
+            available: true,
+            acknowledged: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+    let mut tx = app_staff.pool.begin().await.unwrap();
+    let restored_access = authorize_read(&app_staff, "leads", "leads.view", &mut tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(restored_access.scope == Scope::Own);
+}

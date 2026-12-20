@@ -43,10 +43,10 @@ GRANT INSERT (id, created_by, name) ON "group" TO app;
 GRANT UPDATE (name, updated_at) ON "group" TO app;
 GRANT INSERT (id, created_by, group_id, person_id) ON group_member TO app;
 REVOKE INSERT, UPDATE, TRUNCATE ON role_deny FROM app;
-GRANT SELECT (role_id, capability, created_at) ON role_deny TO app;
+GRANT SELECT (role_id, capability, source, created_at) ON role_deny TO app;
 -- Role-scoped plugin switches add and remove a `<plugin>.view` deny. The grant
 -- script runs on every install and update, so upgrades pick this up.
-GRANT INSERT (id, created_by, role_id, capability) ON role_deny TO app;
+GRANT INSERT (id, created_by, role_id, capability, source) ON role_deny TO app;
 GRANT DELETE ON role_deny TO app;
 GRANT SELECT (group_id, capability, scope, created_at) ON group_grant TO app;
 GRANT SELECT (person_id, capability, scope, created_at) ON person_grant TO app;

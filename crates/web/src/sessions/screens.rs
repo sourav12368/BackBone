@@ -79,6 +79,7 @@ struct RoleEditorForm {
     id: Option<Uuid>,
     name: String,
     grid: Vec<RoleCell>,
+    owner_restricted: Vec<String>,
 }
 
 impl RoleEditorForm {
@@ -87,10 +88,18 @@ impl RoleEditorForm {
             id: Some(card.id),
             name: card.name.clone(),
             grid: card.grid.clone(),
+            owner_restricted: card.owner_restricted.clone(),
         }
     }
 
+    fn is_owner_restricted(&self, capability: &str) -> bool {
+        self.owner_restricted.iter().any(|c| c == capability)
+    }
+
     fn level_value(&self, capability: &str) -> &'static str {
+        if self.is_owner_restricted(capability) {
+            return "off";
+        }
         match self
             .grid
             .iter()
@@ -664,8 +673,24 @@ fn document(
                                     .map(|cell| {
                                         let cap_text = role_capability_label(kit, &cell.capability);
                                         let level_text = role_level_label(kit, cell.level);
-                                        let summary = kit
-                                            .text_with(
+                                        let summary = if card
+                                            .owner_restricted
+                                            .iter()
+                                            .any(|c| c == &cell.capability)
+                                        {
+                                            kit.text_with(
+                                                "roles-cell-owner-restricted",
+                                                &[("capability", &cap_text)],
+                                            )
+                                            .unwrap_or_else(|_| {
+                                                debug_assert!(
+                                                    false,
+                                                    "missing label: roles-cell-owner-restricted"
+                                                );
+                                                format!("{cap_text}: {level_text}")
+                                            })
+                                        } else {
+                                            kit.text_with(
                                                 "roles-cell-summary",
                                                 &[
                                                     ("capability", &cap_text),
@@ -678,7 +703,8 @@ fn document(
                                                     "missing label: roles-cell-summary"
                                                 );
                                                 format!("{cap_text}: {level_text}")
-                                            });
+                                            })
+                                        };
                                         view! {
                                             <li class="badge badge-outline h-auto max-w-full whitespace-normal py-1 text-left">
                                                 {summary}
@@ -688,6 +714,15 @@ fn document(
                                     .collect_view();
                                 view! { <ul class="flex flex-wrap gap-2">{cells}</ul> }.into_any()
                             };
+                            let restricted_note = (!card.owner_restricted.is_empty()).then(|| {
+                                let plugins_href = format!("/admin/plugins?role={}", card.id);
+                                view! {
+                                    <p class="text-sm text-base-content/80 flex flex-wrap items-center gap-2">
+                                        <span>{t("roles-card-owner-restricted-note")}</span>
+                                        <a class="link link-primary" href=plugins_href>{t("roles-restore-in-plugins")}</a>
+                                    </p>
+                                }
+                            });
                             let role_members: Vec<&RoleMember> = people
                                 .iter()
                                 .filter(|p| p.role_ids.contains(&card.id))
@@ -738,6 +773,7 @@ fn document(
                             let edit_href = format!("/admin/roles?role={}", card.id);
                             view! {
                                 {grid_summary}
+                                {restricted_note}
                                 <div class="grid min-w-0 gap-2">
                                     <p class="text-sm font-semibold">{t("roles-card-members-label")}</p>
                                     {member_list}
@@ -787,19 +823,43 @@ fn document(
                         .into_iter()
                         .map(|cap| {
                             let cap_label = role_capability_label(kit, &cap);
-                            let field_name = format!("perm:{cap}");
-                            let current = editor.level_value(&cap);
-                            view! {
-                                <label class="rounded-box border border-base-300 p-3 grid min-w-0 gap-2 text-sm font-medium sm:flex sm:items-center sm:justify-between sm:gap-4">
-                                    <span class="min-w-0 wrap-anywhere">{cap_label}</span>
-                                    <select name=field_name class="select select-sm w-full min-w-0 sm:w-44 shrink-0">
-                                        <option value="unset" selected=current == "unset">{t("roles-level-unset")}</option>
-                                        <option value="off" selected=current == "off">{t("roles-level-off")}</option>
-                                        <option value="own" selected=current == "own">{t("roles-level-own")}</option>
-                                        <option value="team" selected=current == "team">{t("roles-level-team")}</option>
-                                        <option value="all" selected=current == "all">{t("roles-level-all")}</option>
-                                    </select>
-                                </label>
+                            if editor.is_owner_restricted(&cap) {
+                                let select_id = format!("locked-{cap}");
+                                let plugins_href = editor
+                                    .id
+                                    .map(|id| format!("/admin/plugins?role={id}"))
+                                    .unwrap_or_else(|| "/admin/plugins".to_owned());
+                                view! {
+                                    <div class="rounded-box border border-base-300 bg-base-200/60 p-3 grid min-w-0 gap-2 text-sm font-medium sm:flex sm:items-center sm:justify-between sm:gap-4">
+                                        <div class="grid min-w-0 gap-1">
+                                            <label for=select_id.clone() class="min-w-0 wrap-anywhere">{cap_label}</label>
+                                            <p class="text-xs font-normal text-base-content/80 flex flex-wrap items-center gap-2">
+                                                <span>{t("roles-cell-owner-locked")}</span>
+                                                <a class="link link-primary" href=plugins_href>{t("roles-restore-in-plugins")}</a>
+                                            </p>
+                                        </div>
+                                        <select id=select_id disabled class="select select-sm w-full min-w-0 sm:w-44 shrink-0">
+                                            <option value="off" selected>{t("roles-level-off")}</option>
+                                        </select>
+                                    </div>
+                                }
+                                .into_any()
+                            } else {
+                                let field_name = format!("perm:{cap}");
+                                let current = editor.level_value(&cap);
+                                view! {
+                                    <label class="rounded-box border border-base-300 p-3 grid min-w-0 gap-2 text-sm font-medium sm:flex sm:items-center sm:justify-between sm:gap-4">
+                                        <span class="min-w-0 wrap-anywhere">{cap_label}</span>
+                                        <select name=field_name class="select select-sm w-full min-w-0 sm:w-44 shrink-0">
+                                            <option value="unset" selected=current == "unset">{t("roles-level-unset")}</option>
+                                            <option value="off" selected=current == "off">{t("roles-level-off")}</option>
+                                            <option value="own" selected=current == "own">{t("roles-level-own")}</option>
+                                            <option value="team" selected=current == "team">{t("roles-level-team")}</option>
+                                            <option value="all" selected=current == "all">{t("roles-level-all")}</option>
+                                        </select>
+                                    </label>
+                                }
+                                .into_any()
                             }
                         })
                         .collect_view();
@@ -3184,6 +3244,7 @@ fn parse_role_save_form(
                 id: role_id,
                 name: String::new(),
                 grid,
+                owner_restricted: vec![],
             });
         }
     };
@@ -3192,6 +3253,7 @@ fn parse_role_save_form(
             id: role_id,
             name,
             grid,
+            owner_restricted: vec![],
         });
     }
     Ok(RoleInput {
@@ -3293,7 +3355,12 @@ pub(super) async fn save_role(
     };
     let input = match parse_role_save_form(pairs, &catalogue) {
         Ok(input) => input,
-        Err(preserved) => {
+        Err(mut preserved) => {
+            preserved.owner_restricted = preserved
+                .id
+                .and_then(|id| state.board.roles.iter().find(|r| r.id == id))
+                .map(|r| r.owner_restricted.clone())
+                .unwrap_or_default();
             return render_roles(
                 auth,
                 state,
@@ -3304,14 +3371,20 @@ pub(super) async fn save_role(
             .await;
         }
     };
+    let owner_restricted = input
+        .id
+        .and_then(|id| state.board.roles.iter().find(|r| r.id == id))
+        .map(|r| r.owner_restricted.clone())
+        .unwrap_or_default();
     let preserved = RoleEditorForm {
         id: input.id,
         name: input.name.clone(),
         grid: input.grid.clone(),
+        owner_restricted,
     };
-    let owner_target = input
-        .id
-        .is_some_and(|id| state.board.roles.iter().any(|r| r.id == id && r.superadmin));
+    let target_id = input.id;
+    let owner_target =
+        target_id.is_some_and(|id| state.board.roles.iter().any(|r| r.id == id && r.superadmin));
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &state.hash,
@@ -3368,11 +3441,11 @@ pub(super) async fn save_role(
             .await
         }
         Err(ActionError::Denied) => {
-            render_themed(
+            refresh_roles(
                 auth,
-                Some(&state.hash),
-                state.theme,
-                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                state,
+                target_id,
+                ("roles-owner-restricted", true),
                 StatusCode::FORBIDDEN,
             )
             .await
@@ -3990,6 +4063,7 @@ async fn every_screen_renders_with_every_label_present() {
                     superadmin: true,
                     members: 1,
                     grid: vec![],
+                    owner_restricted: vec![],
                 },
                 RoleCard {
                     id: Uuid::from_u128(21),
@@ -4006,6 +4080,7 @@ async fn every_screen_renders_with_every_label_present() {
                             level: RoleLevel::Off,
                         },
                     ],
+                    owner_restricted: vec!["leads.view".to_owned()],
                 },
             ],
             people: vec![
@@ -4031,6 +4106,7 @@ async fn every_screen_renders_with_every_label_present() {
                     capability: "my_work.view".to_owned(),
                     level: RoleLevel::All,
                 }],
+                owner_restricted: vec!["leads.view".to_owned()],
             },
             notice: Some(("roles-saved-ok", false)),
         },
@@ -4151,6 +4227,7 @@ async fn every_screen_renders_with_every_label_present() {
         "roles-not-found",
         "roles-target-not-found",
         "roles-owner-protected",
+        "roles-owner-restricted",
     ] {
         pages.push(Page::Signed(
             enabled.clone(),
@@ -4690,16 +4767,24 @@ async fn every_capability_in_catalogue_has_a_plain_label_and_roles_screen_render
                     superadmin: true,
                     members: 1,
                     grid: vec![],
+                    owner_restricted: vec![],
                 },
                 RoleCard {
                     id: role_id,
                     name: "Coordinator".to_owned(),
                     superadmin: false,
                     members: 1,
-                    grid: vec![RoleCell {
-                        capability: "my_work.view".to_owned(),
-                        level: RoleLevel::All,
-                    }],
+                    grid: vec![
+                        RoleCell {
+                            capability: "my_work.view".to_owned(),
+                            level: RoleLevel::All,
+                        },
+                        RoleCell {
+                            capability: "leads.view".to_owned(),
+                            level: RoleLevel::Off,
+                        },
+                    ],
+                    owner_restricted: vec!["leads.view".to_owned()],
                 },
             ],
             people: vec![RoleMember {
@@ -4712,10 +4797,17 @@ async fn every_capability_in_catalogue_has_a_plain_label_and_roles_screen_render
             editor: RoleEditorForm {
                 id: Some(role_id),
                 name: "Coordinator".to_owned(),
-                grid: vec![RoleCell {
-                    capability: "my_work.view".to_owned(),
-                    level: RoleLevel::All,
-                }],
+                grid: vec![
+                    RoleCell {
+                        capability: "my_work.view".to_owned(),
+                        level: RoleLevel::All,
+                    },
+                    RoleCell {
+                        capability: "leads.view".to_owned(),
+                        level: RoleLevel::Off,
+                    },
+                ],
+                owner_restricted: vec!["leads.view".to_owned()],
             },
             notice: Some(("roles-saved-ok", false)),
         }),
@@ -4727,10 +4819,14 @@ async fn every_capability_in_catalogue_has_a_plain_label_and_roles_screen_render
         "Full access to every enabled feature. Cannot be edited or assigned here.",
         "Coordinator",
         "Open My work: All",
+        "View leads: Off (owner switch)",
+        "Restore in Plugins",
+        &format!("/admin/plugins?role={role_id}"),
         "Asha Rao (Invited)",
         r#"action="/admin/roles/save""#,
         r#"action="/admin/roles/assign""#,
         r#"name="perm:my_work.view""#,
+        r#"id="locked-leads.view" disabled"#,
         "Not set",
         "Off (blocked)",
         "Own",

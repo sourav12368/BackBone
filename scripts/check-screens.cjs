@@ -129,9 +129,35 @@ async function check() {
     await assertToastClear(page, '[role="alert"]', 'assertive');
     await checkAxeAndOverflow(page, '/admin/roles#conflict', 360);
 
+    // Owner plugin restriction on Coordinator keeps View leads truthfully Off across a rename and restores Own/Team afterwards.
+    await page.goto(origin + `/admin/plugins?role=${coordinatorRoleVal}`);
+    await page.locator('li', {hasText: 'Leads'}).locator('button', {hasText: 'Restrict Leads'}).click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    await checkAxeAndOverflow(page, '/admin/plugins#restricted', 360);
+
+    await page.goto(origin + `/admin/roles?role=${coordinatorRoleVal}`);
+    const restrictedHtml = await page.locator('main').innerText();
+    assert(restrictedHtml.includes('View leads: Off (owner switch)'));
+    assert(restrictedHtml.includes('Restore in Plugins'));
+    assert(await page.locator('select#locked-leads\\.view').isDisabled());
+    await page.locator('form[action="/admin/roles/save"] [name=name]').fill('Lead Coordinator');
+    await page.locator('form[action="/admin/roles/save"] button').click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+    const renamedText = await page.locator('main').innerText();
+    assert(renamedText.includes('Lead Coordinator'));
+    assert(renamedText.includes('View leads: Off (owner switch)'));
+    await checkAxeAndOverflow(page, '/admin/roles#restricted-renamed', 360);
+
+    await page.goto(origin + `/admin/plugins?role=${coordinatorRoleVal}`);
+    await page.locator('li', {hasText: 'Leads'}).locator('button', {hasText: 'Allow Leads'}).click();
+    await assertToastClear(page, '[role="status"]', 'polite');
+
+    await page.goto(origin + '/admin/roles');
+    assert((await page.locator('li', {hasText: 'Lead Coordinator'}).first().innerText()).includes('View leads: Team'));
+
     await page.goto(origin + '/admin/people');
     const invitedCard = page.locator('li', {hasText: inviteEmail});
-    assert((await invitedCard.innerText()).includes('Coordinator'));
+    assert((await invitedCard.innerText()).includes('Lead Coordinator'));
     await invitedCard.locator('details summary', {hasText: 'Deactivate'}).click();
     await invitedCard.locator('input[name=confirm]').check();
     await invitedCard.locator('form[action$="/deactivate"] button').click();
