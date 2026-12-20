@@ -1118,3 +1118,120 @@ async fn breach_pdf_holds_semaphore_across_cancellation_and_refuses_without_slot
         1
     );
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn awareness_correction_crosses_late_boundary_preserving_record_time(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_settings(&pool, "all").await;
+
+    let cases = [
+        ("-72:01:00", true, "-71:59:00", false),
+        ("-71:59:00", false, "-72:01:00", true),
+    ];
+    let mut ids = Vec::new();
+    let mut last_aware = String::new();
+    let mut last_recorded = String::new();
+
+    for (initial_offset, initial_late, corrected_offset, corrected_late) in cases {
+        let initial_aware = when(&pool, initial_offset, false).await;
+        let id: Uuid = breach::record(&ctx, fields(&initial_aware))
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+        let before_rows = breach::list(&ctx).await.unwrap();
+        let before = before_rows
+            .iter()
+            .find(|row| row.id == id.to_string())
+            .unwrap();
+        assert_eq!(before.late_entry, initial_late);
+        assert_eq!(before.aware_at_original, initial_aware);
+        let original_recorded_at = before.recorded_at.clone();
+
+        let corrected_aware = when(&pool, corrected_offset, false).await;
+        breach::revise(
+            &ctx,
+            ReviseInput {
+                id,
+                fields: fields(&corrected_aware),
+            },
+        )
+        .await
+        .unwrap();
+
+        let after_rows = breach::list(&ctx).await.unwrap();
+        let after = after_rows
+            .iter()
+            .find(|row| row.id == id.to_string())
+            .unwrap();
+        let expected_due: String = sqlx::query_scalar(
+            "SELECT to_char(($1::timestamptz + interval '72 hours') AT TIME ZONE 'UTC',
+                            'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+        )
+        .bind(&corrected_aware)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after.aware_at_original, initial_aware);
+        assert_eq!(after.aware_at, corrected_aware);
+        assert_eq!(after.recorded_at, original_recorded_at);
+        assert_eq!(after.late_entry, corrected_late);
+        assert_eq!(after.review_due_at, expected_due);
+
+        let revisions = breach::history(&ctx, id).await.unwrap();
+        assert_eq!(revisions.len(), 2);
+        let rev2: serde_json::Value = serde_json::from_str(&revisions[0].snapshot).unwrap();
+        let rev1: serde_json::Value = serde_json::from_str(&revisions[1].snapshot).unwrap();
+        assert_eq!(rev2["aware_at_original"], rev1["aware_at_original"]);
+        assert_eq!(rev2["recorded_at"], rev1["recorded_at"]);
+        assert_ne!(rev2["aware_at"], rev1["aware_at"]);
+
+        ids.push(id);
+        last_aware = corrected_aware;
+        last_recorded = original_recorded_at;
+    }
+
+    // Revising other fields without changing awareness emits no awareness correction event.
+    let last_id = *ids.last().unwrap();
+    let mut status_only = fields(&last_aware);
+    status_only.status = "under_review".to_owned();
+    breach::revise(
+        &ctx,
+        ReviseInput {
+            id: last_id,
+            fields: status_only,
+        },
+    )
+    .await
+    .unwrap();
+    let after_status_rows = breach::list(&ctx).await.unwrap();
+    let after_status = after_status_rows
+        .iter()
+        .find(|row| row.id == last_id.to_string())
+        .unwrap();
+    assert_eq!(after_status.aware_at, last_aware);
+    assert_eq!(after_status.recorded_at, last_recorded);
+    assert!(after_status.late_entry);
+
+    assert_eq!(tally(&pool).await, (2, 5, 7, 5));
+    let event_counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE kind = 'breach.recorded'),
+                count(*) FILTER (WHERE kind = 'breach.revised'),
+                count(*) FILTER (WHERE kind = 'breach.awareness_corrected')
+         FROM event",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event_counts, (2, 3, 2));
+
+    let audit_counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE action = 'core.breach_record'),
+                count(*) FILTER (WHERE action = 'core.breach_revise')
+         FROM audit_entry",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_counts, (2, 3));
+}
