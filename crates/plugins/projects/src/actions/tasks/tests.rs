@@ -251,7 +251,11 @@ async fn a_deactivated_member_cannot_be_given_a_task(pool: PgPool) {
         .unwrap();
     let before = counts(&pool).await;
     assert_eq!(
-        run::<TaskSave>(&ctx(&pool, &OWNER_HASH), task(p, "Late", MATE, "2027-01-15")).await,
+        run::<TaskSave>(
+            &ctx(&pool, &OWNER_HASH),
+            task(p, "Late", MATE, "2027-01-15")
+        )
+        .await,
         Err(ActionError::Invalid)
     );
     assert_eq!(counts(&pool).await, before);
@@ -279,10 +283,11 @@ async fn scope_all_never_locks_or_edits_a_task_of_another_company(pool: PgPool) 
         Err(ActionError::NotFound)
     );
     assert_eq!(counts(&pool).await, before);
-    let title: String =
-        sqlx::query_scalar("SELECT title FROM projects_task WHERE id='00000000-0000-0000-0000-0000000000f1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let title: String = sqlx::query_scalar(
+        "SELECT title FROM projects_task WHERE id='00000000-0000-0000-0000-0000000000f1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(title, "Theirs");
 }
