@@ -1030,3 +1030,91 @@ async fn breach_pdf_verifies_source_company_concurrency_and_kit_print_colours(po
         7
     );
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn breach_pdf_holds_semaphore_across_cancellation_and_refuses_without_slot(pool: PgPool) {
+    use std::sync::Arc;
+    use tokio::sync::{Semaphore, oneshot};
+
+    let ctx = fixture(&pool).await;
+    grant_settings(&pool, "all").await;
+    let kit = test_kit();
+    breach::record(&ctx, fields("2026-12-20T05:00:00Z"))
+        .await
+        .unwrap();
+
+    // Even when 0 render permits are available, an unauthorized caller is refused immediately.
+    let zero_slots = Arc::new(Semaphore::new(0));
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        breach::export_pdf_with_semaphore(&outsider, &kit, &zero_slots, None).await,
+        Err(ActionError::Denied)
+    );
+
+    // With 1 slot, cancelling the async future mid-render keeps the permit held inside
+    // `spawn_blocking` until the blocking work finishes, blocking concurrent callers.
+    let slots = Arc::new(Semaphore::new(1));
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+
+    {
+        let first = breach::export_pdf_with_semaphore(
+            &ctx,
+            &kit,
+            &slots,
+            Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.blocking_recv();
+            })),
+        );
+        tokio::select! {
+            biased;
+            res = first => panic!("first export should have blocked until released, got {res:?}"),
+            _ = entered_rx => {
+                assert_eq!(slots.available_permits(), 0);
+            }
+        }
+    }
+    // Dropping `first` (simulating HTTP disconnect) must NOT release the permit early.
+    tokio::task::yield_now().await;
+    assert_eq!(slots.available_permits(), 0);
+    assert!(slots.clone().try_acquire_owned().is_err());
+
+    // A second caller must wait while the cancelled task's blocking closure still owns the permit.
+    let pool_b = pool.clone();
+    let hash_b = *ctx.session_hash;
+    let kit_b = test_kit();
+    let slots_b = Arc::clone(&slots);
+    let second = tokio::spawn(async move {
+        let ctx_b = Ctx {
+            pool: &pool_b,
+            session_hash: &hash_b,
+        };
+        breach::export_pdf_with_semaphore(&ctx_b, &kit_b, &slots_b, None).await
+    });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!second.is_finished());
+    assert_eq!(slots.available_permits(), 0);
+
+    // Release the blocking work; the permit frees and the second export succeeds cleanly.
+    release_tx.send(()).unwrap();
+    let pdf = second.await.unwrap().unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert_eq!(slots.available_permits(), 1);
+
+    // Only the completed second export wrote an audit row; the cancelled one wrote nothing.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_entry WHERE action='core.breach_export'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+}

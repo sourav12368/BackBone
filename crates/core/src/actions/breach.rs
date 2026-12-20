@@ -817,7 +817,11 @@ fn csv_for(incidents: Vec<BreachIncident>) -> String {
     output
 }
 
-static PDF_RENDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+fn pdf_render_slots() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -874,6 +878,13 @@ struct ExportSnapshot {
     company_name: String,
     accent_colour: Option<String>,
     generated_at: String,
+}
+
+async fn authorize_export_read(ctx: &Ctx<'_>) -> Result<Uuid, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let company_id = company_for_read(ctx, &mut tx).await?;
+    tx.commit().await?;
+    Ok(company_id)
 }
 
 async fn load_for_export(ctx: &Ctx<'_>) -> Result<ExportSnapshot, ActionError> {
@@ -938,6 +949,53 @@ pub(crate) async fn export_pdf_with_limits(
     max_pages: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ActionError> {
+    export_pdf_inner(
+        ctx,
+        kit,
+        pdf_render_slots(),
+        max_pages,
+        max_bytes,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn export_pdf_with_semaphore(
+    ctx: &Ctx<'_>,
+    kit: &crate::brand::Kit,
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    before_render: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Vec<u8>, ActionError> {
+    export_pdf_inner(
+        ctx,
+        kit,
+        slots,
+        super::breach_pdf::MAX_PDF_PAGES,
+        super::breach_pdf::MAX_PDF_BYTES,
+        before_render,
+    )
+    .await
+}
+
+async fn export_pdf_inner(
+    ctx: &Ctx<'_>,
+    kit: &crate::brand::Kit,
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    max_pages: usize,
+    max_bytes: usize,
+    #[cfg(test)] before_render: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Vec<u8>, ActionError> {
+    // Refuse unauthorized callers before waiting on or holding render capacity.
+    authorize_export_read(ctx).await?;
+    // Hold the render permit across both record materialization and blocking PDF
+    // generation, moving ownership into `spawn_blocking` so future cancellation
+    // cannot release capacity while blocking work is still running.
+    let permit = std::sync::Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| ActionError::Storage)?;
     let snapshot = load_for_export(ctx).await?;
     let display_name = if snapshot.company_name.trim().is_empty() {
         kit.effective_name(None).to_owned()
@@ -962,14 +1020,16 @@ pub(crate) async fn export_pdf_with_limits(
         max_pages,
         max_bytes,
     };
-    let permit = PDF_RENDER_SLOTS
-        .acquire()
-        .await
-        .map_err(|_| ActionError::Storage)?;
-    let pdf = tokio::task::spawn_blocking(move || super::breach_pdf::render_job(job))
-        .await
-        .map_err(|_| ActionError::Storage)??;
-    drop(permit);
+    let pdf = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(test)]
+        if let Some(hook) = before_render {
+            hook();
+        }
+        super::breach_pdf::render_job(job)
+    })
+    .await
+    .map_err(|_| ActionError::Storage)??;
 
     // Record the export only after rendering succeeds, re-checking live
     // authorization and source company before releasing bytes.
