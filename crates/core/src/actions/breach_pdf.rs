@@ -17,7 +17,7 @@ use krilla::text::{Font, TextDirection};
 
 use super::ActionError;
 use super::breach::{BreachIncident, follow_ups_text};
-use crate::brand::Kit;
+use crate::brand::{Kit, PrintPalette};
 
 pub(crate) const MAX_PDF_PAGES: usize = 5_000;
 pub(crate) const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
@@ -33,6 +33,11 @@ const CONTENT_TOP: f32 = 50.0;
 const CONTENT_BOTTOM: f32 = 786.0;
 const FOOTER_RULE_Y: f32 = 804.0;
 const FOOTER_TEXT_Y: f32 = 818.0;
+
+const INDEX_TOKEN: &str = "\u{1}INDEX\u{1}";
+const TITLE_TOKEN: &str = "\u{1}TITLE\u{1}";
+const PAGE_TOKEN: &str = "\u{1}PAGE\u{1}";
+const TOTAL_TOKEN: &str = "\u{1}TOTAL\u{1}";
 
 struct EmbeddedFonts {
     regular: Font,
@@ -58,7 +63,8 @@ pub(crate) struct PdfLabels {
     generated: String,
     vendor_credit: String,
     empty: String,
-    incident_headings: Vec<String>,
+    incident_heading_template: String,
+    page_template: String,
     reference: String,
     status: String,
     aware_original: String,
@@ -120,23 +126,9 @@ impl PdfLabels {
     pub(crate) fn from_kit(
         kit: &Kit,
         generated_at: &str,
-        incidents: &[BreachIncident],
+        incident_count: usize,
     ) -> Result<Self, ActionError> {
-        let count_str = incidents.len().to_string();
-        let incident_headings = incidents
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let idx = (i + 1).to_string();
-                let title = sanitize_single_line(&b.title);
-                kit.text_with(
-                    "breach-pdf-incident-heading",
-                    &[("index", &idx), ("title", &title)],
-                )
-                .map_err(|_| ActionError::Storage)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
+        let count_str = incident_count.to_string();
         Ok(Self {
             title: label(kit, "breach-pdf-title")?,
             subtitle: label(kit, "breach-pdf-subtitle")?,
@@ -148,7 +140,18 @@ impl PdfLabels {
                 .map_err(|_| ActionError::Storage)?,
             vendor_credit: label(kit, "vendor-credit")?,
             empty: label(kit, "breach-pdf-empty")?,
-            incident_headings,
+            incident_heading_template: kit
+                .text_with(
+                    "breach-pdf-incident-heading",
+                    &[("index", INDEX_TOKEN), ("title", TITLE_TOKEN)],
+                )
+                .map_err(|_| ActionError::Storage)?,
+            page_template: kit
+                .text_with(
+                    "breach-pdf-page",
+                    &[("page", PAGE_TOKEN), ("total", TOTAL_TOKEN)],
+                )
+                .map_err(|_| ActionError::Storage)?,
             reference: label(kit, "breach-pdf-reference")?,
             status: label(kit, "breach-pdf-status")?,
             aware_original: label(kit, "breach-pdf-aware-original")?,
@@ -201,6 +204,19 @@ impl PdfLabels {
             nature_integrity: label(kit, "breach-pdf-nature-integrity")?,
             nature_availability: label(kit, "breach-pdf-nature-availability")?,
         })
+    }
+
+    fn incident_heading(&self, index: usize, title: &str) -> String {
+        let clean_title = sanitize_single_line(title);
+        self.incident_heading_template
+            .replace(INDEX_TOKEN, &index.to_string())
+            .replace(TITLE_TOKEN, &clean_title)
+    }
+
+    fn page_label(&self, page: usize, total: usize) -> String {
+        self.page_template
+            .replace(PAGE_TOKEN, &page.to_string())
+            .replace(TOTAL_TOKEN, &total.to_string())
     }
 
     fn status_text<'a>(&'a self, value: &'a str) -> &'a str {
@@ -534,12 +550,8 @@ fn build_layout(
 
     for (idx, b) in incidents.iter().enumerate() {
         layout.ensure_space(42.0)?;
-        let heading = labels
-            .incident_headings
-            .get(idx)
-            .map(String::as_str)
-            .unwrap_or(&b.title);
-        layout.add_text_block(heading, 11.0, 15.0, true, false)?;
+        let heading = labels.incident_heading(idx + 1, &b.title);
+        layout.add_text_block(&heading, 11.0, 15.0, true, false)?;
         layout.y += 2.0;
 
         let remediation = b.remediation.as_deref().unwrap_or(labels.none.as_str());
@@ -630,79 +642,42 @@ fn build_layout(
     Ok(layout)
 }
 
-fn format_page_labels(kit: &Kit, total: usize) -> Result<Vec<String>, ActionError> {
-    let total_str = total.to_string();
-    (1..=total)
-        .map(|page| {
-            let page_str = page.to_string();
-            kit.text_with(
-                "breach-pdf-page",
-                &[("page", &page_str), ("total", &total_str)],
-            )
-            .map_err(|_| ActionError::Storage)
-        })
-        .collect()
+pub(crate) struct RenderJob {
+    pub company_name: String,
+    pub incidents: Vec<BreachIncident>,
+    pub labels: PdfLabels,
+    pub palette: PrintPalette,
+    pub max_pages: usize,
+    pub max_bytes: usize,
 }
 
-pub(crate) struct PlannedPdf {
-    layout: Layout,
-    labels: PdfLabels,
-    page_labels: Vec<String>,
-    max_bytes: usize,
+fn to_rgb(bytes: [u8; 3]) -> rgb::Color {
+    rgb::Color::new(bytes[0], bytes[1], bytes[2])
 }
 
-pub(crate) fn prepare(
-    company_name: &str,
-    generated_at: &str,
-    incidents: &[BreachIncident],
-    kit: &Kit,
-) -> Result<PlannedPdf, ActionError> {
-    prepare_with_limits(
-        company_name,
-        generated_at,
-        incidents,
-        kit,
-        MAX_PDF_PAGES,
-        MAX_PDF_BYTES,
-    )
-}
-
-pub(crate) fn prepare_with_limits(
-    company_name: &str,
-    generated_at: &str,
-    incidents: &[BreachIncident],
-    kit: &Kit,
-    max_pages: usize,
-    max_bytes: usize,
-) -> Result<PlannedPdf, ActionError> {
-    let labels = PdfLabels::from_kit(kit, generated_at, incidents)?;
-    let layout = build_layout(company_name, incidents, &labels, max_pages)?;
-    let page_labels = format_page_labels(kit, layout.pages.len())?;
-    Ok(PlannedPdf {
-        layout,
-        labels,
-        page_labels,
-        max_bytes,
-    })
-}
-
-pub(crate) fn render_prepared(planned: PlannedPdf) -> Result<Vec<u8>, ActionError> {
+pub(crate) fn render_job(job: RenderJob) -> Result<Vec<u8>, ActionError> {
+    let layout = build_layout(
+        &job.company_name,
+        &job.incidents,
+        &job.labels,
+        job.max_pages,
+    )?;
     let embedded = fonts()?;
-    let total_pages = planned.layout.pages.len();
+    let total_pages = layout.pages.len();
     let mut doc = Document::new();
     doc.set_metadata(
         Metadata::new()
-            .title(sanitize_single_line(&planned.labels.title))
-            .creator(sanitize_single_line(&planned.labels.vendor_credit))
+            .title(sanitize_single_line(&job.labels.title))
+            .creator(sanitize_single_line(&job.labels.vendor_credit))
             .language("en-GB".to_owned()),
     );
 
-    let ink = rgb::Color::new(24, 24, 27);
-    let muted_ink = rgb::Color::new(82, 82, 91);
-    let rule_dark = rgb::Color::new(161, 161, 170);
-    let rule_light = rgb::Color::new(212, 212, 216);
+    let ink = to_rgb(job.palette.ink);
+    let muted_ink = to_rgb(job.palette.muted_ink);
+    let rule_dark = to_rgb(job.palette.rule_dark);
+    let rule_light = to_rgb(job.palette.rule_light);
 
-    for (page_idx, ops) in planned.layout.pages.into_iter().enumerate() {
+    for (page_idx, ops) in layout.pages.into_iter().enumerate() {
         let mut page = doc.start_page_with(
             PageSettings::from_wh(PAGE_WIDTH, PAGE_HEIGHT).ok_or(ActionError::Storage)?,
         );
@@ -766,16 +741,11 @@ pub(crate) fn render_prepared(planned: PlannedPdf) -> Result<Vec<u8>, ActionErro
             Point::from_xy(MARGIN_X, FOOTER_TEXT_Y),
             embedded.regular.clone(),
             8.2,
-            &sanitize_single_line(&planned.labels.vendor_credit),
+            &sanitize_single_line(&job.labels.vendor_credit),
             false,
             TextDirection::Auto,
         );
-        let fallback_page = format!("{} / {total_pages}", page_idx + 1);
-        let page_text = planned
-            .page_labels
-            .get(page_idx)
-            .map(String::as_str)
-            .unwrap_or(&fallback_page);
+        let page_text = job.labels.page_label(page_idx + 1, total_pages);
         let approx_width = page_text
             .chars()
             .map(|c| approx_char_units(c) * 8.2)
@@ -787,7 +757,7 @@ pub(crate) fn render_prepared(planned: PlannedPdf) -> Result<Vec<u8>, ActionErro
             ),
             embedded.regular.clone(),
             8.2,
-            &sanitize_single_line(page_text),
+            &sanitize_single_line(&page_text),
             false,
             TextDirection::Auto,
         );
@@ -797,7 +767,7 @@ pub(crate) fn render_prepared(planned: PlannedPdf) -> Result<Vec<u8>, ActionErro
     }
 
     let bytes = doc.finish().map_err(|_| ActionError::Storage)?;
-    if bytes.len() > planned.max_bytes {
+    if bytes.len() > job.max_bytes {
         return Err(ActionError::TooLarge);
     }
     Ok(bytes)

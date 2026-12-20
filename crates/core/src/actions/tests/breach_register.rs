@@ -920,7 +920,7 @@ async fn breach_pdf_renders_non_ascii_safely_without_markup_or_external_resoluti
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
-async fn breach_pdf_enforces_bounded_resources(pool: PgPool) {
+async fn breach_pdf_enforces_bounded_resources_without_false_audits(pool: PgPool) {
     let ctx = fixture(&pool).await;
     grant_settings(&pool, "all").await;
     let kit = test_kit();
@@ -930,37 +930,103 @@ async fn breach_pdf_enforces_bounded_resources(pool: PgPool) {
     breach::record(&ctx, fields("2026-12-20T04:00:00Z"))
         .await
         .unwrap();
-    let incidents = breach::list(&ctx).await.unwrap();
+    assert_eq!(tally(&pool).await, (2, 2, 2, 2));
 
-    // Exceeding the page cap fails cleanly with ActionError::TooLarge.
-    let too_many_pages = breach_pdf::prepare_with_limits(
-        "Acme",
-        "2026-12-20T06:00:00Z",
-        &incidents,
-        &kit,
-        1,
-        breach_pdf::MAX_PDF_BYTES,
-    );
-    assert!(matches!(too_many_pages, Err(ActionError::TooLarge)));
-
-    // Exceeding the byte cap fails cleanly with ActionError::TooLarge.
-    let planned = breach_pdf::prepare_with_limits(
-        "Acme",
-        "2026-12-20T06:00:00Z",
-        &incidents,
-        &kit,
-        breach_pdf::MAX_PDF_PAGES,
-        256,
-    )
-    .unwrap();
+    // Exceeding the page cap fails cleanly with ActionError::TooLarge and records no audit or event.
     assert_eq!(
-        breach_pdf::render_prepared(planned),
+        breach::export_pdf_with_limits(&ctx, &kit, 1, breach_pdf::MAX_PDF_BYTES).await,
         Err(ActionError::TooLarge)
+    );
+    assert_eq!(tally(&pool).await, (2, 2, 2, 2));
+
+    // Exceeding the byte cap fails cleanly with ActionError::TooLarge and records no audit or event.
+    assert_eq!(
+        breach::export_pdf_with_limits(&ctx, &kit, breach_pdf::MAX_PDF_PAGES, 256).await,
+        Err(ActionError::TooLarge)
+    );
+    assert_eq!(tally(&pool).await, (2, 2, 2, 2));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_entry WHERE action='core.breach_export'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
     );
 
     // Control characters, BOM and private-use codepoints are stripped safely.
     assert_eq!(
         breach_pdf::sanitize_pdf_text("A\u{0000}\u{FEFF}\u{E001}B\r\nC\tD"),
         "AB\nC D"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn breach_pdf_verifies_source_company_concurrency_and_kit_print_colours(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_settings(&pool, "all").await;
+    let kit = test_kit();
+    breach::record(&ctx, fields("2026-12-20T05:00:00Z"))
+        .await
+        .unwrap();
+
+    // Source-company mismatch at audit time is refused with zero export audit entries.
+    assert_eq!(
+        breach::verify_export_action(&ctx, Uuid::now_v7(), 1).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_entry WHERE action='core.breach_export'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
+
+    // Print colours come from the validated kit + brand override rather than hardcoded constants.
+    sqlx::query(
+        "INSERT INTO brand_override (id,created_by,company_id,accent_colour)
+         SELECT gen_random_uuid(),$1,company_id,'#1d4ed8' FROM person WHERE id=$1",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let pdf = breach::export_pdf(&ctx, &kit).await.unwrap();
+    let streams: String = parse_pdf_objects(&pdf)
+        .into_keys()
+        .filter_map(|id| object_stream_bytes(&pdf, id))
+        .filter_map(|raw| decompress_stream(&raw))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // #1d4ed8 -> 29/255 ≈ 0.1137, 78/255 ≈ 0.3058, 216/255 ≈ 0.8470
+    assert!(
+        streams.contains("0.1137") && streams.contains("0.847"),
+        "expected kit accent override colour in PDF streams"
+    );
+
+    // Bounded concurrent exports complete cleanly without starving or failing.
+    let (r1, r2, r3, r4, r5, r6) = tokio::join!(
+        breach::export_pdf(&ctx, &kit),
+        breach::export_pdf(&ctx, &kit),
+        breach::export_pdf(&ctx, &kit),
+        breach::export_pdf(&ctx, &kit),
+        breach::export_pdf(&ctx, &kit),
+        breach::export_pdf(&ctx, &kit),
+    );
+    for res in [r1, r2, r3, r4, r5, r6] {
+        assert!(res.unwrap().starts_with(b"%PDF-"));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_entry WHERE action='core.breach_export'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        7
     );
 }
