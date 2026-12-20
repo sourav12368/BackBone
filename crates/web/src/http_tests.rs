@@ -246,6 +246,8 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = send(&app, get("/admin/brand", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, get("/admin/people", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
     // Withdraw privileges while the session stays live, as the CI fixture does.
     sqlx::query("UPDATE role SET superadmin=false WHERE superadmin")
         .execute(&pool)
@@ -263,6 +265,33 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
         (
             post("/settings/region", Some(&cookie), vec![ORIGIN], region),
             "region save",
+        ),
+        (
+            post(
+                "/admin/people/invite",
+                Some(&cookie),
+                vec![ORIGIN],
+                "name=Denied&email=denied%40example.invalid",
+            ),
+            "people invite",
+        ),
+        (
+            post(
+                "/admin/people/00000000-0000-0000-0000-000000000009/deactivate",
+                Some(&cookie),
+                vec![ORIGIN],
+                "confirm=1",
+            ),
+            "people deactivate",
+        ),
+        (
+            post(
+                "/admin/people/00000000-0000-0000-0000-000000000009/erase",
+                Some(&cookie),
+                vec![ORIGIN],
+                "confirm_email=denied%40example.invalid&reason=Left&code=000000",
+            ),
+            "people erase",
         ),
     ];
     for (call, name) in cases {
@@ -284,6 +313,8 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     assert_eq!(status, StatusCode::FORBIDDEN, "region read");
     let (status, _) = send(&app, get("/admin/brand", Some(&cookie))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "brand read");
+    let (status, _) = send(&app, get("/admin/people", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "people read");
     for path in ["/people/00000000-0000-0000-0000-000000000009/export"] {
         let (status, _) = send(&app, get(path, Some(&cookie))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
@@ -313,7 +344,26 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
         ),
         post("/gdpr/consent/withdraw", None, vec![ORIGIN], "purpose=a"),
         post("/admin/brand", None, vec![ORIGIN], ""),
+        post(
+            "/admin/people/invite",
+            None,
+            vec![ORIGIN],
+            "name=A&email=a%40example.invalid",
+        ),
+        post(
+            "/admin/people/00000000-0000-0000-0000-000000000009/deactivate",
+            None,
+            vec![ORIGIN],
+            "confirm=1",
+        ),
+        post(
+            "/admin/people/00000000-0000-0000-0000-000000000009/erase",
+            None,
+            vec![ORIGIN],
+            "confirm_email=a%40example.invalid&reason=Left&code=000000",
+        ),
         get("/admin/brand", None),
+        get("/admin/people", None),
         get("/api/plugins", None),
         get("/menu", None),
         get("/app/leads", None),
@@ -356,6 +406,15 @@ async fn every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_
         ("/gdpr/consent", "purpose=a&notice_version=v1"),
         ("/gdpr/consent/withdraw", "purpose=a"),
         ("/admin/brand", ""),
+        ("/admin/people/invite", "name=A&email=a%40example.invalid"),
+        (
+            "/admin/people/00000000-0000-0000-0000-000000000009/deactivate",
+            "confirm=1",
+        ),
+        (
+            "/admin/people/00000000-0000-0000-0000-000000000009/erase",
+            "confirm_email=a%40example.invalid&reason=Left&code=000000",
+        ),
     ];
     let origin_sets: [Vec<&str>; 4] = [
         vec![],
@@ -854,4 +913,480 @@ async fn brand_routes_work_as_deployed_app_role_for_anonymous_expired_and_authen
     assert_eq!(exp_css_status, StatusCode::OK);
     let (exp_logo_status, _, _) = get_bytes(&router, "/assets/logo.png", Some(&cookie)).await;
     assert_eq!(exp_logo_status, StatusCode::OK);
+}
+
+async fn post_text(
+    app: &Router,
+    path: &str,
+    cookie: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, ORIGIN);
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn clear_step_up(pool: &PgPool, email: &str) {
+    sqlx::query(
+        "UPDATE totp SET last_totp_step = 0
+         WHERE person_id = (SELECT id FROM person WHERE email = $1)",
+    )
+    .bind(email)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn people_management_lifecycle_safeguards_and_history_preservation(pool: PgPool) {
+    use backbone_core::actions::{self, Ctx, erase, people, roles};
+
+    let app = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&app, &owner, None).await;
+    let owner_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM person WHERE email = 'owner@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Initial people page shows the signed-in owner and links from /menu.
+    let (menu_status, menu_html) = body_text(&app, "/menu", Some(&cookie)).await;
+    assert_eq!(menu_status, StatusCode::OK);
+    assert!(menu_html.contains(r#"href="/admin/people""#));
+    let (status, html) = body_text(&app, "/admin/people", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("owner@example.invalid"));
+    assert_eq!(html.matches("<h1").count(), 1);
+
+    // Invalid invite returns 400 with alert and changes nothing.
+    let before = snapshot(&pool).await;
+    let (status, html) = post_text(
+        &app,
+        "/admin/people/invite",
+        Some(&cookie),
+        "name=&email=not-an-email",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains(r#"role="alert""#));
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Valid invite succeeds, shows in /admin/people, and is selectable for #64 role assignment.
+    let (status, html) = post_text(
+        &app,
+        "/admin/people/invite",
+        Some(&cookie),
+        "name=Asha+Rao&email=Asha%40example.invalid",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"role="status""#));
+    assert!(html.contains("Asha Rao"));
+    assert!(html.contains("asha@example.invalid"));
+
+    // Duplicate invite returns 409 conflict without leaking or mutating.
+    let before_dup = snapshot(&pool).await;
+    let (status, html) = post_text(
+        &app,
+        "/admin/people/invite",
+        Some(&cookie),
+        "name=Duplicate&email=ASHA%40example.invalid",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains(r#"role="alert""#));
+    assert_eq!(snapshot(&pool).await, before_dup);
+
+    let asha_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM person WHERE email = 'asha@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let raw_token = cookie.split_once('=').unwrap().1;
+    let session_hash = backbone_core::actions::sessions::digest(raw_token).unwrap();
+    let ctx = Ctx {
+        pool: &pool,
+        session_hash: &session_hash,
+    };
+    let people_rows = people::list(&ctx).await.unwrap();
+    assert!(
+        people_rows
+            .iter()
+            .any(|r| r.id == asha_id && r.status == "invited")
+    );
+    let staff_role = actions::run::<roles::Save>(
+        &ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Coordinator".to_owned(),
+            grid: vec![roles::Cell {
+                capability: "leads.view".to_owned(),
+                level: roles::Level::Own,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<roles::Assign>(
+        &ctx,
+        roles::AssignInput {
+            person: asha_id,
+            role: staff_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let (_, html) = body_text(&app, "/admin/people", Some(&cookie)).await;
+    assert!(html.contains("Coordinator"));
+
+    // Deactivating without confirmation is refused with 400 and writes nothing.
+    let before_deact = snapshot(&pool).await;
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{asha_id}/deactivate"),
+        Some(&cookie),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains(r#"role="alert""#));
+    assert_eq!(snapshot(&pool).await, before_deact);
+
+    // Self-deactivation (last active owner) is refused with 403 and writes nothing.
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{owner_id}/deactivate"),
+        Some(&cookie),
+        "confirm=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(html.contains(r#"role="alert""#));
+    assert_eq!(snapshot(&pool).await, before_deact);
+
+    // Confirmed deactivation succeeds and preserves profile, roles and history.
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{asha_id}/deactivate"),
+        Some(&cookie),
+        "confirm=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"role="status""#));
+    assert!(html.contains("Inactive"));
+    assert!(html.contains("Asha Rao"));
+
+    // Erasure safeguards: self/owner is 403, wrong confirmation email is 400, replayed TOTP is 400.
+    let before_erase = snapshot(&pool).await;
+    let owner_code = owner.code();
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{owner_id}/erase"),
+        Some(&cookie),
+        &format!("confirm_email=owner%40example.invalid&reason=Test+owner&code={owner_code}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(html.contains(r#"role="alert""#));
+
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{asha_id}/erase"),
+        Some(&cookie),
+        &format!("confirm_email=wrong%40example.invalid&reason=Left+company&code={owner_code}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains(r#"role="alert""#));
+
+    // Fresh code replay (same step already used for sign-in) is refused with StepUp (400).
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{asha_id}/erase"),
+        Some(&cookie),
+        &format!("confirm_email=asha%40example.invalid&reason=Left+company&code={owner_code}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains(r#"role="alert""#));
+    assert_eq!(snapshot(&pool).await, before_erase);
+
+    // Legal hold blocks erasure with 409 Conflict without touching the person.
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: asha_id,
+            hold: true,
+            reason: "Legal hold test".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    clear_step_up(&pool, "owner@example.invalid").await;
+    let before_held = snapshot(&pool).await;
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{asha_id}/erase"),
+        Some(&cookie),
+        &format!(
+            "confirm_email=asha%40example.invalid&reason=Left+company&code={}",
+            owner.code()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains(r#"role="alert""#));
+    assert!(html.contains("Legal hold"));
+    assert_eq!(snapshot(&pool).await, before_held);
+
+    // Release hold and perform confirmed GDPR erasure with fresh step-up code.
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: asha_id,
+            hold: false,
+            reason: "Hold lifted".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    clear_step_up(&pool, "owner@example.invalid").await;
+    let (status, html) = post_text(
+        &app,
+        &format!("/admin/people/{asha_id}/erase"),
+        Some(&cookie),
+        &format!(
+            "confirm_email=asha%40example.invalid&reason=Erasure+requested&code={}",
+            owner.code()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"role="status""#));
+    assert!(!html.contains("asha@example.invalid"));
+    assert!(!html.contains("Asha Rao"));
+
+    // #123: person is anonymized, person_erasure is recorded, and all prior event/audit history stays intact.
+    let (anonymized, erasures, events, audits): (bool, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT anonymized_at IS NOT NULL FROM person WHERE id = $1),
+                (SELECT count(*) FROM person_erasure WHERE person_id = $1),
+                (SELECT count(*) FROM event WHERE subject = $1),
+                (SELECT count(*) FROM audit_entry WHERE subject = $1 AND before IS NULL AND after IS NULL)",
+    )
+    .bind(asha_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(anonymized);
+    assert_eq!(erasures, 1);
+    assert_eq!(events, 6);
+    assert_eq!(audits, 6);
+
+    // Repeated erasure attempts hit the per-session rate limit (8/min -> 9th is 429).
+    let target2 = actions::run::<people::Invite>(
+        &ctx,
+        people::InviteInput {
+            name: "Second Person".to_owned(),
+            email: "second@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    for attempt in 0..4 {
+        let (st, body) = post_text(
+            &app,
+            &format!("/admin/people/{target2}/erase"),
+            Some(&cookie),
+            "confirm_email=wrong%40example.invalid&reason=Test&code=000000",
+        )
+        .await;
+        if attempt < 3 {
+            assert_eq!(st, StatusCode::BAD_REQUEST, "attempt {attempt}");
+        } else {
+            assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "attempt {attempt}");
+            assert!(body.contains(r#"role="alert""#));
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn people_routes_work_as_deployed_app_role_for_anonymous_expired_and_authenticated_requests(
+    pool: PgPool,
+) {
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+
+    // Anonymous requests to /admin/people are refused without side effects.
+    let (anon_status, _) = body_text(&router, "/admin/people", None).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+
+    // Authenticated owner executes invite, deactivate (confirmed) and erase (confirmed) under SET ROLE app.
+    let cookie = sign_in(&router, &owner, None).await;
+    let (get_status, html) = body_text(&router, "/admin/people", Some(&cookie)).await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert!(html.contains("owner@example.invalid"));
+
+    let (invite_status, invite_html) = post_text(
+        &router,
+        "/admin/people/invite",
+        Some(&cookie),
+        "name=App+Role+Invitee&email=approle%40example.invalid",
+    )
+    .await;
+    assert_eq!(invite_status, StatusCode::OK);
+    assert!(invite_html.contains("App Role Invitee"));
+
+    let invitee_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM person WHERE email = 'approle@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let (deact_status, deact_html) = post_text(
+        &router,
+        &format!("/admin/people/{invitee_id}/deactivate"),
+        Some(&cookie),
+        "confirm=1",
+    )
+    .await;
+    assert_eq!(deact_status, StatusCode::OK);
+    assert!(deact_html.contains("Inactive"));
+
+    clear_step_up(&pool, "owner@example.invalid").await;
+    let (erase_status, erase_html) = post_text(
+        &router,
+        &format!("/admin/people/{invitee_id}/erase"),
+        Some(&cookie),
+        &format!(
+            "confirm_email=approle%40example.invalid&reason=App+role+check&code={}",
+            owner.code()
+        ),
+    )
+    .await;
+    assert_eq!(erase_status, StatusCode::OK);
+    assert!(erase_html.contains(r#"role="status""#));
+    assert!(!erase_html.contains("approle@example.invalid"));
+
+    // Expired session returns 401 under SET ROLE app.
+    sqlx::query("UPDATE session SET expires_at = clock_timestamp() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (exp_status, _) = body_text(&router, "/admin/people", Some(&cookie)).await;
+    assert_eq!(exp_status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn foreign_erasure_post_is_refused_without_writes(pool: PgPool) {
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+    let owner_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM person WHERE email = 'owner@example.invalid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = uuid::Uuid::now_v7();
+    let stranger_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+         VALUES ($1, $2, 'Other Co', 'UTC', 'GBP', 1, 'GB')",
+    )
+    .bind(other_company)
+    .bind(owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $3, 'Foreign Staff', 'stranger@example.invalid', 'active')",
+    )
+    .bind(stranger_id)
+    .bind(other_company)
+    .bind(owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_hold (id, created_by, person_id, held, reason)
+         VALUES (gen_random_uuid(), $1, $2, true, 'Foreign hold')",
+    )
+    .bind(owner_id)
+    .bind(stranger_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    clear_step_up(&pool, "owner@example.invalid").await;
+    let multi_snapshot = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, String)>(
+            "SELECT (SELECT count(*) FROM session),
+                    (SELECT count(*) FROM event),
+                    (SELECT count(*) FROM audit_entry),
+                    (SELECT count(*) FROM plugin_state WHERE enabled),
+                    (SELECT count(*) FROM person),
+                    (SELECT count(*) FROM person_erasure),
+                    (SELECT count(*) FROM person_hold),
+                    (SELECT string_agg(concat_ws('|', id::text, timezone, currency, week_start::text), ',' ORDER BY id) FROM company)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = multi_snapshot().await;
+    let (status, html) = post_text(
+        &router,
+        &format!("/admin/people/{stranger_id}/erase"),
+        Some(&cookie),
+        &format!(
+            "confirm_email=stranger%40example.invalid&reason=Cross+company+test&code={}",
+            owner.code()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(html.contains(r#"role="alert""#));
+    assert!(!html.contains("Legal hold"));
+    assert!(!html.contains("stranger@example.invalid"));
+    assert_eq!(multi_snapshot().await, before);
+
+    let (stranger_email, erased, erasures, step): (String, bool, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT email FROM person WHERE id = $1),
+                (SELECT anonymized_at IS NOT NULL FROM person WHERE id = $1),
+                (SELECT count(*) FROM person_erasure WHERE person_id = $1),
+                (SELECT last_totp_step FROM totp WHERE person_id = $2)",
+    )
+    .bind(stranger_id)
+    .bind(owner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stranger_email, "stranger@example.invalid");
+    assert!(!erased);
+    assert_eq!(erasures, 0);
+    assert_eq!(step, 0);
 }

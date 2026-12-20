@@ -4642,3 +4642,290 @@ async fn brand_update_works_as_deployed_app_role(pool: PgPool) {
         crate::brand::BrandOverride::default()
     );
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn people_invite_and_list_isolate_companies_and_report_owner_and_hold_flags(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let other_admin = Uuid::now_v7();
+    let other_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Second Co','UTC','GBP',1,'GB')",
+    )
+    .bind(other_company)
+    .bind(other_admin)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Other Admin','other-admin@example.invalid','active')",
+    )
+    .bind(other_admin)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(other_admin)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(other_admin)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let invited = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    let other_ctx = Ctx {
+        pool: &pool,
+        session_hash: &other_hash,
+    };
+    let other_invited = run::<people::Invite>(&other_ctx, invite("Bo", "bo@example.invalid"))
+        .await
+        .unwrap();
+
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: invited,
+            hold: true,
+            reason: "Pending review".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (actor_id, first_rows) = people::list_for_admin(&ctx).await.unwrap();
+    assert_eq!(actor_id, ACTOR);
+    assert_eq!(first_rows.len(), 3);
+    assert!(
+        first_rows
+            .iter()
+            .all(|r| r.id != other_admin && r.id != other_invited)
+    );
+    let actor_row = first_rows.iter().find(|r| r.id == ACTOR).unwrap();
+    assert!(actor_row.is_owner);
+    assert!(!actor_row.held);
+    let invited_row = first_rows.iter().find(|r| r.id == invited).unwrap();
+    assert!(!invited_row.is_owner);
+    assert!(invited_row.held);
+
+    let (other_actor_id, other_rows) = people::list_for_admin(&other_ctx).await.unwrap();
+    assert_eq!(other_actor_id, other_admin);
+    assert_eq!(other_rows.len(), 2);
+    assert!(
+        other_rows
+            .iter()
+            .all(|r| r.id == other_admin || r.id == other_invited)
+    );
+}
+
+/// #123: Confirm removal under #63 and preserve history.
+///
+/// Demonstrates invite -> #64 role assignment -> deactivation -> confirmed GDPR erasure,
+/// verifying refusal boundaries without writes and preservation of append-only event and
+/// audit history before and after removal.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn confirmed_removal_respects_safeguards_and_preserves_history(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    grant_roles(&pool).await;
+    seal_seed(&pool, ACTOR, STEP_UP_SECRET).await;
+
+    let invited = run::<people::Invite>(&ctx, invite("Asha Rao", "asha@example.invalid"))
+        .await
+        .unwrap();
+    let staff_role = run::<roles::Save>(
+        &ctx,
+        role_input(None, "Staff", &[("leads.view", roles::Level::Own)]),
+    )
+    .await
+    .unwrap();
+    // #64 readiness: invited people are selectable in role assignment.
+    run::<roles::Assign>(
+        &ctx,
+        roles::AssignInput {
+            person: invited,
+            role: staff_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let rows = people::list(&ctx).await.unwrap();
+    let asha = rows.iter().find(|r| r.id == invited).unwrap();
+    assert_eq!(asha.status, "invited");
+    assert_eq!(asha.roles, ["Staff"]);
+
+    // Ordinary deactivation ends access while preserving profile, roles and history.
+    run::<Deactivate>(&ctx, invited).await.unwrap();
+    let rows = people::list(&ctx).await.unwrap();
+    let asha_inactive = rows.iter().find(|r| r.id == invited).unwrap();
+    assert_eq!(asha_inactive.status, "inactive");
+    assert_eq!(asha_inactive.name, "Asha Rao");
+    assert_eq!(asha_inactive.roles, ["Staff"]);
+
+    // Refusal boundaries: wrong confirmation email and active legal hold leave no erasure trace.
+    let before_refusals = counts(&pool).await;
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(invited, "wrong@example.invalid", "Offboarding complete")
+        )
+        .await,
+        Err(ActionError::Confirmation)
+    );
+    assert_eq!(counts(&pool).await, before_refusals);
+
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: invited,
+            hold: true,
+            reason: "Tax audit hold".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let before_held_erase = counts(&pool).await;
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(invited, "asha@example.invalid", "Offboarding complete")
+        )
+        .await,
+        Err(ActionError::Held)
+    );
+    assert_eq!(counts(&pool).await, before_held_erase);
+    let held_row = people::list(&ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == invited)
+        .unwrap();
+    assert!(held_row.held);
+
+    // Release hold and clear step-up step so the same test can confirm with a fresh code.
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: invited,
+            hold: false,
+            reason: "Audit closed".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE totp SET last_totp_step=0 WHERE person_id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    erase_stepped_up(
+        &ctx,
+        erase_input(
+            invited,
+            "asha@example.invalid",
+            "Staff member requested erasure",
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Erased person is anonymised, hidden from list, and refused by role assignment.
+    assert!(
+        people::list(&ctx)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.id != invited)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &ctx,
+            roles::AssignInput {
+                person: invited,
+                role: staff_role,
+                assigned: false,
+            }
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+
+    // Append-only event and audit history remain preserved verbatim with opaque UUID references.
+    let event_kinds: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM event WHERE subject=$1 ORDER BY id")
+            .bind(invited)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        event_kinds,
+        vec![
+            "person.invited",
+            "person.role_changed",
+            "person.deactivated",
+            "person.hold_changed",
+            "person.hold_changed",
+            "person.erased",
+        ]
+    );
+    let audit_actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_entry WHERE subject=$1 ORDER BY id")
+            .bind(invited)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        audit_actions,
+        vec![
+            "core.person_invite",
+            "core.role_assign",
+            "core.person_deactivate",
+            "core.person_hold_set",
+            "core.person_hold_set",
+            "core.person_erase",
+        ]
+    );
+    let (leaked_audit, erasure_reason): (i64, String) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_entry WHERE subject=$1 AND (before IS NOT NULL OR after IS NOT NULL)),
+                (SELECT reason FROM person_erasure WHERE person_id=$1)",
+    )
+    .bind(invited)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked_audit, 0);
+    assert_eq!(erasure_reason, "Staff member requested erasure");
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO person (id, created_by, company_id, name, email, status)\n             SELECT $1, $2, p.company_id, $3, lower($4), 'invited'\n             FROM person p\n             WHERE p.id = $2\n             ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bcad40bdf7c2fea59071fc4b2f885bbd1bd699ecb5867810e793eda807c3b90e"
+}

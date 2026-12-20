@@ -45,7 +45,7 @@ pub(super) const DESTINATIONS: &[Destination] = &[
         href: "/admin/people",
         label: "admin-people",
         section: Section::Admin,
-        live: false,
+        live: true,
     },
     Destination {
         href: "/admin/roles",
@@ -309,10 +309,11 @@ mod tests {
         let menu = menu(&kit, &["leads"]);
         assert_eq!(menu.apps.len(), 1);
         assert_eq!(menu.apps[0].href, "/app/leads");
-        assert_eq!(menu.admin.len(), 1);
-        assert_eq!(menu.admin[0].href, "/admin/brand");
+        assert_eq!(menu.admin.len(), 2);
+        assert_eq!(menu.admin[0].href, "/admin/people");
+        assert_eq!(menu.admin[1].href, "/admin/brand");
         assert!(
-            !menu.admin.iter().any(|link| link.href == "/admin/people"),
+            !menu.admin.iter().any(|link| link.href == "/admin/roles"),
             "screens that do not exist yet stay out of the menu"
         );
         assert!(super::menu(&kit, &[]).apps.is_empty());
