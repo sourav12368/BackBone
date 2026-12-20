@@ -38,6 +38,7 @@ The company processing register can be downloaded by an All-scope `admin.setting
 | `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
+| `core.plugin_role_set` | `superadmin` | Restricts or restores one plugin for one role (a `<plugin>.view` deny). Refuses owner roles; reports dependent plugins unless acknowledged | `plugin.role_changed` |
 | `core.brand_update` | `superadmin` | Changes run-time brand overrides | `brand.changed` |
 
 ## my_work

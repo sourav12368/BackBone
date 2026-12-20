@@ -2466,3 +2466,153 @@ fn only_dispatch_writes_audit_entries() {
         "audit entries must only be written by dispatch: {offenders:?}"
     );
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_switches_are_enforced_warned_and_audited(pool: PgPool) {
+    use plugins::menu;
+    use role_plugins::{RolePlugin, RoleSwitch, SetForRole, for_role, preview};
+    let admin = fixture(&pool).await;
+    sqlx::raw_sql(
+        "UPDATE role SET superadmin=true;
+        INSERT INTO role (id,created_by,name) SELECT gen_random_uuid(),created_by,'Staff' FROM company;
+        INSERT INTO person_role (id,created_by,person_id,role_id)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+        '00000000-0000-0000-0000-000000000002',id FROM role WHERE name='Staff';
+        INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',r.id,c,'all'
+        FROM role r, unnest(ARRAY['my_work.view','leads.view']) c WHERE r.name='Staff';
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',p,true
+        FROM unnest(ARRAY['my_work','leads']) p;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name='Staff'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let owner_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE superadmin")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let staff = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let set = |plugin: &str, available, acknowledged| {
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: plugin.to_owned(),
+                available,
+                acknowledged,
+            },
+        )
+    };
+    assert_eq!(menu(&staff).await.unwrap(), ["leads", "my_work"]);
+
+    // Only the owner role may change switches.
+    assert_eq!(
+        run::<SetForRole>(
+            &staff,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: false,
+            }
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(for_role(&staff, staff_role).await, Err(ActionError::Denied));
+
+    // Restricting a plugin removes it for that role on the server, not just in the menu.
+    set("leads", false, false).await.unwrap();
+    assert_eq!(menu(&staff).await.unwrap(), ["my_work"]);
+    assert!(plugins::route(&staff, "leads").await.is_err());
+    assert_eq!(menu(&admin).await.unwrap(), ["leads", "my_work"]);
+    assert_eq!(
+        for_role(&admin, staff_role)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.plugin == "leads" || p.plugin == "my_work")
+            .collect::<Vec<_>>(),
+        [
+            RolePlugin {
+                plugin: "leads".into(),
+                available: false
+            },
+            RolePlugin {
+                plugin: "my_work".into(),
+                available: true
+            }
+        ]
+    );
+    // Repeating a change is harmless.
+    set("leads", false, false).await.unwrap();
+
+    // Restoring leads while its prerequisite is restricted warns first.
+    set("my_work", false, true).await.unwrap();
+    assert_eq!(
+        preview(&admin, staff_role, "leads", true).await.unwrap(),
+        ["my_work"]
+    );
+    assert_eq!(
+        set("leads", true, false).await,
+        Err(ActionError::Dependencies(vec!["my_work".into()]))
+    );
+    assert_eq!(menu(&staff).await.unwrap(), Vec::<&str>::new());
+    set("my_work", true, false).await.unwrap();
+    set("leads", true, false).await.unwrap();
+
+    // Restricting a prerequisite warns about the plugins that need it.
+    assert_eq!(
+        preview(&admin, staff_role, "my_work", false).await.unwrap(),
+        ["leads"]
+    );
+    assert_eq!(
+        set("my_work", false, false).await,
+        Err(ActionError::Dependencies(vec!["leads".into()]))
+    );
+    assert_eq!(menu(&staff).await.unwrap(), ["leads", "my_work"]);
+
+    // Bad input changes nothing.
+    assert_eq!(set("core", false, true).await, Err(ActionError::Invalid));
+    assert_eq!(set("nope", false, true).await, Err(ActionError::Invalid));
+    assert_eq!(
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: owner_role,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            }
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: Uuid::now_v7(),
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            }
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.plugin_role_set'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 5);
+}
