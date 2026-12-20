@@ -17,15 +17,15 @@ job=${1:-install}
 case $job in
     backup|drill)
         python3 credentials.py check "$cfg/keys"
-        args=(bash /ops/backup.sh drill)
+        args=(recovery bash /ops/backup.sh drill)
         if [[ $job == backup ]]; then
             args=(-v "$cfg/mounts/db:/run/db-pass:ro" -v "$PWD/start.sh:/start:ro"
                   -v "$data/brand:/client/brand:ro" -v "$data/files:/client/files:ro"
-                  sh /start backup)
+                  recovery sh /start backup)
         fi
         rc=0
         timeout 7200 docker compose --env-file /dev/null -f production.yml run --rm -T \
-            --no-deps recovery "${args[@]}" >"$data/$job.tmp" 2>/dev/null || rc=$?
+            --no-deps "${args[@]}" >"$data/$job.tmp" 2>/dev/null || rc=$?
         mv "$data/$job.tmp" "$data/$job.json"
         exit "$rc" ;;
     install)
