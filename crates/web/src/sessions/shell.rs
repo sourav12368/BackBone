@@ -69,7 +69,7 @@ pub(super) const DESTINATIONS: &[Destination] = &[
         href: "/admin/brand",
         label: "admin-brand",
         section: Section::Admin,
-        live: false,
+        live: true,
     },
     Destination {
         href: "/admin/activity",
@@ -206,14 +206,16 @@ pub(super) fn menu_list(menu: &Menu, active: &str, kit: &Kit) -> impl IntoView +
 /// Wrap one signed-in screen: sidebar on wide screens, bottom bar on narrow ones.
 pub(super) fn frame(
     kit: &Kit,
+    brand_name: &str,
+    has_logo: bool,
     menu: &Menu,
     active: &str,
     title: String,
     content: AnyView,
 ) -> impl IntoView + use<> {
-    let brand = kit.name.clone();
+    let brand = brand_name.to_owned();
     let mark = |class: &'static str| {
-        if kit.logo.is_some() {
+        if has_logo {
             view! {<img class=class src="/assets/logo.png" alt=brand.clone()/>}.into_any()
         } else {
             view! {<span class="text-xl font-bold tracking-tight wrap-anywhere">{brand.clone()}</span>}
@@ -259,7 +261,7 @@ pub(super) fn frame(
             </form>
         </header>
         <main id="main" class="p-4 pb-24 sm:p-8 lg:ml-64 lg:pb-8">
-            <div class="mx-auto grid max-w-3xl gap-6">
+            <div class="mx-auto grid w-full min-w-0 max-w-3xl gap-6">
                 <h1 class="text-3xl font-semibold tracking-tight wrap-anywhere">{title}</h1>
                 {content}
             </div>
@@ -307,8 +309,10 @@ mod tests {
         let menu = menu(&kit, &["leads"]);
         assert_eq!(menu.apps.len(), 1);
         assert_eq!(menu.apps[0].href, "/app/leads");
+        assert_eq!(menu.admin.len(), 1);
+        assert_eq!(menu.admin[0].href, "/admin/brand");
         assert!(
-            menu.admin.is_empty(),
+            !menu.admin.iter().any(|link| link.href == "/admin/people"),
             "screens that do not exist yet stay out of the menu"
         );
         assert!(super::menu(&kit, &[]).apps.is_empty());

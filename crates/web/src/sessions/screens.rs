@@ -1,8 +1,11 @@
 use super::{shell, *};
-use axum::{body::Body, http::Request};
+use axum::{body::Body, extract::multipart::MultipartRejection, http::Request};
 use backbone_core::{
-    actions::settings::{self, Regional},
-    brand::Kit,
+    actions::{
+        brand::{BrandUpdate, LogoUpdate},
+        settings::{self, Regional},
+    },
+    brand::{BrandOverride, Kit},
 };
 use leptos::prelude::*;
 
@@ -28,10 +31,18 @@ pub(super) fn redirect_if_html(
 }
 
 #[derive(Clone)]
+struct BrandForm {
+    display_name: String,
+    accent_colour: String,
+    has_logo: bool,
+}
+
+#[derive(Clone)]
 enum Page {
     Login(Option<&'static str>),
     Reset(bool, bool),
     Region(Regional, bool),
+    Brand(BrandForm, Option<(&'static str, bool)>),
     Consent(
         Vec<backbone_core::actions::consent::ConsentRecord>,
         Option<&'static str>,
@@ -66,7 +77,7 @@ fn date(value: &str) -> &str {
     value.get(..10).unwrap_or(value)
 }
 
-fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
+fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView + use<> {
     // A missing label renders blank in production, so it fails loudly in debug and test
     // builds, where `every_screen_renders_with_every_label_present` renders each page.
     let t = |key: &str| {
@@ -93,17 +104,20 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
         Page::Signed(..) => String::new(),
         Page::Reset(..) => t("reset-title"),
         Page::Region(..) => t("regional"),
+        Page::Brand(..) => t("admin-brand"),
         Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
     };
     let active = match &page {
         Page::Region(..) => "/settings/region".to_owned(),
+        Page::Brand(..) => "/admin/brand".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
         Page::Plugin(id) => format!("/app/{id}"),
         Page::Menu => "/menu".to_owned(),
         _ => String::new(),
     };
-    let brand = kit.name.clone();
+    let brand = kit.effective_name(Some(overrides)).to_owned();
+    let has_logo = kit.effective_logo(Some(overrides)).is_some();
     let content=match page {
         Page::Login(error)=>view!{
             <p class="text-base-content/80">{t("sign-in-info")}</p>
@@ -167,6 +181,46 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
                 </form>
             }.into_any()
         },
+        Page::Brand(form, notice) => view! {
+            <p class="text-base-content/80">{t("brand-info")}</p>
+            {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
+            <form action="/admin/brand" method="post" enctype="multipart/form-data" class="grid min-w-0 gap-5">
+                <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("brand-name")}
+                    <input class="input w-full min-w-0" name="display_name" type="text" value=form.display_name required/>
+                    <span class="font-normal text-base-content/80">{t("brand-name-hint")}</span>
+                </label>
+                <label class="grid min-w-0 gap-2 text-sm font-semibold">
+                    <span class="flex items-center gap-2">
+                        <span class="inline-block size-5 shrink-0 rounded border border-base-300 bg-primary" aria-hidden="true"></span>
+                        <span>{t("brand-accent")}</span>
+                    </span>
+                    <input class="input w-full min-w-0 font-mono" name="accent_colour" type="text" value=form.accent_colour maxlength="7" pattern="#[0-9a-fA-F]{6}" required/>
+                    <span class="font-normal text-base-content/80">{t("brand-accent-hint")}</span>
+                </label>
+                <div class="grid min-w-0 gap-3">
+                    <label class="grid min-w-0 gap-2 text-sm font-semibold">{t("brand-logo")}
+                        <input class="file-input w-full max-w-full min-w-0 overflow-hidden" name="logo" type="file" accept="image/png,.png"/>
+                        <span class="font-normal text-base-content/80">{t("brand-logo-hint")}</span>
+                    </label>
+                    {if form.has_logo {
+                        view! {
+                            <div class="grid min-w-0 gap-3 rounded-box border border-base-300 bg-base-100 p-3">
+                                <img class="max-h-12 max-w-full self-start" src="/assets/logo.png" alt=brand.clone()/>
+                                <label class="flex items-start gap-3 text-sm font-normal cursor-pointer">
+                                    <input class="checkbox checkbox-sm mt-0.5 shrink-0" type="checkbox" name="remove_logo" value="1"/>
+                                    <span class="min-w-0 wrap-anywhere">{t("brand-logo-remove")}</span>
+                                </label>
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <p class="text-sm text-base-content/80">{t("brand-logo-empty")}</p>
+                        }.into_any()
+                    }}
+                </div>
+                <button class="btn btn-primary w-full" type="submit">{t("save")}</button>
+            </form>
+        }.into_any(),
         Page::Consent(records,message)=>{
             let rows=records.iter().map(|record|view!{
                 <li class="rounded-box border border-base-300 p-4">
@@ -232,13 +286,13 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
     };
     let menu = enabled.as_deref().map(|ids| shell::menu(kit, ids));
     let body = match menu {
-        Some(menu) => shell::frame(kit, &menu, &active, title.clone(), content).into_any(),
+        Some(menu) => shell::frame(kit, &brand, has_logo, &menu, &active, title.clone(), content).into_any(),
         None => view! {
             <main class="min-h-screen grid place-items-center p-4 sm:p-8">
                 <div class="card w-full max-w-4xl overflow-hidden shadow-xl bg-base-100 md:grid md:grid-cols-5">
                     <div class="relative flex flex-col justify-between gap-6 bg-neutral text-neutral-content p-6 md:p-10 md:col-span-2">
                         <div class="flex items-center justify-between gap-4">
-                            {if kit.logo.is_some(){
+                            {if has_logo {
                                 view!{<img class="max-h-12 max-w-full" src="/assets/logo.png" alt=brand.clone()/>}.into_any()
                             }else{
                                 view!{<span class="text-xl font-bold tracking-tight wrap-anywhere">{brand.clone()}</span>}.into_any()
@@ -275,20 +329,42 @@ fn document(kit: &Kit, page: Page) -> impl IntoView + use<> {
     }
 }
 
-async fn render_document(kit: Arc<Kit>, page: Page) -> Response {
+async fn render_document(kit: Arc<Kit>, overrides: BrandOverride, page: Page) -> Response {
     // Direct handlers bypass the executor setup in Leptos route registration.
     let _ = any_spawner::Executor::init_tokio();
-    leptos_axum::render_app_async(move || document(&kit, page.clone()))(Request::new(Body::empty()))
-        .await
+    leptos_axum::render_app_async(move || document(&kit, &overrides, page.clone()))(Request::new(
+        Body::empty(),
+    ))
+    .await
 }
 
-async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
-    let mut response = render_document(auth.kit.clone(), page).await;
+async fn render_with_session(
+    auth: Arc<Auth>,
+    session_hash: Option<&[u8; 32]>,
+    page: Page,
+    status: StatusCode,
+) -> Response {
+    let is_error_page = matches!(&page, Page::Error(_));
+    let (page, status, overrides) = match actions::brand::effective(&auth.pool, session_hash).await
+    {
+        Ok(overrides) => (page, status, overrides),
+        Err(_) if is_error_page => (page, status, BrandOverride::default()),
+        Err(_) => (
+            Page::Error("settings-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            BrandOverride::default(),
+        ),
+    };
+    let mut response = render_document(auth.kit.clone(), overrides, page).await;
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
     response
+}
+
+async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
+    render_with_session(auth, None, page, status).await
 }
 
 /// Plain-worded page for a download that was refused for rate or size.
@@ -358,7 +434,15 @@ async fn signed_render(
     status: StatusCode,
 ) -> Response {
     match session_menu(&auth, hash).await {
-        Ok(enabled) => render(auth, Page::Signed(enabled, Box::new(page)), status).await,
+        Ok(enabled) => {
+            render_with_session(
+                auth,
+                Some(hash),
+                Page::Signed(enabled, Box::new(page)),
+                status,
+            )
+            .await
+        }
         Err(refusal) => refusal,
     }
 }
@@ -411,7 +495,7 @@ pub(super) async fn plugin_home(
     match result {
         Ok(key) => {
             let page = Page::Signed(enabled, Box::new(Page::Plugin(key)));
-            render(auth, page, StatusCode::OK).await
+            render_with_session(auth, Some(&hash), page, StatusCode::OK).await
         }
         Err(error) => {
             let status = plugin_failure(error);
@@ -462,6 +546,376 @@ async fn settings_response(
                 _ => "settings-retry",
             };
             render(auth, Page::Error(key), status).await
+        }
+    }
+}
+
+fn brand_form_from(kit: &Kit, overrides: &BrandOverride) -> BrandForm {
+    BrandForm {
+        display_name: kit.effective_name(Some(overrides)).to_owned(),
+        accent_colour: overrides
+            .accent_colour
+            .clone()
+            .unwrap_or_else(|| kit.primary_colour().to_owned()),
+        has_logo: kit.effective_logo(Some(overrides)).is_some(),
+    }
+}
+
+pub(super) async fn brand(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let enabled = match session_menu(&auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return refusal,
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match actions::brand::read(&ctx).await {
+        Ok(overrides) => {
+            let form = brand_form_from(&auth.kit, &overrides);
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Signed(enabled, Box::new(Page::Brand(form, None))),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("access-denied"),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("brand-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+enum ParsedBrandForm {
+    Ready(BrandUpdate),
+    Invalid {
+        display_name: Option<String>,
+        accent_colour: Option<String>,
+        error_key: &'static str,
+    },
+}
+
+async fn parse_brand_multipart(mut multipart: Multipart) -> ParsedBrandForm {
+    const MAX_TEXT: usize = 4096;
+    const MAX_LOGO: usize = 512 * 1024;
+    let mut display_name: Option<String> = None;
+    let mut accent_colour: Option<String> = None;
+    let mut remove_logo = false;
+    let mut logo_bytes: Option<Vec<u8>> = None;
+    let mut logo_too_large = false;
+    let mut bad_field = false;
+
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => {
+                bad_field = true;
+                break;
+            }
+        };
+        let Some(name) = field.name().map(str::to_owned) else {
+            bad_field = true;
+            break;
+        };
+        match name.as_str() {
+            "display_name" => match read_text_field(field, MAX_TEXT).await {
+                Ok(text) => display_name = Some(text),
+                Err(_) => {
+                    bad_field = true;
+                    break;
+                }
+            },
+            "accent_colour" => match read_text_field(field, MAX_TEXT).await {
+                Ok(text) => accent_colour = Some(text),
+                Err(_) => {
+                    bad_field = true;
+                    break;
+                }
+            },
+            "remove_logo" => match read_text_field(field, 64).await {
+                Ok(text) => remove_logo = matches!(text.trim(), "1" | "true" | "on"),
+                Err(_) => {
+                    bad_field = true;
+                    break;
+                }
+            },
+            "logo" => {
+                let has_filename = field.file_name().is_some_and(|n| !n.is_empty());
+                match read_logo_field(field, MAX_LOGO).await {
+                    Ok(bytes) => {
+                        if !bytes.is_empty() || has_filename {
+                            logo_bytes = Some(bytes);
+                        }
+                    }
+                    Err(true) => {
+                        logo_too_large = true;
+                    }
+                    Err(false) => {
+                        bad_field = true;
+                        break;
+                    }
+                }
+            }
+            _ => {
+                bad_field = true;
+                break;
+            }
+        }
+    }
+
+    if bad_field {
+        return ParsedBrandForm::Invalid {
+            display_name,
+            accent_colour,
+            error_key: "brand-invalid",
+        };
+    }
+    if logo_too_large || (remove_logo && logo_bytes.is_some()) {
+        return ParsedBrandForm::Invalid {
+            display_name,
+            accent_colour,
+            error_key: "brand-logo-invalid",
+        };
+    }
+    let (Some(display_name), Some(accent_colour)) = (display_name, accent_colour) else {
+        return ParsedBrandForm::Invalid {
+            display_name: None,
+            accent_colour: None,
+            error_key: "brand-invalid",
+        };
+    };
+    let logo = if remove_logo {
+        LogoUpdate::Remove
+    } else if let Some(bytes) = logo_bytes {
+        LogoUpdate::Replace(bytes)
+    } else {
+        LogoUpdate::Keep
+    };
+    ParsedBrandForm::Ready(BrandUpdate {
+        display_name,
+        accent_colour,
+        logo,
+    })
+}
+
+async fn read_text_field(
+    mut field: axum::extract::multipart::Field<'_>,
+    max: usize,
+) -> Result<String, ()> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(|_| ())? {
+        if buf.len().saturating_add(chunk.len()) > max {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| ())
+}
+
+async fn read_logo_field(
+    mut field: axum::extract::multipart::Field<'_>,
+    max: usize,
+) -> Result<Vec<u8>, bool> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(|_| false)? {
+        if buf.len().saturating_add(chunk.len()) > max {
+            return Err(true);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(super) async fn save_brand(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let enabled = match session_menu(&auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return refusal,
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    let current = match actions::brand::read(&ctx).await {
+        Ok(overrides) => overrides,
+        Err(ActionError::Denied) => {
+            return render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("access-denied"),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        }
+        Err(_) => {
+            return render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("brand-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        }
+    };
+    let Ok(multipart) = multipart else {
+        let form = brand_form_from(&auth.kit, &current);
+        return render_with_session(
+            auth,
+            Some(&hash),
+            Page::Signed(
+                enabled,
+                Box::new(Page::Brand(form, Some(("brand-invalid", true)))),
+            ),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let current_form = brand_form_from(&auth.kit, &current);
+    let (input, submitted_name, submitted_colour) = match parse_brand_multipart(multipart).await {
+        ParsedBrandForm::Ready(input) => {
+            let name = input.display_name.clone();
+            let colour = input.accent_colour.clone();
+            (input, name, colour)
+        }
+        ParsedBrandForm::Invalid {
+            display_name,
+            accent_colour,
+            error_key,
+        } => {
+            let form = BrandForm {
+                display_name: display_name.unwrap_or(current_form.display_name),
+                accent_colour: accent_colour.unwrap_or(current_form.accent_colour),
+                has_logo: current_form.has_logo,
+            };
+            return render_with_session(
+                auth,
+                Some(&hash),
+                Page::Signed(
+                    enabled,
+                    Box::new(Page::Brand(form, Some((error_key, true)))),
+                ),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+
+    if let Err(error_key) = input.validate_with_kit(&auth.kit) {
+        let form = BrandForm {
+            display_name: submitted_name,
+            accent_colour: submitted_colour,
+            has_logo: current_form.has_logo,
+        };
+        return render_with_session(
+            auth,
+            Some(&hash),
+            Page::Signed(
+                enabled,
+                Box::new(Page::Brand(form, Some((error_key, true)))),
+            ),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    match actions::run::<actions::brand::Update>(&ctx, input).await {
+        Ok(()) => match actions::brand::read(&ctx).await {
+            Ok(updated) => {
+                let form = brand_form_from(&auth.kit, &updated);
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Signed(
+                        enabled,
+                        Box::new(Page::Brand(form, Some(("brand-saved", false)))),
+                    ),
+                    StatusCode::OK,
+                )
+                .await
+            }
+            Err(_) => {
+                render_with_session(
+                    auth,
+                    Some(&hash),
+                    Page::Error("brand-retry"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await
+            }
+        },
+        Err(ActionError::Invalid) => {
+            let form = BrandForm {
+                display_name: submitted_name,
+                accent_colour: submitted_colour,
+                has_logo: current_form.has_logo,
+            };
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Signed(
+                    enabled,
+                    Box::new(Page::Brand(form, Some(("brand-invalid", true)))),
+                ),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("access-denied"),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&hash),
+                Page::Error("brand-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
         }
     }
 }
@@ -699,7 +1153,12 @@ async fn consent_document_lists_records_and_offers_both_forms() {
         given_at: "2026-01-14 09:30:00+00".to_owned(),
         withdrawn_at: None,
     };
-    let response = render_document(Arc::new(kit), Page::Consent(vec![record], None)).await;
+    let response = render_document(
+        Arc::new(kit),
+        BrandOverride::default(),
+        Page::Consent(vec![record], None),
+    )
+    .await;
     let body = axum::body::to_bytes(response.into_body(), 100000)
         .await
         .unwrap();
@@ -721,7 +1180,8 @@ async fn consent_document_lists_records_and_offers_both_forms() {
 async fn login_document_renders() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
     let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
-    let response = render_document(Arc::new(kit), Page::Login(None)).await;
+    let response =
+        render_document(Arc::new(kit), BrandOverride::default(), Page::Login(None)).await;
     let body = axum::body::to_bytes(response.into_body(), 100000)
         .await
         .unwrap();
@@ -729,14 +1189,19 @@ async fn login_document_renders() {
 }
 
 #[cfg(test)]
-async fn body_of(page: Page) -> String {
+async fn body_of_with_override(page: Page, overrides: BrandOverride) -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
     let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
-    let response = render_document(Arc::new(kit), page).await;
+    let response = render_document(Arc::new(kit), overrides, page).await;
     let body = axum::body::to_bytes(response.into_body(), 1_000_000)
         .await
         .unwrap();
     String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[cfg(test)]
+async fn body_of(page: Page) -> String {
+    body_of_with_override(page, BrandOverride::default()).await
 }
 
 /// Every page, in every state the handlers can put it in, with every label key they use.
@@ -767,6 +1232,29 @@ async fn every_screen_renders_with_every_label_present() {
     }
     pages.push(Page::Region(regional.clone(), false));
     pages.push(Page::Region(regional, true));
+    let brand_form = BrandForm {
+        display_name: "Acme Ltd".to_owned(),
+        accent_colour: "#005b50".to_owned(),
+        has_logo: true,
+    };
+    pages.push(Page::Brand(brand_form.clone(), None));
+    pages.push(Page::Brand(brand_form, Some(("brand-saved", false))));
+    for key in [
+        "brand-invalid",
+        "brand-name-invalid",
+        "brand-colour-invalid",
+        "brand-colour-contrast",
+        "brand-logo-invalid",
+    ] {
+        pages.push(Page::Brand(
+            BrandForm {
+                display_name: "Acme Ltd".to_owned(),
+                accent_colour: "#ff0000".to_owned(),
+                has_logo: false,
+            },
+            Some((key, true)),
+        ));
+    }
     pages.push(Page::Consent(Vec::new(), None));
     pages.push(Page::Consent(
         vec![record(None), record(Some("2026-02-01 10:00:00+00"))],
@@ -786,6 +1274,7 @@ async fn every_screen_renders_with_every_label_present() {
         "session-expired",
         "export-limited",
         "export-too-large",
+        "brand-retry",
     ] {
         pages.push(Page::Error(key));
     }
@@ -799,6 +1288,14 @@ async fn every_screen_renders_with_every_label_present() {
                 week_start: 1,
             },
             true,
+        ),
+        Page::Brand(
+            BrandForm {
+                display_name: "Workspace".to_owned(),
+                accent_colour: "#005b50".to_owned(),
+                has_logo: false,
+            },
+            None,
         ),
         Page::Consent(Vec::new(), Some("consent-given-ok")),
         Page::Plugin("leads"),
@@ -826,12 +1323,59 @@ async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
     assert!(body.contains("Nothing here yet"));
     assert!(body.contains(r##"href="#main""##));
     assert_eq!(body.matches("<h1").count(), 1);
-    assert!(
-        !body.contains("/admin/"),
-        "unfinished admin screens must not be linked"
-    );
+    assert!(body.contains(r#"href="/admin/brand""#));
+    for unfinished in [
+        "/admin/people",
+        "/admin/roles",
+        "/admin/groups",
+        "/admin/plugins",
+        "/admin/activity",
+        "/admin/gdpr",
+    ] {
+        assert!(
+            !body.contains(unfinished),
+            "unfinished admin screen {unfinished} must not be linked"
+        );
+    }
     let plain = body_of(Page::Login(None)).await;
     assert!(!plain.contains(r#"href="/menu""#));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn brand_override_renders_in_shell_and_form() {
+    let body = body_of_with_override(
+        Page::Signed(
+            vec![],
+            Box::new(Page::Brand(
+                BrandForm {
+                    display_name: "Northwind Co".to_owned(),
+                    accent_colour: "#1d4ed8".to_owned(),
+                    has_logo: true,
+                },
+                Some(("brand-saved", false)),
+            )),
+        ),
+        BrandOverride {
+            display_name: Some("Northwind Co".to_owned()),
+            accent_colour: Some("#1d4ed8".to_owned()),
+            logo_png: Some(vec![1, 2, 3]),
+            logo_removed: false,
+        },
+    )
+    .await;
+    for needle in [
+        "Northwind Co",
+        r#"value="Northwind Co""#,
+        r##"value="#1d4ed8""##,
+        r#"name="logo""#,
+        r#"name="remove_logo""#,
+        r#"src="/assets/logo.png""#,
+        r#"role="status""#,
+    ] {
+        assert!(body.contains(needle), "brand screen missing {needle}");
+    }
+    assert_eq!(body.matches("<h1").count(), 1);
 }
 
 /// Regional settings must show in the form, not only persist: a non-default company

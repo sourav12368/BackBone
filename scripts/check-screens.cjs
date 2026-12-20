@@ -12,7 +12,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({
@@ -37,6 +37,7 @@ async function check() {
         console.log(route, width, 'layout and axe passed');
       }
     }
+    await page.goto(origin + '/settings/region');
     await page.locator('[name=currency]').selectOption('EUR');
     await page.locator('[name=timezone]').selectOption('Europe/Paris');
     await page.locator('[name=week_start]').selectOption('7');

@@ -24,11 +24,21 @@ struct Voice {
     labels: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct BrandOverride {
+    pub display_name: Option<String>,
+    pub accent_colour: Option<String>,
+    pub logo_png: Option<Vec<u8>>,
+    pub logo_removed: bool,
+}
+
 pub struct Kit {
     pub name: String,
     pub vendor: Vendor,
     pub css: String,
     pub logo: Option<Vec<u8>>,
+    font: String,
+    tokens: BTreeMap<String, String>,
     labels: BTreeMap<String, String>,
     messages: FluentBundle<FluentResource>,
 }
@@ -48,6 +58,80 @@ fn label(value: &str) -> Result<()> {
         return Err("brand-label");
     }
     Ok(())
+}
+
+/// Validate a company display name override: no control characters before trimming,
+/// and 1 to 40 grapheme clusters after trimming.
+pub fn validate_display_name(value: &str) -> Result<String> {
+    if value.contains(char::is_control) {
+        return Err("brand-label");
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.graphemes(true).count() > 40 {
+        return Err("brand-label");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn contrast_ratio(a: f64, b: f64) -> f64 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn canonical_hex(value: &str) -> Result<String> {
+    if value.len() != 7
+        || !value.starts_with('#')
+        || !value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("brand-colour");
+    }
+    Ok(format!("#{}", value[1..].to_ascii_lowercase()))
+}
+
+fn validate_accent_tokens(
+    tokens: &BTreeMap<String, String>,
+    font: &str,
+    colour: &str,
+) -> Result<(String, String)> {
+    let canonical = canonical_hex(colour)?;
+    let primary_lum = luminance(&canonical)?;
+    let white_lum = luminance("#ffffff")?;
+    if contrast_ratio(primary_lum, white_lum) < 4.5 {
+        return Err("brand-contrast");
+    }
+    for bg in ["base-100", "base-200"] {
+        let bg_hex = tokens.get(bg).ok_or("brand-colour")?;
+        if contrast_ratio(primary_lum, luminance(bg_hex)?) < 4.5 {
+            return Err("brand-contrast");
+        }
+    }
+    let mut updated = tokens.clone();
+    updated.insert("primary".to_owned(), canonical.clone());
+    let css = theme(updated, font)?;
+    Ok((canonical, css))
+}
+
+/// Validate an accent colour against the active kit's tokens, falling back to the
+/// embedded default kit when running outside the workspace root (e.g. unit tests).
+pub fn validate_default_accent(colour: &str) -> Result<String> {
+    let id = std::env::var("BRAND_KIT").unwrap_or_else(|_| "default".to_owned());
+    let dir = Path::new("brand").join(&id);
+    if id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !id.is_empty()
+        && dir.join("tokens.toml").is_file()
+        && dir.join("brand.toml").is_file()
+    {
+        let tokens: BTreeMap<String, String> = read(&dir.join("tokens.toml"))?;
+        let identity: Identity = read(&dir.join("brand.toml"))?;
+        return validate_accent_tokens(&tokens, &identity.font, colour).map(|(hex, _)| hex);
+    }
+    let tokens: BTreeMap<String, String> =
+        toml::from_str(include_str!("../../../brand/default/tokens.toml"))
+            .map_err(|_| "brand-file")?;
+    let identity: Identity = toml::from_str(include_str!("../../../brand/default/brand.toml"))
+        .map_err(|_| "brand-file")?;
+    validate_accent_tokens(&tokens, &identity.font, colour).map(|(hex, _)| hex)
 }
 
 fn luminance(value: &str) -> Result<f64> {
@@ -132,7 +216,7 @@ fn logo(data: &[u8]) -> Result<Vec<u8>> {
     });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let header = decoder.read_header_info().map_err(|_| "brand-logo")?;
-    if header.width > 2048 || header.height > 512 {
+    if header.width == 0 || header.height == 0 || header.width > 2048 || header.height > 512 {
         return Err("brand-logo");
     }
     let mut reader = decoder.read_info().map_err(|_| "brand-logo")?;
@@ -151,7 +235,16 @@ fn logo(data: &[u8]) -> Result<Vec<u8>> {
         .write_image_data(&pixels[..info.buffer_size()])
         .map_err(|_| "brand-logo")?;
     writer.finish().map_err(|_| "brand-logo")?;
+    if output.len() > 512 * 1024 {
+        return Err("brand-logo");
+    }
     Ok(output)
+}
+
+/// Validate a PNG logo (size <= 512 KiB, dimensions <= 2048x512 before decode,
+/// static image) and re-encode pixels without metadata.
+pub fn clean_logo(data: &[u8]) -> Result<Vec<u8>> {
+    logo(data)
 }
 
 impl Kit {
@@ -169,7 +262,8 @@ impl Kit {
         label(&identity.name)?;
         label(&vendor.name)?;
         let voice: Voice = read(&path.join("voice.toml"))?;
-        let css = theme(read(&path.join("tokens.toml"))?, &identity.font)?;
+        let tokens: BTreeMap<String, String> = read(&path.join("tokens.toml"))?;
+        let css = theme(tokens.clone(), &identity.font)?;
         let mut messages = FluentBundle::new_concurrent(vec![
             "en-GB"
                 .parse::<unic_langid::LanguageIdentifier>()
@@ -198,6 +292,8 @@ impl Kit {
             vendor,
             css,
             logo,
+            font: identity.font,
+            tokens,
             labels: voice.labels,
             messages,
         };
@@ -205,6 +301,40 @@ impl Kit {
             label(&kit.text(&p.name)?)?;
         }
         Ok(kit)
+    }
+
+    pub fn primary_colour(&self) -> &str {
+        self.tokens
+            .get("primary")
+            .map(String::as_str)
+            .unwrap_or("#005b50")
+    }
+
+    pub fn validate_accent(&self, colour: &str) -> Result<String> {
+        validate_accent_tokens(&self.tokens, &self.font, colour).map(|(hex, _)| hex)
+    }
+
+    pub fn theme_css(&self, accent_colour: Option<&str>) -> Result<String> {
+        match accent_colour {
+            Some(colour) => {
+                validate_accent_tokens(&self.tokens, &self.font, colour).map(|(_, css)| css)
+            }
+            None => Ok(self.css.clone()),
+        }
+    }
+
+    pub fn effective_name<'a>(&'a self, overrides: Option<&'a BrandOverride>) -> &'a str {
+        overrides
+            .and_then(|o| o.display_name.as_deref())
+            .unwrap_or(&self.name)
+    }
+
+    pub fn effective_logo<'a>(&'a self, overrides: Option<&'a BrandOverride>) -> Option<&'a [u8]> {
+        match overrides {
+            Some(o) if o.logo_removed => None,
+            Some(o) if o.logo_png.is_some() => o.logo_png.as_deref(),
+            _ => self.logo.as_deref(),
+        }
     }
 
     pub fn text(&self, key: &str) -> Result<String> {
@@ -272,5 +402,50 @@ mod tests {
         assert!(logo(&png_data(2049)).is_err());
         assert!(logo(&vec![0; 512 * 1024 + 1]).is_err());
         assert!(logo(b"invalid").is_err());
+    }
+
+    #[test]
+    fn brand_override_validation_and_resolution() {
+        assert_eq!(validate_display_name("  Acme Co  ").unwrap(), "Acme Co");
+        assert_eq!(
+            validate_display_name(&"e\u{301}".repeat(40)).unwrap(),
+            "e\u{301}".repeat(40)
+        );
+        assert_eq!(
+            validate_display_name(&"e\u{301}".repeat(41)),
+            Err("brand-label")
+        );
+        assert_eq!(validate_display_name("   "), Err("brand-label"));
+        assert_eq!(validate_display_name("Acme\n"), Err("brand-label"));
+
+        assert_eq!(validate_default_accent("#1D4ED8").unwrap(), "#1d4ed8");
+        assert_eq!(validate_default_accent("#fff"), Err("brand-colour"));
+        assert_eq!(validate_default_accent("1d4ed8"), Err("brand-colour"));
+        // Fails contrast against white text and page background.
+        assert_eq!(validate_default_accent("#ff0000"), Err("brand-contrast"));
+        // #767676 passes white (4.54:1) but fails against base-200 page background (4.07:1).
+        assert_eq!(validate_default_accent("#767676"), Err("brand-contrast"));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
+        let mut kit = Kit::load(
+            &root,
+            "default",
+            include_str!("../../web/locales/en-GB.ftl"),
+        )
+        .unwrap();
+        kit.logo = Some(vec![9, 9, 9]);
+        let overrides = BrandOverride {
+            display_name: Some("Northwind".to_owned()),
+            accent_colour: Some("#1d4ed8".to_owned()),
+            logo_png: None,
+            logo_removed: true,
+        };
+        assert_eq!(kit.effective_name(Some(&overrides)), "Northwind");
+        assert_eq!(kit.effective_logo(Some(&overrides)), None);
+        assert!(
+            kit.theme_css(overrides.accent_colour.as_deref())
+                .unwrap()
+                .contains("--color-primary:#1d4ed8;")
+        );
     }
 }

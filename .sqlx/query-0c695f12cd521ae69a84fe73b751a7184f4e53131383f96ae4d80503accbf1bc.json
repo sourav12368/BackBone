@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT display_name, accent_colour, logo_png, logo_removed\n         FROM brand_override WHERE company_id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "display_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "brand_override",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "accent_colour",
+        "type_info": "Bpchar",
+        "origin": {
+          "Table": {
+            "table": "brand_override",
+            "name": "accent_colour"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "logo_png",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "brand_override",
+            "name": "logo_png"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "logo_removed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "brand_override",
+            "name": "logo_removed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0c695f12cd521ae69a84fe73b751a7184f4e53131383f96ae4d80503accbf1bc"
+}

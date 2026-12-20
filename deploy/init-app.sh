@@ -7,6 +7,10 @@ SELECT 'CREATE ROLE app LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE roln
 ALTER ROLE app PASSWORD :'app_password';
 GRANT SELECT (id, name, country, locale, timezone, currency, week_start) ON company TO app;
 GRANT UPDATE (locale, timezone, currency, week_start, updated_at) ON company TO app;
+REVOKE DELETE, TRUNCATE ON brand_override FROM app;
+GRANT SELECT (id, company_id, display_name, accent_colour, logo_png, logo_removed) ON brand_override TO app;
+GRANT INSERT (id, created_by, company_id, display_name, accent_colour, logo_png, logo_removed) ON brand_override TO app;
+GRANT UPDATE (display_name, accent_colour, logo_png, logo_removed, updated_at) ON brand_override TO app;
 GRANT SELECT ON person, session, role, person_role, role_grant, plugin_state TO app;
 GRANT SELECT ON person_capability, active_team_member TO app;
 GRANT INSERT, UPDATE (enabled, updated_at) ON plugin_state TO app;

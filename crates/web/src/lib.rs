@@ -2,7 +2,9 @@ use axum::{Router, http::StatusCode, routing::get};
 #[cfg(test)]
 mod http_tests;
 mod sessions;
-use axum::{body::Bytes, http::header};
+#[cfg(test)]
+use axum::body::Bytes;
+use axum::http::header;
 use backbone_core::brand::Kit;
 use std::sync::Arc;
 
@@ -15,6 +17,7 @@ pub fn load_kit() -> Result<Kit, &'static str> {
     )
 }
 
+#[cfg(test)]
 fn assets(kit: &Kit) -> Router {
     let css = Bytes::copy_from_slice(kit.css.as_bytes());
     let mut routes = Router::new().route(
@@ -54,7 +57,6 @@ fn liveness() -> Router {
 pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
     let kit = load_kit().map_err(std::io::Error::other)?;
     Ok(liveness()
-        .merge(assets(&kit))
         .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
         .route(
             "/assets/app.css",
