@@ -42,9 +42,9 @@ The company processing register can be downloaded by an All-scope `admin.setting
 | `core.breach_record` | `admin.settings` (All) | Records a personal-data breach: awareness time, nature, categories and aggregate counts, role, notification decisions and follow-ups. Refuses individual identifiers | `breach.recorded` |
 | `core.breach_revise` | `admin.settings` (All) | Updates a breach record and appends a revision. The original awareness time stays; changing it also emits `breach.awareness_corrected` | `breach.revised` |
 | `core.breach_list` / `core.breach_history` | `admin.settings` (All) | Lists the company's incidents (with the 72-hour review time and late-entry flag) or one incident's revisions | read only |
-| `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV (at most 5,000 incidents, otherwise `action.too_large`) and audits the download | read only |
+| `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV or PDF (at most 5,000 incidents, otherwise `action.too_large`; PDFs render locally in memory with embedded fonts, bounded pages/bytes and no markup parser) and audits the download | read only |
 
-The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv`. Recording a breach never sends a notification; it only records whether the company decided to notify.
+The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv` and `GET /gdpr/breach-register.pdf`. Recording a breach never sends a notification; it only records whether the company decided to notify.
 
 | Action | Needs | Does | Emits |
 | --- | --- | --- | --- |
