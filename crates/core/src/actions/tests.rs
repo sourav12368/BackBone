@@ -3233,6 +3233,162 @@ async fn role_plugin_switches_work_as_the_deployed_app_role(pool: PgPool) {
     assert_eq!((events, audits), (3, 3));
 }
 
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_queries_and_switches_isolate_companies(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole, board, for_role, preview, roles as role_choices};
+    let admin = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let local_role = run::<roles::Save>(&admin, role_input(None, "Local Staff", &[]))
+        .await
+        .unwrap();
+
+    // Set up a second company with its own owner, member, and role.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = Uuid::now_v7();
+    let foreign_owner = Uuid::now_v7();
+    let foreign_staff = Uuid::now_v7();
+    let foreign_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Foreign Co','UTC','GBP',1,'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Foreign Owner','foreign-owner@example.invalid','active'),
+                ($3,$2,$1,'Foreign Staff','foreign-staff@example.invalid','active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .bind(foreign_staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(foreign_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(foreign_owner)
+    .bind(&foreign_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_ctx = Ctx {
+        pool: &pool,
+        session_hash: &foreign_hash,
+    };
+    let foreign_role = run::<roles::Save>(&foreign_ctx, role_input(None, "Foreign Secret", &[]))
+        .await
+        .unwrap();
+    run::<roles::Assign>(
+        &foreign_ctx,
+        roles::AssignInput {
+            person: foreign_staff,
+            role: foreign_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let foreign_owner_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name,superadmin)
+         VALUES (gen_random_uuid(),$1,'Foreign Owner',true) RETURNING id",
+    )
+    .bind(foreign_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_admin = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+
+    // Non-owner cannot list choices or read the plugin board.
+    assert_eq!(role_choices(&app_staff).await, Err(ActionError::Denied));
+    assert_eq!(
+        board(&app_staff, local_role).await,
+        Err(ActionError::Denied)
+    );
+
+    // Local owner only sees same-company roles and same-company member counts.
+    let choices = role_choices(&app_admin).await.unwrap();
+    assert!(choices.iter().all(|c| c.name != "Foreign Secret"));
+    assert!(choices.iter().all(|c| c.name != "Foreign Owner"));
+    let owner_choice = choices.iter().find(|c| c.id == owner_role).unwrap();
+    assert_eq!(
+        owner_choice.members, 1,
+        "foreign member in shared owner role must not be counted"
+    );
+
+    // Same-company board works; same-company owner role returns Invalid; foreign roles return NotFound.
+    assert_eq!(board(&app_admin, local_role).await.unwrap().len(), 9);
+    assert_eq!(
+        board(&app_admin, owner_role).await,
+        Err(ActionError::Invalid)
+    );
+    for foreign in [foreign_role, foreign_owner_role] {
+        assert_eq!(
+            for_role(&app_admin, foreign).await,
+            Err(ActionError::NotFound)
+        );
+        assert_eq!(board(&app_admin, foreign).await, Err(ActionError::NotFound));
+        assert_eq!(
+            preview(&app_admin, foreign, "leads", false).await,
+            Err(ActionError::NotFound)
+        );
+        assert_eq!(
+            run::<SetForRole>(
+                &app_admin,
+                RoleSwitch {
+                    role_id: foreign,
+                    plugin: "leads".into(),
+                    available: false,
+                    acknowledged: true,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    let foreign_denies: i64 = sqlx::query_scalar("SELECT count(*) FROM role_deny WHERE role_id=$1")
+        .bind(foreign_role)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(foreign_denies, 0);
+}
+
 fn invite(name: &str, email: &str) -> people::InviteInput {
     people::InviteInput {
         name: name.to_owned(),

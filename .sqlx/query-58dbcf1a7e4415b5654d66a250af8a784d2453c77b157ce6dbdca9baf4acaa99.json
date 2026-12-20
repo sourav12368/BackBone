@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.name, r.superadmin,\n            (SELECT count(*) FROM person_role pr\n             JOIN person p ON p.id=pr.person_id\n             WHERE pr.role_id=r.id AND p.company_id=$1 AND p.anonymized_at IS NULL) AS \"members!\"\n           FROM role r\n           JOIN person creator ON creator.id=r.created_by\n           WHERE creator.company_id=$1\n           ORDER BY r.superadmin DESC, lower(r.name), r.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "role",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "role",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "superadmin",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "role",
+            "name": "superadmin"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "members!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "58dbcf1a7e4415b5654d66a250af8a784d2453c77b157ce6dbdca9baf4acaa99"
+}

@@ -36,7 +36,7 @@ async function check() {
     const origin = 'http://localhost:8080';
     const context = await browser.newContext();
     const page = await context.newPage();
-    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/activity']) {
+    for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/plugins', '/admin/activity']) {
       if (route.includes('settings')) {
         // Let Chrome apply the host-only cookie as an HTTP response on localhost.
         await page.route(origin + '/test-session', route => route.fulfill({
@@ -149,7 +149,7 @@ async function check() {
     ]);
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), systemDarkBg);
-    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/activity', '/app/my_work']) {
+    for (const themedRoute of ['/menu', '/settings/region', '/admin/brand', '/admin/people', '/admin/plugins', '/admin/activity', '/app/my_work']) {
       await page.goto(origin + themedRoute);
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
       for (const width of [360, 1280]) {

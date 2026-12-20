@@ -7,6 +7,7 @@ use backbone_core::{
         brand::{BrandUpdate, LogoUpdate},
         erase::EraseInput,
         people::{self, InviteInput, PersonRow},
+        role_plugins::{self, RoleChoice, RolePluginStatus, RoleSwitch},
         settings::{self, Regional},
     },
     brand::{BrandOverride, Kit},
@@ -49,6 +50,26 @@ struct InviteForm {
 }
 
 #[derive(Clone)]
+struct PluginRowView {
+    id: String,
+    label: String,
+    company_enabled: bool,
+    available: bool,
+    requires: Vec<String>,
+    dependents: Vec<String>,
+}
+
+#[derive(Clone)]
+struct PluginDependencyWarning {
+    role_id: Uuid,
+    role_name: String,
+    plugin_id: String,
+    plugin_label: String,
+    available: bool,
+    targets: Vec<String>,
+}
+
+#[derive(Clone)]
 enum Page {
     Login(Option<&'static str>),
     Reset(bool, bool),
@@ -58,6 +79,13 @@ enum Page {
         actor: Uuid,
         rows: Vec<PersonRow>,
         invite: InviteForm,
+        notice: Option<(&'static str, bool)>,
+    },
+    Plugins {
+        roles: Vec<RoleChoice>,
+        selected_role: Option<RoleChoice>,
+        rows: Vec<PluginRowView>,
+        warning: Option<PluginDependencyWarning>,
         notice: Option<(&'static str, bool)>,
     },
     Activity {
@@ -85,6 +113,51 @@ fn plain(value: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+fn plugin_label(kit: &Kit, id: &str) -> String {
+    backbone_core::plugin::registry()
+        .ok()
+        .and_then(|all| all.get(id))
+        .and_then(|plugin| kit.text(&plugin.name).ok())
+        .unwrap_or_else(|| {
+            debug_assert!(false, "missing plugin label: {id}");
+            plain(id)
+        })
+}
+
+fn plugin_rows(kit: &Kit, statuses: Vec<RolePluginStatus>) -> Vec<PluginRowView> {
+    let registry = backbone_core::plugin::registry().ok();
+    statuses
+        .into_iter()
+        .map(|status| {
+            let mut requires = Vec::new();
+            let mut dependents = Vec::new();
+            if let Some(all) = registry {
+                if let Some(manifest) = all.get(&status.plugin) {
+                    requires = manifest
+                        .prerequisites()
+                        .map(|id| plugin_label(kit, id))
+                        .collect();
+                    requires.sort();
+                }
+                dependents = all
+                    .values()
+                    .filter(|other| other.prerequisites().any(|id| id == status.plugin))
+                    .map(|other| plugin_label(kit, &other.id))
+                    .collect();
+                dependents.sort();
+            }
+            PluginRowView {
+                label: plugin_label(kit, &status.plugin),
+                id: status.plugin,
+                company_enabled: status.company_enabled,
+                available: status.available,
+                requires,
+                dependents,
+            }
+        })
+        .collect()
 }
 
 /// Show the stored capture method in words, falling back to the slug itself.
@@ -221,6 +294,7 @@ fn document(
         Page::Region(..) => t("regional"),
         Page::Brand(..) => t("admin-brand"),
         Page::People { .. } => t("admin-people"),
+        Page::Plugins { .. } => t("admin-plugins"),
         Page::Activity { .. } => t("admin-activity"),
         Page::Consent(..) => t("consent-title"),
         Page::Error(_) => t("unavailable"),
@@ -229,6 +303,7 @@ fn document(
         Page::Region(..) => "/settings/region".to_owned(),
         Page::Brand(..) => "/admin/brand".to_owned(),
         Page::People { .. } => "/admin/people".to_owned(),
+        Page::Plugins { .. } => "/admin/plugins".to_owned(),
         Page::Activity { .. } => "/admin/activity".to_owned(),
         Page::Consent(..) => "/gdpr/consent".to_owned(),
         Page::Plugin(id) => format!("/app/{id}"),
@@ -444,6 +519,169 @@ fn document(
                     {directory}
                 </section>
             }.into_any()
+        },
+        Page::Plugins {
+            roles,
+            selected_role,
+            rows,
+            warning,
+            notice,
+        } => {
+            let body = match selected_role {
+                None => shell::empty_state(t("plugins-empty-title"), t("plugins-empty-text"))
+                    .into_any(),
+                Some(role) => {
+                    let role_id_str = role.id.to_string();
+                    let role_options = roles
+                        .iter()
+                        .map(|choice| {
+                            let count = choice.members.to_string();
+                            let label = kit
+                                .text_with(
+                                    "plugins-role-members",
+                                    &[("name", &choice.name), ("count", &count)],
+                                )
+                                .unwrap_or_else(|_| {
+                                    debug_assert!(false, "missing label: plugins-role-members");
+                                    choice.name.clone()
+                                });
+                            view! {
+                                <option value=choice.id.to_string() selected=choice.id == role.id>{label}</option>
+                            }
+                        })
+                        .collect_view();
+                    let warning_view = warning.map(|w| {
+                        let targets = w.targets.join(", ");
+                        let key = if w.available {
+                            "plugins-warning-restore"
+                        } else {
+                            "plugins-warning-restrict"
+                        };
+                        let text = kit
+                            .text_with(
+                                key,
+                                &[
+                                    ("plugin", &w.plugin_label),
+                                    ("role", &w.role_name),
+                                    ("targets", &targets),
+                                ],
+                            )
+                            .unwrap_or_else(|_| {
+                                debug_assert!(false, "missing label: {key}");
+                                targets.clone()
+                            });
+                        let cancel_href = format!("/admin/plugins?role={}", w.role_id);
+                        view! {
+                            <section role="region" aria-labelledby="plugins-warning-title" class="rounded-box border-2 border-warning bg-base-100 p-4 grid min-w-0 gap-3">
+                                <h2 id="plugins-warning-title" class="text-lg font-semibold">{t("plugins-warning-title")}</h2>
+                                <p class="text-sm text-base-content/90 wrap-anywhere">{text}</p>
+                                <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                                    <form method="post" action="/admin/plugins">
+                                        <input type="hidden" name="role_id" value=w.role_id.to_string()/>
+                                        <input type="hidden" name="plugin" value=w.plugin_id/>
+                                        <input type="hidden" name="available" value=if w.available { "true" } else { "false" }/>
+                                        <input type="hidden" name="acknowledged" value="true"/>
+                                        <button class="btn btn-primary w-full sm:w-auto" type="submit">{t("plugins-warning-confirm")}</button>
+                                    </form>
+                                    <a class="btn btn-outline w-full sm:w-auto" href=cancel_href>{t("plugins-warning-cancel")}</a>
+                                </div>
+                            </section>
+                        }
+                    });
+                    let list_title = kit
+                        .text_with("plugins-list-title", &[("role", &role.name)])
+                        .unwrap_or_else(|_| {
+                            debug_assert!(false, "missing label: plugins-list-title");
+                            role.name.clone()
+                        });
+                    let plugin_cards = rows
+                        .iter()
+                        .map(|row| {
+                            let role_badge = if row.available {
+                                t("plugins-role-allowed")
+                            } else {
+                                t("plugins-role-restricted")
+                            };
+                            let company_badge = if row.company_enabled {
+                                t("plugins-company-on")
+                            } else {
+                                t("plugins-company-off")
+                            };
+                            let requires_line = (!row.requires.is_empty()).then(|| {
+                                let items = row.requires.join(", ");
+                                kit.text_with("plugins-requires", &[("items", &items)])
+                                    .unwrap_or_else(|_| {
+                                        debug_assert!(false, "missing label: plugins-requires");
+                                        items
+                                    })
+                            });
+                            let dependents_line = (!row.dependents.is_empty()).then(|| {
+                                let items = row.dependents.join(", ");
+                                kit.text_with("plugins-dependents", &[("items", &items)])
+                                    .unwrap_or_else(|_| {
+                                        debug_assert!(false, "missing label: plugins-dependents");
+                                        items
+                                    })
+                            });
+                            let action_key = if row.available {
+                                "plugins-action-restrict"
+                            } else {
+                                "plugins-action-restore"
+                            };
+                            let action_label = kit
+                                .text_with(action_key, &[("plugin", &row.label)])
+                                .unwrap_or_else(|_| {
+                                    debug_assert!(false, "missing label: {action_key}");
+                                    row.label.clone()
+                                });
+                            let btn_class = if row.available {
+                                "btn btn-outline btn-sm w-full sm:w-auto"
+                            } else {
+                                "btn btn-primary btn-sm w-full sm:w-auto"
+                            };
+                            view! {
+                                <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3 sm:flex sm:items-center sm:justify-between">
+                                    <div class="grid min-w-0 gap-1">
+                                        <div class="flex flex-wrap items-center gap-2">
+                                            <h3 class="text-lg font-semibold wrap-anywhere">{row.label.clone()}</h3>
+                                            <span class="badge badge-outline h-auto max-w-full whitespace-normal py-1">{role_badge}</span>
+                                            <span class="badge badge-outline h-auto max-w-full whitespace-normal py-1">{company_badge}</span>
+                                        </div>
+                                        {requires_line.map(|line| view! { <p class="text-sm text-base-content/80 wrap-anywhere">{line}</p> })}
+                                        {dependents_line.map(|line| view! { <p class="text-sm text-base-content/80 wrap-anywhere">{line}</p> })}
+                                    </div>
+                                    <form method="post" action="/admin/plugins" class="shrink-0">
+                                        <input type="hidden" name="role_id" value=role_id_str.clone()/>
+                                        <input type="hidden" name="plugin" value=row.id.clone()/>
+                                        <input type="hidden" name="available" value=if row.available { "false" } else { "true" }/>
+                                        <input type="hidden" name="acknowledged" value="false"/>
+                                        <button class=btn_class type="submit">{action_label}</button>
+                                    </form>
+                                </li>
+                            }
+                        })
+                        .collect_view();
+                    view! {
+                        <form method="get" action="/admin/plugins" class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3 sm:flex sm:items-end">
+                            <label class="grid min-w-0 flex-1 gap-2 text-sm font-semibold">{t("plugins-role-label")}
+                                <select name="role" class="select w-full min-w-0">{role_options}</select>
+                            </label>
+                            <button class="btn btn-outline w-full sm:w-auto" type="submit">{t("plugins-role-choose")}</button>
+                        </form>
+                        {warning_view}
+                        <section class="grid min-w-0 gap-4">
+                            <h2 class="text-xl font-semibold wrap-anywhere">{list_title}</h2>
+                            <ul class="grid min-w-0 gap-3">{plugin_cards}</ul>
+                        </section>
+                    }.into_any()
+                }
+            };
+            view! {
+                <p class="text-base-content/80">{t("plugins-info")}</p>
+                {notice.map(|(key, is_error)| shell::toast(t(key), is_error))}
+                {body}
+            }
+            .into_any()
         },
         Page::Activity { page, has_previous } => {
             let entries = if page.items.is_empty() {
@@ -1861,6 +2099,524 @@ pub(super) async fn activity(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RolePluginForm {
+    role_id: String,
+    plugin: String,
+    available: String,
+    #[serde(default)]
+    acknowledged: Option<String>,
+}
+
+fn parse_plugins_query(query: Option<&str>) -> Result<Option<Uuid>, ()> {
+    let Some(raw) = query.filter(|q| !q.is_empty()) else {
+        return Ok(None);
+    };
+    let mut selected = None;
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(());
+        };
+        if key == "role" && selected.is_none() {
+            let id = value.parse::<Uuid>().map_err(|_| ())?;
+            if id.is_nil() {
+                return Err(());
+            }
+            selected = Some(id);
+        } else {
+            return Err(());
+        }
+    }
+    Ok(selected)
+}
+
+struct PluginsContext {
+    hash: [u8; 32],
+    theme: Option<shell::Theme>,
+    enabled: Vec<&'static str>,
+    roles: Vec<RoleChoice>,
+}
+
+struct PluginRenderOutcome {
+    warning: Option<PluginDependencyWarning>,
+    notice: Option<(&'static str, bool)>,
+    status: StatusCode,
+}
+
+impl PluginRenderOutcome {
+    fn ok(notice: Option<(&'static str, bool)>) -> Self {
+        Self {
+            warning: None,
+            notice,
+            status: StatusCode::OK,
+        }
+    }
+
+    fn warning(warning: PluginDependencyWarning, status: StatusCode) -> Self {
+        Self {
+            warning: Some(warning),
+            notice: None,
+            status,
+        }
+    }
+
+    fn error(key: &'static str, status: StatusCode) -> Self {
+        Self {
+            warning: None,
+            notice: Some((key, true)),
+            status,
+        }
+    }
+}
+
+async fn plugins_context(
+    auth: &Arc<Auth>,
+    headers: &HeaderMap,
+) -> Result<PluginsContext, Response> {
+    let Ok(hash) = session_hash(headers) else {
+        return Err(render(
+            auth.clone(),
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await);
+    };
+    let theme = theme_cookie(headers);
+    let enabled = match session_menu(auth, &hash).await {
+        Ok(enabled) => enabled,
+        Err(refusal) => return Err(refusal),
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match role_plugins::roles(&ctx).await {
+        Ok(roles) => Ok(PluginsContext {
+            hash,
+            theme,
+            enabled,
+            roles,
+        }),
+        Err(ActionError::Denied) => Err(render_themed(
+            auth.clone(),
+            Some(&hash),
+            theme,
+            Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
+            StatusCode::FORBIDDEN,
+        )
+        .await),
+        Err(_) => Err(render_with_session(
+            auth.clone(),
+            Some(&hash),
+            Page::Error("plugins-retry"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await),
+    }
+}
+
+async fn render_plugins_for_role(
+    auth: Arc<Auth>,
+    state: PluginsContext,
+    selected_role: RoleChoice,
+    outcome: PluginRenderOutcome,
+) -> Response {
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    let custom_roles: Vec<RoleChoice> = state.roles.into_iter().filter(|r| !r.superadmin).collect();
+    match role_plugins::board(&ctx, selected_role.id).await {
+        Ok(statuses) => {
+            let rows = plugin_rows(&auth.kit, statuses);
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(
+                    state.enabled,
+                    Box::new(Page::Plugins {
+                        roles: custom_roles,
+                        selected_role: Some(selected_role),
+                        rows,
+                        warning: outcome.warning,
+                        notice: outcome.notice,
+                    }),
+                ),
+                outcome.status,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(
+                    state.enabled,
+                    Box::new(Page::Error("plugins-role-not-found")),
+                ),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(
+                    state.enabled,
+                    Box::new(Page::Error("plugins-owner-protected")),
+                ),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("plugins-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn plugins_screen(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let state = match plugins_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(requested_role) = parse_plugins_query(uri.query()) else {
+        return render_themed(
+            auth,
+            Some(&state.hash),
+            state.theme,
+            Page::Signed(state.enabled, Box::new(Page::Error("plugins-invalid"))),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let custom_roles: Vec<RoleChoice> = state
+        .roles
+        .iter()
+        .filter(|r| !r.superadmin)
+        .cloned()
+        .collect();
+    let selected = match requested_role {
+        Some(role_id) => match state.roles.iter().find(|r| r.id == role_id).cloned() {
+            None => {
+                return render_themed(
+                    auth,
+                    Some(&state.hash),
+                    state.theme,
+                    Page::Signed(
+                        state.enabled,
+                        Box::new(Page::Error("plugins-role-not-found")),
+                    ),
+                    StatusCode::NOT_FOUND,
+                )
+                .await;
+            }
+            Some(role) if role.superadmin => {
+                return render_themed(
+                    auth,
+                    Some(&state.hash),
+                    state.theme,
+                    Page::Signed(
+                        state.enabled,
+                        Box::new(Page::Error("plugins-owner-protected")),
+                    ),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+            }
+            Some(role) => Some(role),
+        },
+        None => custom_roles.first().cloned(),
+    };
+    match selected {
+        None => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(
+                    state.enabled,
+                    Box::new(Page::Plugins {
+                        roles: custom_roles,
+                        selected_role: None,
+                        rows: vec![],
+                        warning: None,
+                        notice: None,
+                    }),
+                ),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Some(role) => {
+            render_plugins_for_role(auth, state, role, PluginRenderOutcome::ok(None)).await
+        }
+    }
+}
+
+pub(super) async fn switch_role_plugin(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<RolePluginForm>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match plugins_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(Form(form)) = form else {
+        return render_themed(
+            auth,
+            Some(&state.hash),
+            state.theme,
+            Page::Signed(state.enabled, Box::new(Page::Error("plugins-invalid"))),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let Ok(role_id) = form.role_id.trim().parse::<Uuid>() else {
+        return render_themed(
+            auth,
+            Some(&state.hash),
+            state.theme,
+            Page::Signed(state.enabled, Box::new(Page::Error("plugins-invalid"))),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let selected_role = match state.roles.iter().find(|r| r.id == role_id).cloned() {
+        None => {
+            return render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(
+                    state.enabled,
+                    Box::new(Page::Error("plugins-role-not-found")),
+                ),
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+        }
+        Some(role) if role.superadmin => {
+            return render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(
+                    state.enabled,
+                    Box::new(Page::Error("plugins-owner-protected")),
+                ),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+        Some(role) => role,
+    };
+    let available = match form.available.trim() {
+        "true" => true,
+        "false" => false,
+        _ => {
+            return render_plugins_for_role(
+                auth,
+                state,
+                selected_role,
+                PluginRenderOutcome::error("plugins-invalid", StatusCode::BAD_REQUEST),
+            )
+            .await;
+        }
+    };
+    let acknowledged = match form.acknowledged.as_deref().map(str::trim) {
+        None | Some("false" | "0" | "") => false,
+        Some("true" | "1") => true,
+        _ => {
+            return render_plugins_for_role(
+                auth,
+                state,
+                selected_role,
+                PluginRenderOutcome::error("plugins-invalid", StatusCode::BAD_REQUEST),
+            )
+            .await;
+        }
+    };
+    let plugin = form.plugin.trim().to_owned();
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    let make_warning = |blockers: Vec<String>| PluginDependencyWarning {
+        role_id,
+        role_name: selected_role.name.clone(),
+        plugin_id: plugin.clone(),
+        plugin_label: plugin_label(&auth.kit, &plugin),
+        available,
+        targets: blockers
+            .into_iter()
+            .map(|id| plugin_label(&auth.kit, &id))
+            .collect(),
+    };
+    if !acknowledged {
+        match role_plugins::preview(&ctx, role_id, &plugin, available).await {
+            Ok(blockers) if !blockers.is_empty() => {
+                let warning = make_warning(blockers);
+                return render_plugins_for_role(
+                    auth,
+                    state,
+                    selected_role,
+                    PluginRenderOutcome::warning(warning, StatusCode::OK),
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(ActionError::Invalid) => {
+                return render_plugins_for_role(
+                    auth,
+                    state,
+                    selected_role,
+                    PluginRenderOutcome::error("plugins-invalid", StatusCode::BAD_REQUEST),
+                )
+                .await;
+            }
+            Err(ActionError::NotFound) => {
+                return render_themed(
+                    auth,
+                    Some(&state.hash),
+                    state.theme,
+                    Page::Signed(
+                        state.enabled,
+                        Box::new(Page::Error("plugins-role-not-found")),
+                    ),
+                    StatusCode::NOT_FOUND,
+                )
+                .await;
+            }
+            Err(ActionError::Denied) => {
+                return render_themed(
+                    auth,
+                    Some(&state.hash),
+                    state.theme,
+                    Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                    StatusCode::FORBIDDEN,
+                )
+                .await;
+            }
+            Err(_) => {
+                return render_with_session(
+                    auth,
+                    Some(&state.hash),
+                    Page::Error("plugins-retry"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await;
+            }
+        }
+    }
+    match actions::run::<role_plugins::SetForRole>(
+        &ctx,
+        RoleSwitch {
+            role_id,
+            plugin: plugin.clone(),
+            available,
+            acknowledged,
+        },
+    )
+    .await
+    {
+        Ok(()) => {
+            let notice_key = if available {
+                "plugins-saved-restored"
+            } else {
+                "plugins-saved-restricted"
+            };
+            render_plugins_for_role(
+                auth,
+                state,
+                selected_role,
+                PluginRenderOutcome::ok(Some((notice_key, false))),
+            )
+            .await
+        }
+        Err(ActionError::Dependencies(blockers)) => {
+            let warning = make_warning(blockers);
+            render_plugins_for_role(
+                auth,
+                state,
+                selected_role,
+                PluginRenderOutcome::warning(warning, StatusCode::CONFLICT),
+            )
+            .await
+        }
+        Err(ActionError::Invalid) => {
+            render_plugins_for_role(
+                auth,
+                state,
+                selected_role,
+                PluginRenderOutcome::error("plugins-invalid", StatusCode::BAD_REQUEST),
+            )
+            .await
+        }
+        Err(ActionError::NotFound) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(
+                    state.enabled,
+                    Box::new(Page::Error("plugins-role-not-found")),
+                ),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_themed(
+                auth,
+                Some(&state.hash),
+                state.theme,
+                Page::Signed(state.enabled, Box::new(Page::Error("access-denied"))),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("plugins-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
 fn consent_status(error: &ActionError) -> StatusCode {
     match error {
         ActionError::Invalid => StatusCode::BAD_REQUEST,
@@ -2215,6 +2971,10 @@ async fn every_screen_renders_with_every_label_present() {
         "activity-retry",
         "activity-invalid",
         "activity-not-found",
+        "plugins-invalid",
+        "plugins-role-not-found",
+        "plugins-owner-protected",
+        "plugins-retry",
     ] {
         pages.push(Page::Error(key));
     }
@@ -2292,6 +3052,78 @@ async fn every_screen_renders_with_every_label_present() {
             rows: sample_people,
             invite: InviteForm::default(),
             notice: Some(("people-erased-ok", false)),
+        },
+        Page::Plugins {
+            roles: vec![],
+            selected_role: None,
+            rows: vec![],
+            warning: None,
+            notice: None,
+        },
+        Page::Plugins {
+            roles: vec![RoleChoice {
+                id: Uuid::from_u128(10),
+                name: "Operations".to_owned(),
+                superadmin: false,
+                members: 2,
+            }],
+            selected_role: Some(RoleChoice {
+                id: Uuid::from_u128(10),
+                name: "Operations".to_owned(),
+                superadmin: false,
+                members: 2,
+            }),
+            rows: vec![
+                PluginRowView {
+                    id: "my_work".to_owned(),
+                    label: "My work".to_owned(),
+                    company_enabled: true,
+                    available: true,
+                    requires: vec![],
+                    dependents: vec!["Leads".to_owned()],
+                },
+                PluginRowView {
+                    id: "leads".to_owned(),
+                    label: "Leads".to_owned(),
+                    company_enabled: false,
+                    available: false,
+                    requires: vec!["My work".to_owned()],
+                    dependents: vec![],
+                },
+            ],
+            warning: Some(PluginDependencyWarning {
+                role_id: Uuid::from_u128(10),
+                role_name: "Operations".to_owned(),
+                plugin_id: "my_work".to_owned(),
+                plugin_label: "My work".to_owned(),
+                available: false,
+                targets: vec!["Leads".to_owned()],
+            }),
+            notice: Some(("plugins-saved-restricted", false)),
+        },
+        Page::Plugins {
+            roles: vec![RoleChoice {
+                id: Uuid::from_u128(10),
+                name: "Operations".to_owned(),
+                superadmin: false,
+                members: 1,
+            }],
+            selected_role: Some(RoleChoice {
+                id: Uuid::from_u128(10),
+                name: "Operations".to_owned(),
+                superadmin: false,
+                members: 1,
+            }),
+            rows: vec![],
+            warning: Some(PluginDependencyWarning {
+                role_id: Uuid::from_u128(10),
+                role_name: "Operations".to_owned(),
+                plugin_id: "leads".to_owned(),
+                plugin_label: "Leads".to_owned(),
+                available: true,
+                targets: vec!["My work".to_owned()],
+            }),
+            notice: Some(("plugins-saved-restored", false)),
         },
         Page::Activity {
             page: ActivityPage {
@@ -2396,14 +3228,10 @@ async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
     assert!(body.contains(r##"href="#main""##));
     assert_eq!(body.matches("<h1").count(), 1);
     assert!(body.contains(r#"href="/admin/people""#));
+    assert!(body.contains(r#"href="/admin/plugins""#));
     assert!(body.contains(r#"href="/admin/brand""#));
     assert!(body.contains(r#"href="/admin/activity""#));
-    for unfinished in [
-        "/admin/roles",
-        "/admin/groups",
-        "/admin/plugins",
-        "/admin/gdpr",
-    ] {
+    for unfinished in ["/admin/roles", "/admin/groups", "/admin/gdpr"] {
         assert!(
             !body.contains(unfinished),
             "unfinished admin screen {unfinished} must not be linked"
@@ -2677,4 +3505,87 @@ fn activity_query_parser_handles_valid_and_invalid_inputs() {
     ] {
         assert!(parse_activity_query(Some(bad)).is_err(), "accepted {bad}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn plugins_query_parser_handles_valid_and_invalid_inputs() {
+    let role = Uuid::from_u128(11);
+    assert_eq!(parse_plugins_query(None), Ok(None));
+    assert_eq!(parse_plugins_query(Some("")), Ok(None));
+    assert_eq!(
+        parse_plugins_query(Some(&format!("role={role}"))),
+        Ok(Some(role))
+    );
+    for bad in [
+        "role=not-a-uuid",
+        &format!("role={}", Uuid::nil()),
+        &format!("role={role}&role={role}"),
+        "extra=1",
+        "barekey",
+    ] {
+        assert!(parse_plugins_query(Some(bad)).is_err(), "accepted {bad}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn plugins_screen_renders_empty_state_switches_and_dependency_warning() {
+    let role_id = Uuid::from_u128(12);
+    let empty_html = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::Plugins {
+            roles: vec![],
+            selected_role: None,
+            rows: vec![],
+            warning: None,
+            notice: None,
+        }),
+    ))
+    .await;
+    assert!(empty_html.contains("No staff roles yet"));
+    assert_eq!(empty_html.matches("<h1").count(), 1);
+
+    let warned_html = body_of(Page::Signed(
+        vec!["my_work", "leads"],
+        Box::new(Page::Plugins {
+            roles: vec![RoleChoice {
+                id: role_id,
+                name: "Operations".to_owned(),
+                superadmin: false,
+                members: 3,
+            }],
+            selected_role: Some(RoleChoice {
+                id: role_id,
+                name: "Operations".to_owned(),
+                superadmin: false,
+                members: 3,
+            }),
+            rows: vec![PluginRowView {
+                id: "my_work".to_owned(),
+                label: "My work".to_owned(),
+                company_enabled: true,
+                available: true,
+                requires: vec![],
+                dependents: vec!["Leads".to_owned()],
+            }],
+            warning: Some(PluginDependencyWarning {
+                role_id,
+                role_name: "Operations".to_owned(),
+                plugin_id: "my_work".to_owned(),
+                plugin_label: "My work".to_owned(),
+                available: false,
+                targets: vec!["Leads".to_owned()],
+            }),
+            notice: None,
+        }),
+    ))
+    .await;
+    assert!(warned_html.contains("Operations (3 staff)"));
+    assert!(warned_html.contains("Dependency warning"));
+    assert!(warned_html.contains("Leads"));
+    assert!(warned_html.contains("Confirm change"));
+    assert!(warned_html.contains(&format!(r#"href="/admin/plugins?role={role_id}""#)));
+    assert!(warned_html.contains(r#"name="acknowledged" value="true""#));
+    assert!(warned_html.contains("Restrict My work"));
 }
