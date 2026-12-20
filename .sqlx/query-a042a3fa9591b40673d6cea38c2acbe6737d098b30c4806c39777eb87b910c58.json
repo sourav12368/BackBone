@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.owner_id FROM projects_project p\n             JOIN person o ON o.id = p.owner_id\n             WHERE p.id=$1 AND o.company_id=$2 FOR SHARE OF p",
+  "query": "SELECT p.owner_id FROM projects_project p\n         JOIN person o ON o.id = p.owner_id\n         WHERE p.id=$1 AND o.company_id=$2 FOR SHARE OF p",
   "describe": {
     "columns": [
       {
@@ -25,5 +25,5 @@
       false
     ]
   },
-  "hash": "0899f342bd214007c86bba6bfe0097bdf39b4239d02020c5ca53e447a3ef8348"
+  "hash": "a042a3fa9591b40673d6cea38c2acbe6737d098b30c4806c39777eb87b910c58"
 }

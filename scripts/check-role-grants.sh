@@ -211,7 +211,14 @@ verify_projects_grants() {
     expect_app_denied "task UPDATE project" "UPDATE projects_task SET project_id = project_id WHERE id = '$task_id';"
     expect_app_denied "task INSERT status" \
         "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on, status) VALUES (gen_random_uuid(), '$person_id', '$project_id', '$person_id', 'x', '2027-01-15', 'done');"
-    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
+    local item_id="00000000-0000-4000-8000-000000000034"
+    run_app_sql "INSERT INTO projects_checklist_item (id, created_by, task_id, title)
+                 VALUES ('$item_id', '$person_id', '$task_id', 'Call the hall');" >/dev/null
+    run_app_sql "UPDATE projects_checklist_item SET done_at = now(), done_by = '$person_id', updated_at = now() WHERE id = '$item_id';" >/dev/null
+    test "$(run_app_sql "SELECT done_by FROM projects_checklist_item WHERE id = '$item_id' FOR UPDATE;")" = "$person_id"
+    expect_app_denied "item DELETE" "DELETE FROM projects_checklist_item WHERE id = '$item_id';"
+    expect_app_denied "item UPDATE title" "UPDATE projects_checklist_item SET title = 'x' WHERE id = '$item_id';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
 }
 
 apply_plugin_migrations() {
@@ -232,7 +239,7 @@ verify_projects_grants
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
-GRANT ALL ON projects_project, projects_member, projects_task TO app;
+GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item TO app;
 SQL
 run_init_app
 verify_role_deny_grants
