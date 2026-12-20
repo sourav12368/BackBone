@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH expired_final AS (\n            SELECT d.id\n            FROM event_delivery d\n            WHERE d.company_id = $1\n              AND d.status = 'pending'\n              AND d.attempts >= $2\n              AND d.lease_expires_at IS NOT NULL\n              AND d.lease_expires_at <= clock_timestamp()\n              AND (\n                  d.plugin = 'core'\n                  OR EXISTS (\n                      SELECT 1\n                      FROM plugin_state ps\n                      WHERE ps.plugin = d.plugin AND ps.enabled\n                  )\n              )\n              AND ($3::text[] IS NULL OR d.subscriber = ANY($3))\n            ORDER BY d.lease_expires_at, d.created_at, d.id\n            LIMIT $4\n            FOR UPDATE OF d SKIP LOCKED\n        )\n        UPDATE event_delivery d\n        SET status = 'quarantined',\n            lease_token = NULL,\n            lease_expires_at = NULL,\n            quarantined_at = clock_timestamp(),\n            error_code = $5,\n            updated_at = clock_timestamp()\n        FROM expired_final\n        WHERE d.id = expired_final.id\n        RETURNING d.id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2",
+        "TextArray",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "470f11e282e5f6e530c62ea866259735da346e86f455d4db6d523c7c69392483"
+}

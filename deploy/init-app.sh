@@ -82,6 +82,32 @@ GRANT UPDATE (
     reviewed_at, next_review_at, updated_at
 ) ON processing_activity TO app;
 GRANT SELECT, INSERT ON processing_activity_revision TO app;
+-- Event deliveries and receipts (ADR 0032): the app role may record fan-out
+-- state and company attribution without reading event.payload directly,
+-- insert/update bounded delivery state, and append idempotent receipts.
+GRANT SELECT (company_id, fanned_out_at) ON event TO app;
+GRANT UPDATE (fanned_out_at, updated_at) ON event TO app;
+REVOKE ALL ON event_delivery FROM app;
+GRANT SELECT (
+    id, created_at, updated_at, created_by, company_id, event_id, subscriber, plugin,
+    status, attempts, lease_token, lease_expires_at, next_attempt_at, delivered_at,
+    quarantined_at, error_code
+) ON event_delivery TO app;
+GRANT INSERT (id, created_by, company_id, event_id, subscriber, plugin) ON event_delivery TO app;
+GRANT UPDATE (
+    status, attempts, lease_token, lease_expires_at, next_attempt_at,
+    delivered_at, quarantined_at, error_code, updated_at
+) ON event_delivery TO app;
+REVOKE ALL ON event_receipt FROM app;
+GRANT SELECT (
+    id, created_at, created_by, company_id, event_id, subscriber, delivery_id,
+    action, subject, result
+) ON event_receipt TO app;
+GRANT INSERT (
+    id, created_by, company_id, event_id, subscriber, delivery_id,
+    action, subject, result
+) ON event_receipt TO app;
+GRANT EXECUTE ON FUNCTION event_delivery_payload(uuid, uuid) TO app;
 GRANT INSERT (id, created_by, kind, subject) ON event TO app;
 GRANT INSERT (payload) ON event TO app;
 -- Audit rows carry references only. The app role can insert the reference

@@ -8,6 +8,7 @@ pub mod breach;
 mod breach_pdf;
 pub mod consent;
 mod deactivate;
+pub mod deliveries;
 pub mod dpia;
 pub mod erase;
 pub mod events;
@@ -68,6 +69,8 @@ pub enum AuthorityKind {
     SelfSession,
     /// The password-reset system actor.
     ResetSystem,
+    /// Narrow authority for background event fan-out and delivery leasing.
+    EventWorker,
     /// A person proved by a reset code and a fresh authenticator code.
     ResetVerified,
     /// First-run install for an empty company.
@@ -145,6 +148,9 @@ pub trait Action {
                     .collect(),
             ))
         }
+    }
+    fn audit_subject(_access: &Access, _input: &Self::Input) -> Option<Uuid> {
+        None
     }
 }
 
@@ -284,6 +290,7 @@ where
 #[derive(Clone, Copy)]
 enum Authority<'a> {
     ResetSystem,
+    EventWorker,
     ResetVerified(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
@@ -299,10 +306,14 @@ async fn dispatch<A: Action>(
     let mut tx = pool.begin().await?;
     input.validate()?;
     lock(A::CHANGES_ACCESS, &mut tx).await?;
-    let system = matches!(authority, Authority::ResetSystem);
+    let system = matches!(authority, Authority::ResetSystem | Authority::EventWorker);
     let mut actor = match (authority, A::AUTHORITY) {
         (Authority::ResetSystem, AuthorityKind::ResetSystem) => Access {
             actor: reset::SYSTEM,
+            scope: Scope::Own,
+        },
+        (Authority::EventWorker, AuthorityKind::EventWorker) => Access {
+            actor: deliveries::EVENT_WORKER,
             scope: Scope::Own,
         },
         (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
@@ -340,8 +351,13 @@ async fn dispatch<A: Action>(
         return Err(ActionError::Denied);
     }
     actor.scope = requested;
+    let planned_subject = A::audit_subject(&actor, &input);
     let (output, events) = A::execute_events(&actor, input, &mut tx).await?;
-    let subject = events.first().map_or(actor.actor, |e| e.subject);
+    let subject = events
+        .first()
+        .map(|e| e.subject)
+        .or(planned_subject)
+        .unwrap_or(actor.actor);
     let mut actor_company_id = None;
     for event in events {
         if event.subject.is_nil() {

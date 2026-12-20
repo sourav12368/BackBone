@@ -65,6 +65,10 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `core.plugin_role_set` | `superadmin` | Implemented in core and `/admin/plugins`. Restricts or restores one plugin for one same-company role (a `<plugin>.view` deny). Refuses owner roles and foreign roles; previews and reports dependent live plugins unless acknowledged | `plugin.role_changed` |
 | `core.brand_update` | `superadmin` | Implemented in core. Updates company display name, contrast-checked accent colour and optional PNG logo in `brand_override` | `brand.changed` |
 | `core.activity_list` (read) | `superadmin` | Bounded, keyset-paginated read of the caller company's audit references (`actor`, allow-listed `action` with `unknown` fallback, `subject`, UTC timestamp); never reads values, snapshots, names, free text or event payloads; no audit row. Rendered in sentences at `GET /admin/activity` | (none) |
+| `core.event_fan_out` | event worker | Atomically creates one `event_delivery` per un-fanned company event and matching trusted subscriber derived from the plugin registry (`UNIQUE (event_id, subscriber)`), stamps `event.fanned_out_at`, and leaves events un-fanned if no listeners are registered | audit only |
+| `core.event_delivery_claim` | event worker | Atomically quarantines expired final-attempt leases (`attempts >= 8`, code-only `error_code`) and claims a bounded batch of pending or expired-lease deliveries for enabled plugins in the company under a fresh lease token and expiry using `SKIP LOCKED` | audit only |
+| `core.event_delivery_renew` | event worker with current lease | Extends an active pending delivery lease when the company and unexpired lease token match | audit only |
+| `core.event_delivery_release` | event worker with current lease | Releases an active pending delivery lease back to pending when `attempts < 8`, or quarantines exhausted deliveries (`attempts >= 8`) with a code-only `error_code` | audit only |
 
 ## my_work
 

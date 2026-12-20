@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE event\n        SET fanned_out_at = clock_timestamp(),\n            updated_at = clock_timestamp()\n        WHERE id = ANY($1)\n          AND company_id = $2\n          AND fanned_out_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b58e3ce500c98bbc110c636dedcf3583ebc17d0da68b737324c90478d18aff38"
+}
