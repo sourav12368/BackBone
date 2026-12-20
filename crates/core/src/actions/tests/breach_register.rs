@@ -401,3 +401,126 @@ async fn breach_revisions_and_evidence_cannot_be_rewritten(pool: PgPool) {
     }
     assert_eq!(tally(&pool).await, (1, 1, 1, 1));
 }
+
+/// A pool whose connections act as the deployed `app` role, after the grants in
+/// `deploy/init-app.sh` have been applied (twice, as a repeated install would).
+async fn app_pool(pool: &PgPool) -> PgPool {
+    let script = include_str!("../../../../../deploy/init-app.sh");
+    let grants = script
+        .split_once("ALTER ROLE app PASSWORD :'app_password';")
+        .and_then(|(_, rest)| rest.split_once("\nSQL\n)"))
+        .map(|(grants, _)| grants)
+        .unwrap();
+    // The role belongs to the cluster, so parallel tests may create it at once.
+    let _ = sqlx::query("CREATE ROLE app LOGIN").execute(pool).await;
+    for _ in 0..2 {
+        sqlx::raw_sql(grants).execute(pool).await.unwrap();
+    }
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn the_deployed_app_role_can_run_the_breach_register_but_not_rewrite_it(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_settings(&pool, "all").await;
+    let app = app_pool(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: ctx.session_hash,
+    };
+
+    let when_ = when(&pool, "-5 days", false).await;
+    let id: Uuid = breach::record(&ctx, fields(&when_))
+        .await
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut changed = fields(&when(&pool, "-4 days", false).await);
+    changed.status = "under_review".to_owned();
+    breach::revise(
+        &ctx,
+        ReviseInput {
+            id,
+            fields: changed,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(breach::list(&ctx).await.unwrap().len(), 1);
+    assert_eq!(breach::history(&ctx, id).await.unwrap().len(), 2);
+    assert!(
+        breach::export_csv(&ctx)
+            .await
+            .unwrap()
+            .contains("Payroll file")
+    );
+    assert_eq!(tally(&pool).await, (1, 2, 3, 3));
+
+    // Append-only and evidence columns stay out of the app's reach.
+    for statement in [
+        "UPDATE breach_incident_revision SET snapshot='{}'::jsonb",
+        "DELETE FROM breach_incident_revision",
+        "TRUNCATE breach_incident_revision",
+        "DELETE FROM breach_incident",
+        "UPDATE breach_incident SET aware_at_original=now()",
+        "UPDATE breach_incident SET recorded_at=now()",
+        "UPDATE breach_incident SET company_id=company_id",
+    ] {
+        assert!(
+            sqlx::query(statement).execute(&app).await.is_err(),
+            "{statement}"
+        );
+    }
+    assert_eq!(tally(&pool).await, (1, 2, 3, 3));
+
+    // Company scope holds for the app role too.
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES (gen_random_uuid(),$1,'Other','UTC','GBP',1,'GB') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO breach_incident (id,created_by,company_id,aware_at_original,aware_at,title,
+            nature,description,systems_affected,data_categories,likely_consequences,containment,
+            processing_role,privacy_contact,risk_assessment,authority_decision,
+            individuals_decision,status,owner_id)
+         VALUES ($1,$2,$3,now(),now(),'Other',ARRAY['integrity'],'d',ARRAY['s'],ARRAY['c'],'l',
+            'c','controller','p@example.invalid','unlikely','pending','pending','open',$2)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ACTOR)
+    .bind(other)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(breach::list(&ctx).await.unwrap().len(), 1);
+    // The app really is the narrow role: it cannot read the audit `before` and `after` columns.
+    let who: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(who, "app");
+    assert!(
+        sqlx::query("SELECT * FROM audit_entry")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
