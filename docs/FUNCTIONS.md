@@ -71,7 +71,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
 | `projects.project_save` | `projects.edit` | Create or edit a project with dates and members. The caller owns a new project. Every member and the project owner must be inside the caller's scope (own, team, all). Members replace the old list | `project.created`, `project.updated` |
-| `projects.task_save` | `projects.edit` | Create or edit task, assign, due date | `task.created` |
+| `projects.task_save` | `projects.edit` | Create or edit a dated task on a project and give it to one of the project's members. The caller must be a member or cover the owner, and cover the assignee | `task.created`, `task.updated` |
 | `projects.time_log` | assignee | Log time on a task | `time.logged` |
 
 ## leads

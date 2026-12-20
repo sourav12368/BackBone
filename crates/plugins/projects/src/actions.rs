@@ -2,6 +2,7 @@
 use backbone_core::actions::{
     Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate,
 };
+use backbone_core::dates;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -22,34 +23,6 @@ pub struct ProjectInput {
     pub members: Vec<Uuid>,
 }
 
-/// Parses `YYYY-MM-DD` to a sortable `(year, month, day)`, rejecting dates that do not exist.
-fn date(text: &str) -> Result<(u16, u8, u8), ActionError> {
-    let b = text.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return Err(ActionError::Invalid);
-    }
-    let number = |range: std::ops::Range<usize>| -> Result<u16, ActionError> {
-        let part = &text[range];
-        if !part.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(ActionError::Invalid);
-        }
-        part.parse().map_err(|_| ActionError::Invalid)
-    };
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let longest = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return Err(ActionError::Invalid),
-    };
-    if year == 0 || day == 0 || day > longest {
-        return Err(ActionError::Invalid);
-    }
-    Ok((year, month as u8, day as u8))
-}
-
 impl Validate for ProjectInput {
     fn validate(&self) -> Result<(), ActionError> {
         let name = self.name.trim();
@@ -57,8 +30,9 @@ impl Validate for ProjectInput {
         {
             return Err(ActionError::Invalid);
         }
-        let start = self.starts_on.as_deref().map(date).transpose()?;
-        let end = self.ends_on.as_deref().map(date).transpose()?;
+        let parse = |text: &str| dates::parse(text).ok_or(ActionError::Invalid);
+        let start = self.starts_on.as_deref().map(parse).transpose()?;
+        let end = self.ends_on.as_deref().map(parse).transpose()?;
         if matches!((start, end), (Some(s), Some(e)) if e < s) {
             return Err(ActionError::Invalid);
         }
@@ -187,6 +161,8 @@ impl Action for Save {
         Ok((id, vec![Event { kind, subject: id }]))
     }
 }
+
+pub mod tasks;
 
 #[cfg(test)]
 mod tests;
