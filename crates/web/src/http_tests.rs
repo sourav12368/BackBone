@@ -366,9 +366,16 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
             vec![ORIGIN],
             "confirm_email=a%40example.invalid&reason=Left&code=000000",
         ),
+        post(
+            "/admin/plugins",
+            None,
+            vec![ORIGIN],
+            "role_id=00000000-0000-0000-0000-000000000009&plugin=my_work&available=false",
+        ),
         post("/theme", None, vec![ORIGIN], "theme=dark"),
         get("/admin/brand", None),
         get("/admin/people", None),
+        get("/admin/plugins", None),
         get("/admin/activity", None),
         get("/api/plugins", None),
         get("/menu", None),
@@ -420,6 +427,10 @@ async fn every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_
         (
             "/admin/people/00000000-0000-0000-0000-000000000009/erase",
             "confirm_email=a%40example.invalid&reason=Left&code=000000",
+        ),
+        (
+            "/admin/plugins",
+            "role_id=00000000-0000-0000-0000-000000000009&plugin=my_work&available=false",
         ),
         ("/theme", "theme=dark"),
     ];
@@ -1987,4 +1998,433 @@ async fn activity_route_renders_m2_sentences_paginates_and_enforces_owner_and_co
         .unwrap();
     let (expired_status, _) = body_text(&router, "/admin/activity", Some(&owner_cookie)).await;
     assert_eq!(expired_status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn admin_plugins_screen_enforces_scope_warns_cancels_confirms_and_updates_effective_access(
+    pool: PgPool,
+) {
+    use backbone_core::actions::{self, Ctx, people, plugins, roles, sessions, view_as};
+
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+    let owner_cookie = sign_in(&router, &owner, None).await;
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &owner_hash,
+    };
+
+    // Fresh install with only the owner role renders the empty state without errors.
+    let (empty_status, empty_html) =
+        body_text(&router, "/admin/plugins", Some(&owner_cookie)).await;
+    assert_eq!(empty_status, StatusCode::OK);
+    assert_eq!(empty_html.matches("<h1").count(), 1);
+    assert!(empty_html.contains("No staff roles yet"));
+    assert!(empty_html.contains(r#"href="/admin/plugins" aria-current="page""#));
+
+    // Enable my_work and leads at the company level.
+    for plugin in ["my_work", "leads"] {
+        actions::run::<plugins::Toggle>(
+            &owner_ctx,
+            plugins::Switch {
+                plugin: plugin.to_owned(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // Create a local role and an active staff member with admin.* (non-owner) and plugin access.
+    let ops_role = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Operations".to_owned(),
+            grid: vec![
+                roles::Cell {
+                    capability: "admin.people".to_owned(),
+                    level: roles::Level::All,
+                },
+                roles::Cell {
+                    capability: "admin.roles".to_owned(),
+                    level: roles::Level::All,
+                },
+                roles::Cell {
+                    capability: "admin.settings".to_owned(),
+                    level: roles::Level::All,
+                },
+                roles::Cell {
+                    capability: "my_work.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+                roles::Cell {
+                    capability: "leads.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    let staff_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Staff Member".to_owned(),
+            email: "staff-plugins@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    actions::run::<roles::Assign>(
+        &owner_ctx,
+        roles::AssignInput {
+            person: staff_id,
+            role: ops_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let staff_raw = "44".repeat(32);
+    let staff_hash = sessions::digest(&staff_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(staff_id)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_cookie = format!("__Host-session={staff_raw}");
+
+    // Set up a second company with its own role and member to verify isolation.
+    sqlx::raw_sql("DROP INDEX IF EXISTS company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = uuid::Uuid::now_v7();
+    let foreign_owner = uuid::Uuid::now_v7();
+    let foreign_staff = uuid::Uuid::now_v7();
+    let owner_role_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE superadmin LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+         VALUES ($1, $2, 'Foreign Co', 'UTC', 'GBP', 1, 'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $1, 'Foreign Owner', 'foreign-plugins@example.invalid', 'active'),
+                ($3, $2, $1, 'Foreign Staff', 'foreign-staff-plugins@example.invalid', 'active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .bind(foreign_staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES (gen_random_uuid(), $1, $1, $2)",
+    )
+    .bind(foreign_owner)
+    .bind(owner_role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_raw = "55".repeat(32);
+    let foreign_hash = sessions::digest(&foreign_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(foreign_owner)
+    .bind(&foreign_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_ctx = Ctx {
+        pool: &app_pool,
+        session_hash: &foreign_hash,
+    };
+    let foreign_role = actions::run::<roles::Save>(
+        &foreign_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Foreign Hidden Role".to_owned(),
+            grid: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<roles::Assign>(
+        &foreign_ctx,
+        roles::AssignInput {
+            person: foreign_staff,
+            role: foreign_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let multi_snapshot = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, String)>(
+            "SELECT (SELECT count(*) FROM session),
+                    (SELECT count(*) FROM event),
+                    (SELECT count(*) FROM audit_entry),
+                    (SELECT count(*) FROM plugin_state WHERE enabled),
+                    (SELECT count(*) FROM role_deny),
+                    (SELECT string_agg(concat_ws('|', id::text, timezone, currency, week_start::text), ',' ORDER BY id) FROM company)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Non-owner with admin.* capabilities is refused with 403 on GET and POST without writes.
+    let before_non_owner = multi_snapshot().await;
+    let (staff_get_status, staff_get_html) =
+        body_text(&router, "/admin/plugins", Some(&staff_cookie)).await;
+    assert_eq!(staff_get_status, StatusCode::FORBIDDEN);
+    assert!(staff_get_html.contains(r#"role="alert""#));
+    let (staff_post_status, _) = send(
+        &router,
+        post(
+            "/admin/plugins",
+            Some(&staff_cookie),
+            vec![ORIGIN],
+            &format!("role_id={ops_role}&plugin=leads&available=false&acknowledged=false"),
+        ),
+    )
+    .await;
+    assert_eq!(staff_post_status, StatusCode::FORBIDDEN);
+    assert_eq!(multi_snapshot().await, before_non_owner);
+
+    // Owner sees only same-company roles and counts; foreign role names/counts/IDs are hidden and refused.
+    let (list_status, list_html) = body_text(
+        &router,
+        &format!("/admin/plugins?role={ops_role}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert!(list_html.contains("Operations (1 staff)"));
+    assert!(!list_html.contains("Foreign Hidden Role"));
+    assert!(!list_html.contains(&foreign_role.to_string()));
+    assert!(list_html.contains("Restrict My work"));
+    assert!(list_html.contains("Restrict Leads"));
+
+    let (foreign_get_status, foreign_get_html) = body_text(
+        &router,
+        &format!("/admin/plugins?role={foreign_role}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(foreign_get_status, StatusCode::NOT_FOUND);
+    assert!(!foreign_get_html.contains("Foreign Hidden Role"));
+
+    let before_foreign_post = multi_snapshot().await;
+    let (foreign_post_status, _) = send(
+        &router,
+        post(
+            "/admin/plugins",
+            Some(&owner_cookie),
+            vec![ORIGIN],
+            &format!("role_id={foreign_role}&plugin=leads&available=false&acknowledged=true"),
+        ),
+    )
+    .await;
+    assert_eq!(foreign_post_status, StatusCode::NOT_FOUND);
+    assert_eq!(multi_snapshot().await, before_foreign_post);
+
+    // Owner role and bad queries/inputs are refused without writes.
+    let (owner_role_get, _) = body_text(
+        &router,
+        &format!("/admin/plugins?role={owner_role_id}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(owner_role_get, StatusCode::BAD_REQUEST);
+    let (bad_query_status, _) =
+        body_text(&router, "/admin/plugins?role=bad", Some(&owner_cookie)).await;
+    assert_eq!(bad_query_status, StatusCode::BAD_REQUEST);
+    let (bad_post_status, _) = send(
+        &router,
+        post(
+            "/admin/plugins",
+            Some(&owner_cookie),
+            vec![ORIGIN],
+            &format!("role_id={ops_role}&plugin=core&available=false&acknowledged=false"),
+        ),
+    )
+    .await;
+    assert_eq!(bad_post_status, StatusCode::BAD_REQUEST);
+    assert_eq!(multi_snapshot().await, before_foreign_post);
+
+    // 1. Dependency warning on restricting my_work while leads is live and allowed.
+    let post_text = |path: &str, cookie: &str, body: &str| {
+        let router = router.clone();
+        let path = path.to_owned();
+        let cookie = cookie.to_owned();
+        let body = body.to_owned();
+        async move {
+            let request = Request::post(path)
+                .header(header::ACCEPT, "text/html")
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+    let before_preview = multi_snapshot().await;
+    let (warn_status, warn_html) = post_text(
+        "/admin/plugins",
+        &owner_cookie,
+        &format!("role_id={ops_role}&plugin=my_work&available=false&acknowledged=false"),
+    )
+    .await;
+    assert_eq!(warn_status, StatusCode::OK);
+    assert!(warn_html.contains("Dependency warning"));
+    assert!(warn_html.contains("Leads"));
+    assert!(warn_html.contains("Confirm change"));
+    assert!(warn_html.contains(&format!(r#"href="/admin/plugins?role={ops_role}""#)));
+    assert!(warn_html.contains(r#"name="acknowledged" value="true""#));
+    // Preview wrote zero denies, events, or audits.
+    assert_eq!(multi_snapshot().await, before_preview);
+
+    // 2. Cancel returns to the role view with state unchanged and staff access intact.
+    let (cancel_status, cancel_html) = body_text(
+        &router,
+        &format!("/admin/plugins?role={ops_role}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(cancel_status, StatusCode::OK);
+    assert!(!cancel_html.contains("Dependency warning"));
+    assert_eq!(multi_snapshot().await, before_preview);
+    let (staff_my_work_before, _) = body_text(&router, "/app/my_work", Some(&staff_cookie)).await;
+    assert_eq!(staff_my_work_before, StatusCode::OK);
+
+    // 3. Confirming the dependency warning saves the restriction, audits once, and removes server access.
+    let (confirm_status, confirm_html) = post_text(
+        "/admin/plugins",
+        &owner_cookie,
+        &format!("role_id={ops_role}&plugin=my_work&available=false&acknowledged=true"),
+    )
+    .await;
+    assert_eq!(confirm_status, StatusCode::OK);
+    assert!(confirm_html.contains("Feature restricted for this role."));
+    assert!(confirm_html.contains("Allow My work"));
+
+    let preview_after_restrict = view_as::preview(&owner_ctx, staff_id).await.unwrap();
+    assert!(
+        !preview_after_restrict
+            .plugins
+            .iter()
+            .find(|p| p.plugin == "my_work")
+            .unwrap()
+            .available
+    );
+    let (staff_my_work_after, _) = body_text(&router, "/app/my_work", Some(&staff_cookie)).await;
+    assert_eq!(staff_my_work_after, StatusCode::FORBIDDEN);
+    let (owner_my_work, _) = body_text(&router, "/app/my_work", Some(&owner_cookie)).await;
+    assert_eq!(owner_my_work, StatusCode::OK);
+    let (_, _, staff_api_bytes) = get_bytes(&router, "/api/plugins", Some(&staff_cookie)).await;
+    let staff_api: Vec<String> = serde_json::from_slice(&staff_api_bytes).unwrap();
+    assert_eq!(staff_api, vec!["leads"]);
+
+    // 4. Restricting leads (no dependents) saves immediately without a dependency warning.
+    let (leads_off_status, leads_off_html) = post_text(
+        "/admin/plugins",
+        &owner_cookie,
+        &format!("role_id={ops_role}&plugin=leads&available=false&acknowledged=false"),
+    )
+    .await;
+    assert_eq!(leads_off_status, StatusCode::OK);
+    assert!(!leads_off_html.contains("Dependency warning"));
+    assert!(leads_off_html.contains("Allow Leads"));
+    let (staff_leads_off, _) = body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(staff_leads_off, StatusCode::FORBIDDEN);
+
+    // 5. Restoring leads while my_work is restricted previews the prerequisite warning.
+    let before_restore_warn = multi_snapshot().await;
+    let (restore_warn_status, restore_warn_html) = post_text(
+        "/admin/plugins",
+        &owner_cookie,
+        &format!("role_id={ops_role}&plugin=leads&available=true&acknowledged=false"),
+    )
+    .await;
+    assert_eq!(restore_warn_status, StatusCode::OK);
+    assert!(restore_warn_html.contains("Dependency warning"));
+    assert!(restore_warn_html.contains("My work"));
+    assert_eq!(multi_snapshot().await, before_restore_warn);
+
+    // 6. Restoring my_work then leads restores effective access for the staff member.
+    for plugin in ["my_work", "leads"] {
+        let (ok_status, _) = send(
+            &router,
+            post(
+                "/admin/plugins",
+                Some(&owner_cookie),
+                vec![ORIGIN],
+                &format!("role_id={ops_role}&plugin={plugin}&available=true&acknowledged=false"),
+            ),
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK);
+    }
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action = 'core.plugin_role_set' AND subject = $1",
+    )
+    .bind(ops_role)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 4);
+    let preview_restored = view_as::preview(&owner_ctx, staff_id).await.unwrap();
+    assert!(
+        preview_restored
+            .plugins
+            .iter()
+            .find(|p| p.plugin == "my_work")
+            .unwrap()
+            .available
+    );
+    assert!(
+        preview_restored
+            .plugins
+            .iter()
+            .find(|p| p.plugin == "leads")
+            .unwrap()
+            .available
+    );
+    let (staff_leads_on, _) = body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(staff_leads_on, StatusCode::OK);
 }

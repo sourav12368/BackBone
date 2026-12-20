@@ -146,6 +146,10 @@ pub(crate) fn build(
             post(screens::deactivate_person),
         )
         .route("/admin/people/{id}/erase", post(screens::erase_person))
+        .route(
+            "/admin/plugins",
+            get(screens::plugins_screen).post(screens::switch_role_plugin),
+        )
         .route("/admin/activity", get(screens::activity))
         .route("/app/{id}", get(screens::plugin_home))
         .route("/assets/theme.css", get(theme_css))

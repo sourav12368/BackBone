@@ -36,6 +36,21 @@ pub struct RolePlugin {
     pub available: bool,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RoleChoice {
+    pub id: Uuid,
+    pub name: String,
+    pub superadmin: bool,
+    pub members: i64,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RolePluginStatus {
+    pub plugin: String,
+    pub company_enabled: bool,
+    pub available: bool,
+}
+
 /// Plugins that would stop working for the role if `plugin` were switched.
 async fn warnings(
     role_id: Uuid,
@@ -74,11 +89,22 @@ async fn warnings(
     Ok(found)
 }
 
-async fn editable_role(role_id: Uuid, tx: &mut Tx<'_>) -> Result<(), ActionError> {
-    let superadmin = sqlx::query_scalar!("SELECT superadmin FROM role WHERE id=$1", role_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ActionError::NotFound)?;
+async fn editable_role(actor: Uuid, role_id: Uuid, tx: &mut Tx<'_>) -> Result<(), ActionError> {
+    let superadmin = sqlx::query_scalar!(
+        "SELECT r.superadmin
+         FROM role r
+         JOIN person creator ON creator.id = r.created_by
+         WHERE r.id = $1
+           AND creator.company_id = (
+               SELECT company_id FROM person
+               WHERE id = $2 AND status = 'active' AND anonymized_at IS NULL
+           )",
+        role_id,
+        actor
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
     if superadmin {
         // The owner role always reaches every plugin; restricting it would do nothing.
         return Err(ActionError::Invalid);
@@ -104,7 +130,7 @@ impl Action for SetForRole {
         if access.scope != Scope::All {
             return Err(ActionError::Denied);
         }
-        editable_role(input.role_id, tx).await?;
+        editable_role(access.actor, input.role_id, tx).await?;
         let blockers = warnings(input.role_id, &input.plugin, input.available, tx).await?;
         if !blockers.is_empty() && !input.acknowledged {
             return Err(ActionError::Dependencies(blockers));
@@ -148,6 +174,71 @@ impl Action for SetForRole {
     }
 }
 
+/// Same-company roles and their same-company member counts, owner role first.
+pub async fn roles(ctx: &Ctx<'_>) -> Result<Vec<RoleChoice>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "core", SetForRole::CAPABILITY, &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let company_id = sqlx::query_scalar!(
+        "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        access.actor
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let rows = sqlx::query!(
+        r#"SELECT r.id, r.name, r.superadmin,
+            (SELECT count(*) FROM person_role pr
+             JOIN person p ON p.id=pr.person_id
+             WHERE pr.role_id=r.id AND p.company_id=$1 AND p.anonymized_at IS NULL) AS "members!"
+           FROM role r
+           JOIN person creator ON creator.id=r.created_by
+           WHERE creator.company_id=$1
+           ORDER BY r.superadmin DESC, lower(r.name), r.id"#,
+        company_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RoleChoice {
+            id: r.id,
+            name: r.name,
+            superadmin: r.superadmin,
+            members: r.members,
+        })
+        .collect())
+}
+
+/// Every plugin, its company switch state, and whether an editable role can reach it.
+pub async fn board(ctx: &Ctx<'_>, role_id: Uuid) -> Result<Vec<RolePluginStatus>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "core", SetForRole::CAPABILITY, &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    editable_role(access.actor, role_id, &mut tx).await?;
+    let denied: Vec<String> =
+        sqlx::query_scalar!("SELECT capability FROM role_deny WHERE role_id=$1", role_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let switched_on = sqlx::query_scalar!("SELECT plugin FROM plugin_state WHERE enabled")
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(registry()
+        .map_err(|_| ActionError::Storage)?
+        .keys()
+        .map(|id| RolePluginStatus {
+            plugin: id.clone(),
+            company_enabled: switched_on.iter().any(|p| p == id),
+            available: !denied.contains(&format!("{id}.view")),
+        })
+        .collect())
+}
+
 /// Every plugin and whether the role can reach it.
 pub async fn for_role(ctx: &Ctx<'_>, role_id: Uuid) -> Result<Vec<RolePlugin>, ActionError> {
     let mut tx = ctx.pool.begin().await?;
@@ -155,10 +246,21 @@ pub async fn for_role(ctx: &Ctx<'_>, role_id: Uuid) -> Result<Vec<RolePlugin>, A
     if access.scope != Scope::All {
         return Err(ActionError::Denied);
     }
-    sqlx::query_scalar!("SELECT 1 FROM role WHERE id=$1", role_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(ActionError::NotFound)?;
+    sqlx::query_scalar!(
+        "SELECT 1
+         FROM role r
+         JOIN person creator ON creator.id = r.created_by
+         WHERE r.id = $1
+           AND creator.company_id = (
+               SELECT company_id FROM person
+               WHERE id = $2 AND status = 'active' AND anonymized_at IS NULL
+           )",
+        role_id,
+        access.actor
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
     let denied: Vec<String> =
         sqlx::query_scalar!("SELECT capability FROM role_deny WHERE role_id=$1", role_id)
             .fetch_all(&mut *tx)
@@ -192,7 +294,7 @@ pub async fn preview(
     if access.scope != Scope::All {
         return Err(ActionError::Denied);
     }
-    editable_role(role_id, &mut tx).await?;
+    editable_role(access.actor, role_id, &mut tx).await?;
     let found = warnings(role_id, plugin, available, &mut tx).await?;
     tx.commit().await?;
     Ok(found)

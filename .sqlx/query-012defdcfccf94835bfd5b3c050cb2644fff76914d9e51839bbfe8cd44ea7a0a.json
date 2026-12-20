@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1\n         FROM role r\n         JOIN person creator ON creator.id = r.created_by\n         WHERE r.id = $1\n           AND creator.company_id = (\n               SELECT company_id FROM person\n               WHERE id = $2 AND status = 'active' AND anonymized_at IS NULL\n           )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "?column?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "012defdcfccf94835bfd5b3c050cb2644fff76914d9e51839bbfe8cd44ea7a0a"
+}

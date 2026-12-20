@@ -53,7 +53,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | `core.groups_list` (read) | `admin.roles` (All) | Groups with their members; no audit row | (none) |
 | `core.view_as` | `admin.roles` (All) | Implemented in core. Read-only preview of a person's effective plugins and capability levels, computed from stored rows with the same rule the server applies. Never signs in as them or runs any action as them; erased people are not found | `person.viewed_as` |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
-| `core.plugin_role_set` | `superadmin` | Restricts or restores one plugin for one role (a `<plugin>.view` deny). Refuses owner roles; reports dependent plugins unless acknowledged | `plugin.role_changed` |
+| `core.plugin_role_set` | `superadmin` | Implemented in core and `/admin/plugins`. Restricts or restores one plugin for one same-company role (a `<plugin>.view` deny). Refuses owner roles and foreign roles; previews and reports dependent live plugins unless acknowledged | `plugin.role_changed` |
 | `core.brand_update` | `superadmin` | Implemented in core. Updates company display name, contrast-checked accent colour and optional PNG logo in `brand_override` | `brand.changed` |
 | `core.activity_list` (read) | `superadmin` | Bounded, keyset-paginated read of the caller company's audit references (`actor`, allow-listed `action` with `unknown` fallback, `subject`, UTC timestamp); never reads values, snapshots, names, free text or event payloads; no audit row. Rendered in sentences at `GET /admin/activity` | (none) |
 
