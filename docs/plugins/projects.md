@@ -33,3 +33,10 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Table `projects_comment` (migration `0004_comments.sql`): task, author (`created_by`), body of 1 to 2000 characters. Line breaks are kept; other control characters are refused.
 - Capability `projects.edit`. The caller must be a member of the task's project or have its owner inside their scope; an unknown task is not found and a stranger is denied, with no writes.
 - Event `comment.added` with the comment as subject. The text is personal data and appears only in `projects_comment`, never in an event or audit entry.
+
+## `projects.time_log`
+
+- Table `projects_time_log` (migration `0005_time_logs.sql`): task, person, day worked and minutes (1 to 1440).
+- Capability `projects.view`, and the caller must be the task's assignee. Nobody logs time for someone else, not even the project owner; this is refused as denied with no writes.
+- The day may be today or earlier in the company timezone. A person's logs for one day add up to at most 24 hours; going over is a conflict. Concurrent logs for the same person are serialised.
+- Event `time.logged`, one audit entry per call.

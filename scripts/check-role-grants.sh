@@ -223,7 +223,12 @@ verify_projects_grants() {
     test "$(run_app_sql "SELECT body FROM projects_comment WHERE task_id = '$task_id';")" = "Venue says Friday works."
     expect_app_denied "comment UPDATE" "UPDATE projects_comment SET body = 'x';"
     expect_app_denied "comment DELETE" "DELETE FROM projects_comment;"
-    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
+    run_app_sql "INSERT INTO projects_time_log (id, created_by, task_id, person_id, worked_on, minutes)
+                 VALUES ('00000000-0000-4000-8000-000000000036', '$person_id', '$task_id', '$person_id', '2027-01-04', 90);" >/dev/null
+    test "$(run_app_sql "SELECT COALESCE(sum(minutes),0) FROM projects_time_log WHERE person_id = '$person_id';")" = "90"
+    expect_app_denied "time log UPDATE" "UPDATE projects_time_log SET minutes = 1;"
+    expect_app_denied "time log DELETE" "DELETE FROM projects_time_log;"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_time_log; DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
 }
 
 verify_duty_grants() {
@@ -263,7 +268,7 @@ verify_duty_grants
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
-GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment TO app;
+GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
 GRANT ALL ON my_work_duty TO app;
 SQL
 run_init_app

@@ -153,6 +153,11 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, task_id, body, created_at) ON projects_comment TO app';
         EXECUTE 'GRANT INSERT (id, created_by, task_id, body) ON projects_comment TO app';
     END IF;
+    IF to_regclass('public.projects_time_log') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_time_log FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, task_id, person_id, worked_on, minutes, created_at) ON projects_time_log TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, task_id, person_id, worked_on, minutes) ON projects_time_log TO app';
+    END IF;
 END
 $$;
 
