@@ -27,7 +27,10 @@ GRANT SELECT (id, name, manager_id, archived, created_at) ON team TO app;
 GRANT SELECT (team_id, person_id, created_at) ON team_member TO app;
 GRANT SELECT (id, name) ON "group" TO app;
 GRANT SELECT (group_id, person_id, created_at) ON group_member TO app;
+REVOKE INSERT, UPDATE, TRUNCATE ON role_deny FROM app;
 GRANT SELECT (role_id, capability, created_at) ON role_deny TO app;
+GRANT INSERT (id, created_by, role_id, capability) ON role_deny TO app;
+GRANT DELETE ON role_deny TO app;
 GRANT SELECT (group_id, capability, scope, created_at) ON group_grant TO app;
 GRANT SELECT (person_id, capability, scope, created_at) ON person_grant TO app;
 
