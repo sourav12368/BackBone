@@ -188,7 +188,10 @@ fn test_png_with_metadata() -> Vec<u8> {
 /// A code is checked after the password hash, which can queue behind other tests, so a
 /// code generated just before a 30 second boundary may be stale on arrival. A refused
 /// sign-in consumes nothing, so retry with a fresh code instead of flaking.
+static TEST_SIGN_IN_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 async fn sign_in(app: &Router, owner: &testing::Owner, cookie: Option<&str>) -> String {
+    let _slot = TEST_SIGN_IN_SLOTS.acquire().await.unwrap();
     for attempt in 0..4 {
         let body = format!(
             "email={}&password={}&code={}",
