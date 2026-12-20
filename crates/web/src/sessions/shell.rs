@@ -13,6 +13,29 @@ use backbone_core::{brand::Kit, plugin::registry};
 use leptos::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_value(value: &str) -> Option<Self> {
+        match value.trim() {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Section {
     Account,
     Admin,
@@ -141,13 +164,20 @@ fn current(active: &str, href: &str) -> bool {
 }
 
 fn links(items: &[Link], active: &str, class: &'static str) -> impl IntoView + use<> {
+    let focus =
+        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary";
+    let combined = if class.is_empty() {
+        focus.to_owned()
+    } else {
+        format!("{class} {focus}")
+    };
     items
         .iter()
         .map(|link| {
             let on = current(active, &link.href);
             view! {
                 <li>
-                    <a class=class href=link.href.clone() aria-current=on.then_some("page")>{link.label.clone()}</a>
+                    <a class=combined.clone() href=link.href.clone() aria-current=on.then_some("page")>{link.label.clone()}</a>
                 </li>
             }
         })
@@ -168,24 +198,48 @@ fn group(
     })
 }
 
-/// A short message that stays in view and is announced by screen readers.
-pub(super) fn toast(text: String, error: bool) -> impl IntoView {
+/// A short message that stays in view below the top bar and is announced by screen readers.
+pub fn toast(text: String, error: bool) -> impl IntoView {
     let tone = if error {
         "alert-error"
     } else {
         "alert-success"
     };
+    let live = if error { "assertive" } else { "polite" };
     view! {
-        <div class="toast toast-top toast-center z-50 w-full max-w-md">
-            <p role=if error {"alert"} else {"status"} class=format!("alert {tone} w-full")>{text}</p>
+        <div class="toast toast-center top-16 bottom-auto z-50 w-full max-w-md px-4">
+            <p role=if error {"alert"} else {"status"} aria-live=live aria-atomic="true" class=format!("alert {tone} w-full")>{text}</p>
         </div>
     }
 }
 
 /// What to show when a list has nothing in it: say what is missing and what to do next.
-pub(super) fn empty_state(title: String, text: String) -> impl IntoView {
+pub fn empty_state(title: String, text: String) -> impl IntoView {
     view! {
         <section class="rounded-box border border-dashed border-base-300 bg-base-100 p-8 text-center grid gap-2">
+            <h2 class="text-xl font-semibold">{title}</h2>
+            <p class="text-base-content/80">{text}</p>
+        </section>
+    }
+}
+
+/// What to show while a hosted view or background operation is loading.
+pub fn loading_state(title: String, text: String) -> impl IntoView {
+    view! {
+        <section role="status" aria-live="polite" aria-busy="true" class="rounded-box border border-base-300 bg-base-100 p-6 flex items-center gap-4">
+            <span class="loading loading-spinner loading-md text-primary shrink-0" aria-hidden="true"></span>
+            <div class="grid gap-1 text-left">
+                <h2 class="text-lg font-semibold">{title}</h2>
+                <p class="text-sm text-base-content/80">{text}</p>
+            </div>
+        </section>
+    }
+}
+
+/// What to show when a page or hosted section encounters an error.
+pub fn error_state(title: String, text: String) -> impl IntoView {
+    view! {
+        <section role="alert" aria-live="assertive" aria-atomic="true" class="rounded-box border border-error bg-base-100 p-6 grid gap-2">
             <h2 class="text-xl font-semibold">{title}</h2>
             <p class="text-base-content/80">{text}</p>
         </section>
@@ -206,10 +260,10 @@ pub(super) fn menu_list(menu: &Menu, active: &str, kit: &Kit) -> impl IntoView +
 /// Wrap one signed-in screen: sidebar on wide screens, bottom bar on narrow ones.
 pub(super) fn frame(
     kit: &Kit,
-    brand_name: &str,
-    has_logo: bool,
+    (brand_name, has_logo): (&str, bool),
     menu: &Menu,
     active: &str,
+    theme: Option<Theme>,
     title: String,
     content: AnyView,
 ) -> impl IntoView + use<> {
@@ -235,14 +289,33 @@ pub(super) fn frame(
         .map(|link| {
             let on = current(active, &link.href);
             view! {
-                <a class="flex min-h-14 items-center justify-center px-1 text-center text-sm font-semibold wrap-anywhere aria-[current=page]:bg-primary aria-[current=page]:text-primary-content"
+                <a class="flex min-h-14 items-center justify-center px-1 text-center text-sm font-semibold wrap-anywhere aria-[current=page]:bg-primary aria-[current=page]:text-primary-content focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                     href=link.href.clone() aria-current=on.then_some("page")>{link.label.clone()}</a>
             }
         })
         .collect_view();
     let more = current(active, "/menu");
+    let is_dark = theme == Some(Theme::Dark);
+    let (next_theme, theme_label, theme_aria) = if is_dark {
+        (
+            "light",
+            label(kit, "theme-light"),
+            label(kit, "theme-switch-to-light"),
+        )
+    } else {
+        (
+            "dark",
+            label(kit, "theme-dark"),
+            label(kit, "theme-switch-to-dark"),
+        )
+    };
+    let return_to = if active.is_empty() {
+        "/menu".to_owned()
+    } else {
+        active.to_owned()
+    };
     view! {
-        <a href="#main" class="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-base-100 focus:p-3">{label(kit, "skip-to-content")}</a>
+        <a href="#main" class="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:bg-base-100 focus:px-3 focus:py-2 focus:text-base-content focus:outline-2 focus:outline-primary">{label(kit, "skip-to-content")}</a>
         <aside class="hidden lg:flex fixed inset-y-0 left-0 w-64 flex-col gap-4 overflow-y-auto border-r border-base-300 bg-base-100 p-4">
             {mark("max-h-12 max-w-full self-start")}
             <nav aria-label=label(kit, "nav-main")>
@@ -254,13 +327,20 @@ pub(super) fn frame(
             </nav>
             <span class="mt-auto text-sm text-base-content/80">{label(kit, "vendor-credit")}</span>
         </aside>
-        <header class="sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-base-300 bg-base-100 px-4 py-2 lg:ml-64 lg:justify-end">
-            <a class="min-w-0 lg:hidden" href="/menu">{mark("max-h-10 max-w-40")}</a>
-            <form method="post" action="/sign-out">
-                <button class="btn btn-ghost btn-sm" type="submit">{label(kit, "sign-out")}</button>
-            </form>
+        <header class="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-base-300 bg-base-100 px-3 py-2 sm:px-4 lg:ml-64 lg:justify-end">
+            <a class="min-w-0 lg:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href="/menu">{mark("max-h-9 max-w-32")}</a>
+            <div class="flex shrink-0 items-center gap-1">
+                <form method="post" action="/theme">
+                    <input type="hidden" name="theme" value=next_theme/>
+                    <input type="hidden" name="next" value=return_to/>
+                    <button class="btn btn-ghost btn-sm" type="submit" aria-label=theme_aria aria-pressed=is_dark.then_some("true")>{theme_label}</button>
+                </form>
+                <form method="post" action="/sign-out">
+                    <button class="btn btn-ghost btn-sm" type="submit">{label(kit, "sign-out")}</button>
+                </form>
+            </div>
         </header>
-        <main id="main" class="p-4 pb-24 sm:p-8 lg:ml-64 lg:pb-8">
+        <main id="main" tabindex="-1" class="p-4 pb-24 sm:p-8 lg:ml-64 lg:pb-8 focus:outline-none">
             <div class="mx-auto grid w-full min-w-0 max-w-3xl gap-6">
                 <h1 class="text-3xl font-semibold tracking-tight wrap-anywhere">{title}</h1>
                 {content}
@@ -268,7 +348,7 @@ pub(super) fn frame(
         </main>
         <nav aria-label=label(kit, "nav-mobile") class="fixed inset-x-0 bottom-0 z-30 grid grid-flow-col auto-cols-fr border-t border-base-300 bg-base-100 lg:hidden">
             {quick}
-            <a class="flex min-h-14 items-center justify-center px-1 text-sm font-semibold aria-[current=page]:bg-primary aria-[current=page]:text-primary-content"
+            <a class="flex min-h-14 items-center justify-center px-1 text-center text-sm font-semibold aria-[current=page]:bg-primary aria-[current=page]:text-primary-content focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                 href="/menu" aria-current=more.then_some("page")>{label(kit, "nav-menu")}</a>
         </nav>
     }
@@ -306,9 +386,21 @@ mod tests {
     fn only_enabled_plugins_reach_the_menu() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
         let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
-        let menu = menu(&kit, &["leads"]);
-        assert_eq!(menu.apps.len(), 1);
+        let all = registry().unwrap();
+        for plugin in all.values() {
+            assert!(!plugin.menu.icon.is_empty());
+            assert!(
+                !kit.text(&plugin.menu.section).unwrap().is_empty(),
+                "{} menu section has no label",
+                plugin.id
+            );
+        }
+        let menu = menu(&kit, &["my_work", "leads"]);
+        assert_eq!(menu.apps.len(), 2);
         assert_eq!(menu.apps[0].href, "/app/leads");
+        assert_eq!(menu.apps[0].label, "Leads");
+        assert_eq!(menu.apps[1].href, "/app/my_work");
+        assert_eq!(menu.apps[1].label, "My work");
         assert_eq!(menu.admin.len(), 2);
         assert_eq!(menu.admin[0].href, "/admin/people");
         assert_eq!(menu.admin[1].href, "/admin/brand");
@@ -317,5 +409,33 @@ mod tests {
             "screens that do not exist yet stay out of the menu"
         );
         assert!(super::menu(&kit, &[]).apps.is_empty());
+    }
+
+    #[test]
+    fn shell_feedback_states_expose_accessible_semantics() {
+        let ok = toast("Saved".to_owned(), false).to_html();
+        assert!(ok.contains(r#"role="status""#));
+        assert!(ok.contains(r#"aria-live="polite""#));
+        assert!(ok.contains(r#"aria-atomic="true""#));
+        assert!(ok.contains("alert-success"));
+
+        let err = toast("Failed".to_owned(), true).to_html();
+        assert!(err.contains(r#"role="alert""#));
+        assert!(err.contains(r#"aria-live="assertive""#));
+        assert!(err.contains(r#"aria-atomic="true""#));
+        assert!(err.contains("alert-error"));
+
+        let empty = empty_state("Empty".to_owned(), "Nothing here".to_owned()).to_html();
+        assert!(empty.contains("Empty"));
+        assert!(empty.contains("Nothing here"));
+
+        let loading = loading_state("Loading".to_owned(), "Please wait".to_owned()).to_html();
+        assert!(loading.contains(r#"role="status""#));
+        assert!(loading.contains(r#"aria-busy="true""#));
+        assert!(loading.contains("loading-spinner"));
+
+        let error_box = error_state("Unavailable".to_owned(), "Try again".to_owned()).to_html();
+        assert!(error_box.contains(r#"role="alert""#));
+        assert!(error_box.contains("border-error"));
     }
 }

@@ -362,6 +362,7 @@ async fn signed_out_requests_are_refused_without_side_effects(pool: PgPool) {
             vec![ORIGIN],
             "confirm_email=a%40example.invalid&reason=Left&code=000000",
         ),
+        post("/theme", None, vec![ORIGIN], "theme=dark"),
         get("/admin/brand", None),
         get("/admin/people", None),
         get("/api/plugins", None),
@@ -415,6 +416,7 @@ async fn every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_
             "/admin/people/00000000-0000-0000-0000-000000000009/erase",
             "confirm_email=a%40example.invalid&reason=Left&code=000000",
         ),
+        ("/theme", "theme=dark"),
     ];
     let origin_sets: [Vec<&str>; 4] = [
         vec![],
@@ -1389,4 +1391,235 @@ async fn foreign_erasure_post_is_refused_without_writes(pool: PgPool) {
     assert!(!erased);
     assert_eq!(erasures, 0);
     assert_eq!(step, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn enabled_plugin_metadata_drives_shell_navigation_and_role_restrictions(pool: PgPool) {
+    use backbone_core::actions::{self, Ctx, people, role_plugins, roles, sessions};
+
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let owner_cookie = sign_in(&router, &owner, None).await;
+
+    // Enable my_work and its dependant leads via /api/plugins.
+    for plugin in ["my_work", "leads"] {
+        let (status, _) = send(
+            &router,
+            post(
+                "/api/plugins",
+                Some(&owner_cookie),
+                vec![ORIGIN],
+                &format!("plugin={plugin}&enabled=true"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    // Authoritative plugin metadata matches the rendered shell menu and landing pages.
+    let (api_status, _, api_bytes) = get_bytes(&router, "/api/plugins", Some(&owner_cookie)).await;
+    assert_eq!(api_status, StatusCode::OK);
+    let api_json: Vec<String> = serde_json::from_slice(&api_bytes).unwrap();
+    assert_eq!(api_json, vec!["leads", "my_work"]);
+
+    let (menu_status, menu_html) = body_text(&router, "/menu", Some(&owner_cookie)).await;
+    assert_eq!(menu_status, StatusCode::OK);
+    assert!(menu_html.contains(r#"href="/app/leads""#));
+    assert!(menu_html.contains("Leads"));
+    assert!(menu_html.contains(r#"href="/app/my_work""#));
+    assert!(menu_html.contains("My work"));
+
+    let (plugin_status, plugin_html) =
+        body_text(&router, "/app/my_work", Some(&owner_cookie)).await;
+    assert_eq!(plugin_status, StatusCode::OK);
+    assert_eq!(plugin_html.matches("<h1").count(), 1);
+    assert!(plugin_html.contains(">My work</h1>"));
+    assert!(plugin_html.contains("Nothing here yet"));
+    assert!(plugin_html.contains(r#"href="/app/my_work" aria-current="page""#));
+
+    // Role restriction removes the plugin from a non-owner user's shell nav and refuses /app/{id}.
+    let raw_owner = owner_cookie.split_once('=').unwrap().1;
+    let owner_hash = sessions::digest(raw_owner).unwrap();
+    let owner_ctx = Ctx {
+        pool: &pool,
+        session_hash: &owner_hash,
+    };
+    let staff_id = actions::run::<people::Invite>(
+        &owner_ctx,
+        people::InviteInput {
+            name: "Staff Member".to_owned(),
+            email: "staff@example.invalid".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let role_id = actions::run::<roles::Save>(
+        &owner_ctx,
+        roles::RoleInput {
+            id: None,
+            name: "Operations".to_owned(),
+            grid: vec![
+                roles::Cell {
+                    capability: "my_work.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+                roles::Cell {
+                    capability: "leads.view".to_owned(),
+                    level: roles::Level::Own,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<roles::Assign>(
+        &owner_ctx,
+        roles::AssignInput {
+            person: staff_id,
+            role: role_id,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    actions::run::<role_plugins::SetForRole>(
+        &owner_ctx,
+        role_plugins::RoleSwitch {
+            role_id,
+            plugin: "leads".to_owned(),
+            available: false,
+            acknowledged: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let staff_raw = "11".repeat(32);
+    let staff_hash = sessions::digest(&staff_raw).unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES ($1, $2, $2, $3, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(staff_id)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_cookie = format!("__Host-session={staff_raw}");
+
+    let (staff_api_status, _, staff_api_bytes) =
+        get_bytes(&router, "/api/plugins", Some(&staff_cookie)).await;
+    assert_eq!(staff_api_status, StatusCode::OK);
+    let staff_plugins: Vec<String> = serde_json::from_slice(&staff_api_bytes).unwrap();
+    assert_eq!(staff_plugins, vec!["my_work"]);
+
+    let (staff_menu_status, staff_menu_html) =
+        body_text(&router, "/menu", Some(&staff_cookie)).await;
+    assert_eq!(staff_menu_status, StatusCode::OK);
+    assert!(staff_menu_html.contains(r#"href="/app/my_work""#));
+    assert!(!staff_menu_html.contains(r#"href="/app/leads""#));
+
+    let (allowed_status, _) = body_text(&router, "/app/my_work", Some(&staff_cookie)).await;
+    assert_eq!(allowed_status, StatusCode::OK);
+
+    let (denied_status, denied_html) = body_text(&router, "/app/leads", Some(&staff_cookie)).await;
+    assert_eq!(denied_status, StatusCode::FORBIDDEN);
+    assert!(denied_html.contains(r#"role="alert""#));
+    assert!(denied_html.contains("/sign-out"));
+    assert!(denied_html.contains(r#"href="/menu""#));
+
+    // Disabling plugins removes them from navigation and returns 404 on /app/{id}.
+    for plugin in ["leads", "my_work"] {
+        let (status, _) = send(
+            &router,
+            post(
+                "/api/plugins",
+                Some(&owner_cookie),
+                vec![ORIGIN],
+                &format!("plugin={plugin}&enabled=false"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (_, menu_after) = body_text(&router, "/menu", Some(&owner_cookie)).await;
+    assert!(!menu_after.contains(r#"href="/app/"#));
+    let (disabled_status, disabled_html) =
+        body_text(&router, "/app/my_work", Some(&owner_cookie)).await;
+    assert_eq!(disabled_status, StatusCode::NOT_FOUND);
+    assert!(disabled_html.contains(r#"href="/menu""#));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn theme_switch_and_dark_mode_css_persist_safely(pool: PgPool) {
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+
+    // Theme CSS includes both light and dark tokens and responds to brand accent overrides.
+    let (css_status, _, css_bytes) = get_bytes(&router, "/assets/theme.css", Some(&cookie)).await;
+    assert_eq!(css_status, StatusCode::OK);
+    let css = std::str::from_utf8(&css_bytes).unwrap();
+    assert!(css.contains("color-scheme:light;"));
+    assert!(css.contains("@media (prefers-color-scheme:dark)"));
+    assert!(css.contains(":root[data-theme=\"dark\"]"));
+
+    // Invalid theme values are refused with 400 and set no cookie.
+    let (bad_status, bad_headers) = send(
+        &router,
+        post("/theme", Some(&cookie), vec![ORIGIN], "theme=neon"),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert!(bad_headers.get(header::SET_COOKIE).is_none());
+
+    // Valid switch sets __Host-theme and rejects external/protocol-relative return paths.
+    let (ok_status, ok_headers) = send(
+        &router,
+        post(
+            "/theme",
+            Some(&cookie),
+            vec![ORIGIN],
+            "theme=dark&next=https%3A%2F%2Fevil.invalid",
+        ),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::SEE_OTHER);
+    assert_eq!(ok_headers[header::LOCATION], "/menu");
+    let theme_cookie = ok_headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(theme_cookie.starts_with("__Host-theme=dark;"));
+    assert!(theme_cookie.contains("HttpOnly"));
+    assert!(theme_cookie.contains("SameSite=Strict"));
+
+    // Subsequent signed-in render applies data-theme="dark" and offers Light theme toggle.
+    let combined_cookie = format!("{cookie}; __Host-theme=dark");
+    let (page_status, page_html) =
+        body_text(&router, "/settings/region", Some(&combined_cookie)).await;
+    assert_eq!(page_status, StatusCode::OK);
+    assert!(page_html.contains(r#"data-theme="dark""#));
+    assert!(page_html.contains("Light theme"));
+
+    // Safe relative return path is honoured when switching back to light.
+    let (light_status, light_headers) = send(
+        &router,
+        post(
+            "/theme",
+            Some(&combined_cookie),
+            vec![ORIGIN],
+            "theme=light&next=%2Fsettings%2Fregion",
+        ),
+    )
+    .await;
+    assert_eq!(light_status, StatusCode::SEE_OTHER);
+    assert_eq!(light_headers[header::LOCATION], "/settings/region");
 }

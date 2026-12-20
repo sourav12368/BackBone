@@ -92,7 +92,12 @@ fn date(value: &str) -> &str {
     value.get(..10).unwrap_or(value)
 }
 
-fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView + use<> {
+fn document(
+    kit: &Kit,
+    overrides: &BrandOverride,
+    theme: Option<shell::Theme>,
+    page: Page,
+) -> impl IntoView + use<> {
     // A missing label renders blank in production, so it fails loudly in debug and test
     // builds, where `every_screen_renders_with_every_label_present` renders each page.
     let t = |key: &str| {
@@ -401,14 +406,31 @@ fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView +
             let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
             shell::menu_list(&menu,&active,kit).into_any()
         },
-        Page::Error(key)=>view!{
-            <p role="alert">{t(key)}</p>
-            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
-        }.into_any()
+        Page::Error(key) => {
+            let (back_href, back_label) = if enabled.is_some() {
+                ("/menu", t("back-to-menu"))
+            } else {
+                ("/sign-in", t("sign-in"))
+            };
+            view! {
+                {shell::error_state(t("unavailable"), t(key))}
+                <a class="link link-primary" href=back_href>{back_label}</a>
+            }
+            .into_any()
+        }
     };
     let menu = enabled.as_deref().map(|ids| shell::menu(kit, ids));
     let body = match menu {
-        Some(menu) => shell::frame(kit, &brand, has_logo, &menu, &active, title.clone(), content).into_any(),
+        Some(menu) => shell::frame(
+            kit,
+            (&brand, has_logo),
+            &menu,
+            &active,
+            theme,
+            title.clone(),
+            content,
+        )
+        .into_any(),
         None => view! {
             <main class="min-h-screen grid place-items-center p-4 sm:p-8">
                 <div class="card w-full max-w-4xl overflow-hidden shadow-xl bg-base-100 md:grid md:grid-cols-5">
@@ -438,7 +460,7 @@ fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView +
     };
     view! {
         <!DOCTYPE html>
-        <html lang="en-GB">
+        <html lang="en-GB" data-theme=theme.map(shell::Theme::as_str)>
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -451,18 +473,24 @@ fn document(kit: &Kit, overrides: &BrandOverride, page: Page) -> impl IntoView +
     }
 }
 
-async fn render_document(kit: Arc<Kit>, overrides: BrandOverride, page: Page) -> Response {
+async fn render_document(
+    kit: Arc<Kit>,
+    overrides: BrandOverride,
+    theme: Option<shell::Theme>,
+    page: Page,
+) -> Response {
     // Direct handlers bypass the executor setup in Leptos route registration.
     let _ = any_spawner::Executor::init_tokio();
-    leptos_axum::render_app_async(move || document(&kit, &overrides, page.clone()))(Request::new(
-        Body::empty(),
-    ))
+    leptos_axum::render_app_async(move || document(&kit, &overrides, theme, page.clone()))(
+        Request::new(Body::empty()),
+    )
     .await
 }
 
-async fn render_with_session(
+async fn render_themed(
     auth: Arc<Auth>,
     session_hash: Option<&[u8; 32]>,
+    theme: Option<shell::Theme>,
     page: Page,
     status: StatusCode,
 ) -> Response {
@@ -477,12 +505,21 @@ async fn render_with_session(
             BrandOverride::default(),
         ),
     };
-    let mut response = render_document(auth.kit.clone(), overrides, page).await;
+    let mut response = render_document(auth.kit.clone(), overrides, theme, page).await;
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
     response
+}
+
+async fn render_with_session(
+    auth: Arc<Auth>,
+    session_hash: Option<&[u8; 32]>,
+    page: Page,
+    status: StatusCode,
+) -> Response {
+    render_themed(auth, session_hash, None, page, status).await
 }
 
 async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
@@ -552,14 +589,16 @@ async fn session_menu(auth: &Arc<Auth>, hash: &[u8; 32]) -> Result<Vec<&'static 
 async fn signed_render(
     auth: Arc<Auth>,
     hash: &[u8; 32],
+    theme: Option<shell::Theme>,
     page: Page,
     status: StatusCode,
 ) -> Response {
     match session_menu(&auth, hash).await {
         Ok(enabled) => {
-            render_with_session(
+            render_themed(
                 auth,
                 Some(hash),
+                theme,
                 Page::Signed(enabled, Box::new(page)),
                 status,
             )
@@ -579,7 +618,14 @@ pub(super) async fn menu(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> R
         )
         .await;
     };
-    signed_render(auth, &hash, Page::Menu, StatusCode::OK).await
+    signed_render(
+        auth,
+        &hash,
+        theme_cookie(&headers),
+        Page::Menu,
+        StatusCode::OK,
+    )
+    .await
 }
 
 /// Landing page for an enabled plugin. Disabled, unknown or forbidden plugins get a plain
@@ -597,6 +643,7 @@ pub(super) async fn plugin_home(
         )
         .await;
     };
+    let theme = theme_cookie(&headers);
     // Check the session first, so an ended one never learns which plugins exist.
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
@@ -617,7 +664,7 @@ pub(super) async fn plugin_home(
     match result {
         Ok(key) => {
             let page = Page::Signed(enabled, Box::new(Page::Plugin(key)));
-            render_with_session(auth, Some(&hash), page, StatusCode::OK).await
+            render_themed(auth, Some(&hash), theme, page, StatusCode::OK).await
         }
         Err(error) => {
             let status = plugin_failure(error);
@@ -628,7 +675,14 @@ pub(super) async fn plugin_home(
             } else {
                 "access-denied"
             };
-            render(auth, Page::Error(key), status).await
+            render_themed(
+                auth,
+                Some(&hash),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error(key))),
+                status,
+            )
+            .await
         }
     }
 }
@@ -646,6 +700,7 @@ async fn settings_response(
         )
         .await;
     };
+    let theme = theme_cookie(&headers);
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &hash,
@@ -659,7 +714,16 @@ async fn settings_response(
     }
     .await;
     match result {
-        Ok(data) => signed_render(auth, &hash, Page::Region(data, saved), StatusCode::OK).await,
+        Ok(data) => {
+            signed_render(
+                auth,
+                &hash,
+                theme,
+                Page::Region(data, saved),
+                StatusCode::OK,
+            )
+            .await
+        }
         Err(error) => {
             let status = plugin_failure(error);
             let key = match status {
@@ -692,6 +756,7 @@ pub(super) async fn brand(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> 
         )
         .await;
     };
+    let theme = theme_cookie(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -703,19 +768,21 @@ pub(super) async fn brand(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> 
     match actions::brand::read(&ctx).await {
         Ok(overrides) => {
             let form = brand_form_from(&auth.kit, &overrides);
-            render_with_session(
+            render_themed(
                 auth,
                 Some(&hash),
+                theme,
                 Page::Signed(enabled, Box::new(Page::Brand(form, None))),
                 StatusCode::OK,
             )
             .await
         }
         Err(ActionError::Denied) => {
-            render_with_session(
+            render_themed(
                 auth,
                 Some(&hash),
-                Page::Error("access-denied"),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
                 StatusCode::FORBIDDEN,
             )
             .await
@@ -889,6 +956,7 @@ pub(super) async fn save_brand(
         )
         .await;
     };
+    let theme = theme_cookie(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -900,10 +968,11 @@ pub(super) async fn save_brand(
     let current = match actions::brand::read(&ctx).await {
         Ok(overrides) => overrides,
         Err(ActionError::Denied) => {
-            return render_with_session(
+            return render_themed(
                 auth,
                 Some(&hash),
-                Page::Error("access-denied"),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
                 StatusCode::FORBIDDEN,
             )
             .await;
@@ -920,9 +989,10 @@ pub(super) async fn save_brand(
     };
     let Ok(multipart) = multipart else {
         let form = brand_form_from(&auth.kit, &current);
-        return render_with_session(
+        return render_themed(
             auth,
             Some(&hash),
+            theme,
             Page::Signed(
                 enabled,
                 Box::new(Page::Brand(form, Some(("brand-invalid", true)))),
@@ -948,9 +1018,10 @@ pub(super) async fn save_brand(
                 accent_colour: accent_colour.unwrap_or(current_form.accent_colour),
                 has_logo: current_form.has_logo,
             };
-            return render_with_session(
+            return render_themed(
                 auth,
                 Some(&hash),
+                theme,
                 Page::Signed(
                     enabled,
                     Box::new(Page::Brand(form, Some((error_key, true)))),
@@ -967,9 +1038,10 @@ pub(super) async fn save_brand(
             accent_colour: submitted_colour,
             has_logo: current_form.has_logo,
         };
-        return render_with_session(
+        return render_themed(
             auth,
             Some(&hash),
+            theme,
             Page::Signed(
                 enabled,
                 Box::new(Page::Brand(form, Some((error_key, true)))),
@@ -983,9 +1055,10 @@ pub(super) async fn save_brand(
         Ok(()) => match actions::brand::read(&ctx).await {
             Ok(updated) => {
                 let form = brand_form_from(&auth.kit, &updated);
-                render_with_session(
+                render_themed(
                     auth,
                     Some(&hash),
+                    theme,
                     Page::Signed(
                         enabled,
                         Box::new(Page::Brand(form, Some(("brand-saved", false)))),
@@ -1010,9 +1083,10 @@ pub(super) async fn save_brand(
                 accent_colour: submitted_colour,
                 has_logo: current_form.has_logo,
             };
-            render_with_session(
+            render_themed(
                 auth,
                 Some(&hash),
+                theme,
                 Page::Signed(
                     enabled,
                     Box::new(Page::Brand(form, Some(("brand-invalid", true)))),
@@ -1022,10 +1096,11 @@ pub(super) async fn save_brand(
             .await
         }
         Err(ActionError::Denied) => {
-            render_with_session(
+            render_themed(
                 auth,
                 Some(&hash),
-                Page::Error("access-denied"),
+                theme,
+                Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
                 StatusCode::FORBIDDEN,
             )
             .await
@@ -1062,6 +1137,7 @@ pub(super) struct EraseForm {
 
 struct PeopleContext {
     hash: [u8; 32],
+    theme: Option<shell::Theme>,
     enabled: Vec<&'static str>,
     actor: Uuid,
     rows: Vec<PersonRow>,
@@ -1076,6 +1152,7 @@ async fn people_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<PeopleC
         )
         .await);
     };
+    let theme = theme_cookie(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -1087,14 +1164,16 @@ async fn people_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<PeopleC
     match people::list_for_admin(&ctx).await {
         Ok((actor, rows)) => Ok(PeopleContext {
             hash,
+            theme,
             enabled,
             actor,
             rows,
         }),
-        Err(ActionError::Denied) => Err(render_with_session(
+        Err(ActionError::Denied) => Err(render_themed(
             auth.clone(),
             Some(&hash),
-            Page::Error("access-denied"),
+            theme,
+            Page::Signed(enabled, Box::new(Page::Error("access-denied"))),
             StatusCode::FORBIDDEN,
         )
         .await),
@@ -1115,9 +1194,10 @@ async fn render_people(
     notice: Option<(&'static str, bool)>,
     status: StatusCode,
 ) -> Response {
-    render_with_session(
+    render_themed(
         auth,
         Some(&state.hash),
+        state.theme,
         Page::Signed(
             state.enabled,
             Box::new(Page::People {
@@ -1508,12 +1588,15 @@ async fn consent_response(
         )
         .await;
     };
+    let theme = theme_cookie(&headers);
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &hash,
     };
     match actions::consent::list(&ctx).await {
-        Ok(records) => signed_render(auth, &hash, Page::Consent(records, message), status).await,
+        Ok(records) => {
+            signed_render(auth, &hash, theme, Page::Consent(records, message), status).await
+        }
         Err(error) => {
             let key = consent_key(&error);
             render(auth, Page::Error(key), consent_status(&error)).await
@@ -1686,6 +1769,7 @@ async fn consent_document_lists_records_and_offers_both_forms() {
     let response = render_document(
         Arc::new(kit),
         BrandOverride::default(),
+        None,
         Page::Consent(vec![record], None),
     )
     .await;
@@ -1710,8 +1794,13 @@ async fn consent_document_lists_records_and_offers_both_forms() {
 async fn login_document_renders() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
     let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
-    let response =
-        render_document(Arc::new(kit), BrandOverride::default(), Page::Login(None)).await;
+    let response = render_document(
+        Arc::new(kit),
+        BrandOverride::default(),
+        None,
+        Page::Login(None),
+    )
+    .await;
     let body = axum::body::to_bytes(response.into_body(), 100000)
         .await
         .unwrap();
@@ -1719,14 +1808,23 @@ async fn login_document_renders() {
 }
 
 #[cfg(test)]
-async fn body_of_with_override(page: Page, overrides: BrandOverride) -> String {
+async fn body_of_with_override_and_theme(
+    page: Page,
+    overrides: BrandOverride,
+    theme: Option<shell::Theme>,
+) -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
     let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
-    let response = render_document(Arc::new(kit), overrides, page).await;
+    let response = render_document(Arc::new(kit), overrides, theme, page).await;
     let body = axum::body::to_bytes(response.into_body(), 1_000_000)
         .await
         .unwrap();
     String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[cfg(test)]
+async fn body_of_with_override(page: Page, overrides: BrandOverride) -> String {
+    body_of_with_override_and_theme(page, overrides, None).await
 }
 
 #[cfg(test)]
@@ -1886,6 +1984,7 @@ async fn every_screen_renders_with_every_label_present() {
         },
         Page::Consent(Vec::new(), Some("consent-given-ok")),
         Page::Plugin("leads"),
+        Page::Error("page-missing"),
         Page::Menu,
     ] {
         pages.push(Page::Signed(enabled.clone(), Box::new(inner.clone())));
@@ -1919,6 +2018,27 @@ async fn every_screen_renders_with_every_label_present() {
     for page in pages {
         let body = body_of(page).await;
         assert!(body.contains("<html"), "page did not render");
+    }
+    for (theme, attr, next_label) in [
+        (
+            Some(shell::Theme::Light),
+            r#"data-theme="light""#,
+            "Dark theme",
+        ),
+        (
+            Some(shell::Theme::Dark),
+            r#"data-theme="dark""#,
+            "Light theme",
+        ),
+    ] {
+        let themed = body_of_with_override_and_theme(
+            Page::Signed(vec!["my_work"], Box::new(Page::Menu)),
+            BrandOverride::default(),
+            theme,
+        )
+        .await;
+        assert!(themed.contains(attr));
+        assert!(themed.contains(next_label));
     }
 }
 
