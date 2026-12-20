@@ -17,23 +17,31 @@ job=${1:-install}
 case $job in
     backup|drill)
         python3 credentials.py check "$cfg/keys"
-        args=(bash /ops/backup.sh drill)
+        args=(recovery bash /ops/backup.sh drill)
         if [[ $job == backup ]]; then
             args=(-v "$cfg/mounts/db:/run/db-pass:ro" -v "$PWD/start.sh:/start:ro"
                   -v "$data/brand:/client/brand:ro" -v "$data/files:/client/files:ro"
-                  sh /start backup)
+                  recovery sh /start backup)
         fi
         rc=0
         timeout 7200 docker compose --env-file /dev/null -f production.yml run --rm -T \
-            --no-deps recovery "${args[@]}" >"$data/$job.tmp" 2>/dev/null || rc=$?
+            --no-deps "${args[@]}" >"$data/$job.tmp" 2>/dev/null || rc=$?
         mv "$data/$job.tmp" "$data/$job.json"
         exit "$rc" ;;
-    install) ;;
+    install)
+        # After the first release switch the slot manager owns both images.
+        exec 8>/run/lock/private-release
+        flock -n 8
+        if [[ -e $data/active ]]; then
+            echo 'Use update.sh for this upgraded install.' >&2
+            exit 1
+        fi ;;
     *) exit 2 ;;
 esac
 
 [[ -t 0 && -t 1 && $DOMAIN =~ ^[a-z0-9][a-z0-9.-]+$ && $BRAND_KIT =~ ^[a-z0-9_-]+$ ]]
 [[ -s $data/brand/vendor.toml && -d $data/brand/$BRAND_KIT && -s $cfg/repository ]]
+echo "Installer step preflight"
 docker info >/dev/null
 dc config -q
 systemctl is-active --quiet cron
@@ -51,6 +59,7 @@ if [[ -f $data/installed ]]; then
     cmp -s "$data/installed" "$cfg/site.conf"
     test -s "$data/pg/PG_VERSION"
 fi
+echo "Installer step credentials"
 if [[ -e $data/pg/PG_VERSION || -e $cfg/keys ]]; then
     python3 credentials.py check "$cfg/keys"
 else
@@ -74,12 +83,16 @@ mount_key "$cfg/keys/FIELD_KEY" 65532 field
 mount_key "$cfg/repository" 999 repository
 install -d -o 999 -g 999 -m 0700 "$data/pg"
 [[ -d $data/files ]] || install -d -o 999 -g 999 -m 0700 "$data/files"
+echo "Installer step database"
 dc up -d --wait db
 if [[ ! -f $data/installed ]]; then
+    echo "Installer step migrate"
     dc run --rm -T --no-deps setup migrate
+    echo "Installer step grants"
     dc run --rm -T --no-deps -v "$PWD/start.sh:/start:ro" -v "$PWD/init-app.sh:/grants:ro" \
         -v "$cfg/mounts/grant:/run/grant:ro" db sh /start grants >/dev/null
 fi
+echo "Installer step enrolment"
 count=$(dc exec -T db psql -XAt -U postgres -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM company')
 case $count in
     0) test ! -f "$data/installed"
@@ -93,6 +106,7 @@ owner=$(dc exec -T db psql -XAt -U postgres -v ON_ERROR_STOP=1 -c "
     JOIN totp t ON t.person_id=p.id WHERE r.superadmin AND p.status='active')")
 test "$owner" = t
 dc run --rm --no-deps -T --entrypoint backbone blue brand check
+echo "Installer step https"
 dc up -d blue edge
 for path in healthz readyz; do
     code=$(curl --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 -fsS \
