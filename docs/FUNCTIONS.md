@@ -79,7 +79,7 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `projects.project_save` | `projects.edit` | Create or edit project | `project.created` |
+| `projects.project_save` | `projects.edit` | Create or edit a project with dates and members. The caller owns a new project. Every member and the project owner must be inside the caller's scope (own, team, all). Members replace the old list | `project.created`, `project.updated` |
 | `projects.task_save` | `projects.edit` | Create or edit task, assign, due date | `task.created` |
 | `projects.time_log` | assignee | Log time on a task | `time.logged` |
 

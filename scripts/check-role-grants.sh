@@ -184,6 +184,26 @@ verify_role_deny_grants() {
     test "$privs" = "t|f|f|t|t|t|t|f|f|t|t|t|f|f|f"
 }
 
+verify_projects_grants() {
+    local project_id="00000000-0000-4000-8000-000000000031" member_id="00000000-0000-4000-8000-000000000032"
+    run_app_sql "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on)
+                 VALUES ('$project_id', '$person_id', '$company_id', '$person_id', 'Spring launch', '2027-01-04');" >/dev/null
+    run_app_sql "INSERT INTO projects_member (id, created_by, project_id, person_id)
+                 VALUES ('$member_id', '$person_id', '$project_id', '$person_id');" >/dev/null
+    run_app_sql "UPDATE projects_project SET name = 'Spring launch 2', ends_on = '2027-03-31', updated_at = now()
+                 WHERE id = '$project_id';" >/dev/null
+    test "$(run_app_sql "SELECT p.name FROM projects_project p WHERE p.id = '$project_id' FOR UPDATE OF p;")" = "Spring launch 2"
+    run_app_sql "DELETE FROM projects_member WHERE project_id = '$project_id';" >/dev/null
+    expect_app_denied "project DELETE" "DELETE FROM projects_project WHERE id = '$project_id';"
+    expect_app_denied "project TRUNCATE" "TRUNCATE projects_project;"
+    expect_app_denied "project UPDATE owner" "UPDATE projects_project SET owner_id = owner_id WHERE id = '$project_id';"
+    expect_app_denied "project INSERT created_at" \
+        "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, created_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'x', now());"
+    expect_app_denied "member UPDATE" "UPDATE projects_member SET person_id = person_id;"
+    expect_app_denied "member TRUNCATE" "TRUNCATE projects_member;"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
+}
+
 verify_duty_grants() {
     local person_id_app=$person_id duty_id="00000000-0000-4000-8000-000000000021"
     run_app_sql "INSERT INTO my_work_duty (id, created_by, assignee_id, title, cadence, starts_on)
@@ -208,6 +228,10 @@ apply_plugin_migrations() {
 # Fresh install, before any plugin tables exist: the grants must still apply.
 run_init_app
 verify_role_deny_grants
+# The projects migrations arrive with a later run (install order or an update).
+apply_plugin_migrations projects
+run_init_app
+verify_projects_grants
 # The my_work migrations arrive with a later run (install order or an update).
 apply_plugin_migrations my_work
 run_init_app
@@ -217,10 +241,12 @@ verify_duty_grants
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
+GRANT ALL ON projects_project, projects_member TO app;
 GRANT ALL ON my_work_duty TO app;
 SQL
 run_init_app
 verify_role_deny_grants
 verify_duty_grants
+verify_projects_grants
 
-echo "Verified least-privilege role_deny and my_work duty grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty and projects grants on fresh install and upgrade."

@@ -305,8 +305,10 @@ name = "backbone-plugin-projects"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "serde",
  "sqlx",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

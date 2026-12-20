@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM projects_member WHERE project_id=$1 AND person_id <> ALL($2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a1cbdb886c1834dfd5d7e0b61fc9ccc5a5f1cf76665aacd35a90485e8e93bd27"
+}
