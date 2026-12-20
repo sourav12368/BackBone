@@ -1,14 +1,16 @@
 use axum::{
     Form, Json, Router,
+    body::Bytes,
     extract::Path,
-    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::FormRejection},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, State, rejection::FormRejection},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
     routing::post,
 };
 use backbone_core::{
-    actions::{self, ActionError, Ctx, breach, plugins, processing, sessions},
+    actions::{self, ActionError, Ctx, brand, breach, plugins, processing, sessions},
+    brand::BrandOverride,
     db::PgPool,
 };
 use hmac::{Hmac, Mac};
@@ -108,7 +110,7 @@ pub(crate) fn build(
             window: VecDeque::new(),
         })
     };
-    Ok(Router::new()
+    let regular = Router::new()
         .route("/api/plugins", get(menu).post(toggle))
         .route("/api/plugins/{id}", get(plugin))
         .route("/", get(screens::login))
@@ -136,18 +138,72 @@ pub(crate) fn build(
         .route("/gdpr/breach-register.csv", get(download_breach_register))
         .route("/menu", get(screens::menu))
         .route("/app/{id}", get(screens::plugin_home))
+        .route("/assets/theme.css", get(theme_css))
+        .route("/assets/logo.png", get(logo_png))
         .route("/sign-out", post(sign_out))
-        .layer(DefaultBodyLimit::max(8192))
-        .with_state(Arc::new(Auth {
-            kit,
-            pool,
-            origin,
-            key,
-            limit: limit(),
-            requests: limit(),
-            confirmations: limit(),
-            exports: limit(),
-        })))
+        .layer(DefaultBodyLimit::max(8192));
+    let brand_routes = Router::new()
+        .route(
+            "/admin/brand",
+            get(screens::brand).post(screens::save_brand),
+        )
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
+    Ok(regular.merge(brand_routes).with_state(Arc::new(Auth {
+        kit,
+        pool,
+        origin,
+        key,
+        limit: limit(),
+        requests: limit(),
+        confirmations: limit(),
+        exports: limit(),
+    })))
+}
+
+async fn effective_brand(auth: &Auth, headers: &HeaderMap) -> Result<BrandOverride, StatusCode> {
+    let hash = session_hash(headers).ok();
+    brand::effective(&auth.pool, hash.as_ref())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn theme_css(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let overrides = effective_brand(&auth, &headers).await?;
+    let css = auth
+        .kit
+        .theme_css(overrides.accent_colour.as_deref())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Bytes::from(css),
+    )
+        .into_response())
+}
+
+async fn logo_png(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let overrides = effective_brand(&auth, &headers).await?;
+    let Some(bytes) = auth.kit.effective_logo(Some(&overrides)) else {
+        return Ok((StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response());
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Bytes::copy_from_slice(bytes),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

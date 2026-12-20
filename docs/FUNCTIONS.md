@@ -54,7 +54,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | `core.view_as` | `admin.roles` (All) | Implemented in core. Read-only preview of a person's effective plugins and capability levels, computed from stored rows with the same rule the server applies. Never signs in as them or runs any action as them; erased people are not found | `person.viewed_as` |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
 | `core.plugin_role_set` | `superadmin` | Restricts or restores one plugin for one role (a `<plugin>.view` deny). Refuses owner roles; reports dependent plugins unless acknowledged | `plugin.role_changed` |
-| `core.brand_update` | `superadmin` | Changes run-time brand overrides | `brand.changed` |
+| `core.brand_update` | `superadmin` | Implemented in core. Updates company display name, contrast-checked accent colour and optional PNG logo in `brand_override` | `brand.changed` |
 
 ## my_work
 

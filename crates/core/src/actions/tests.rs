@@ -3733,3 +3733,321 @@ async fn view_as_capabilities_match_real_access(pool: PgPool) {
     assert_eq!(preview_level(&unset, "leads.view"), Off);
     assert!(!preview_available(&unset, "leads"));
 }
+
+fn brand_test_png(width: u32, height: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, width, height);
+    encoder
+        .add_text_chunk("Comment".into(), "untrusted metadata".into())
+        .unwrap();
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&vec![0; (width * height) as usize])
+        .unwrap();
+    writer.finish().unwrap();
+    data
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn brand_update_validates_persists_isolates_and_audits(pool: PgPool) {
+    use brand::{BrandUpdate, LogoUpdate, Update, effective, read};
+    let owner = fixture(&pool).await;
+    // Give the non-owner staff person admin.settings + admin.roles, but NOT superadmin.
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,c,'all'
+         FROM role, unnest(ARRAY['admin.settings','admin.roles']) c;
+         INSERT INTO person_role (id,created_by,person_id,role_id)
+         SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000002', id FROM role;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let non_owner = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let valid_input = BrandUpdate {
+        display_name: "  Northwind Ltd  ".to_owned(),
+        accent_colour: "#1D4ED8".to_owned(),
+        logo: LogoUpdate::Replace(brand_test_png(16, 16)),
+    };
+
+    // Non-owner is refused even with admin.settings and admin.roles.
+    assert_eq!(read(&non_owner).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<Update>(&non_owner, valid_input.clone()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Promote ACTOR's role only after checking non-owner refusal: make a dedicated SuperAdmin role for ACTOR.
+    let super_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(read(&non_owner).await, Err(ActionError::Denied));
+
+    // Invalid updates never partially apply or write audit/event rows.
+    let invalid_cases = [
+        BrandUpdate {
+            display_name: "Bad\nName".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(8, 8)),
+        },
+        BrandUpdate {
+            display_name: "e\u{301}".repeat(41),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#767676".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(8, 8)),
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(2049, 1)),
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(1, 513)),
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(b"not a png".to_vec()),
+        },
+    ];
+    for invalid in invalid_cases {
+        assert_eq!(
+            run::<Update>(&owner, invalid).await,
+            Err(ActionError::Invalid)
+        );
+    }
+    let counts_before: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM brand_override),
+                (SELECT count(*) FROM event WHERE kind='brand.changed'),
+                (SELECT count(*) FROM audit_entry WHERE action='core.brand_update')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts_before, (0, 0, 0));
+
+    // Valid save persists normalized fields, strips PNG metadata, emits event and one audit row.
+    run::<Update>(&owner, valid_input).await.unwrap();
+    let stored = read(&owner).await.unwrap();
+    assert_eq!(stored.display_name.as_deref(), Some("Northwind Ltd"));
+    assert_eq!(stored.accent_colour.as_deref(), Some("#1d4ed8"));
+    assert!(!stored.logo_removed);
+    let stored_png = stored.logo_png.as_ref().unwrap();
+    assert!(!stored_png.windows(4).any(|w| w == b"tEXt"));
+
+    let (row_id, events, audits): (Uuid, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT id FROM brand_override),
+                (SELECT count(*) FROM event WHERE kind='brand.changed' AND payload='{}'),
+                (SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.brand_update' AND before IS NULL AND after IS NULL)",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
+    let subject: Uuid =
+        sqlx::query_scalar("SELECT subject FROM audit_entry WHERE action='core.brand_update'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(subject, row_id);
+
+    // LogoUpdate::Keep preserves the stored logo when updating name and colour.
+    run::<Update>(
+        &owner,
+        BrandUpdate {
+            display_name: "Northwind Group".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    let kept = read(&owner).await.unwrap();
+    assert_eq!(kept.display_name.as_deref(), Some("Northwind Group"));
+    assert_eq!(kept.accent_colour.as_deref(), Some("#005b50"));
+    assert_eq!(kept.logo_png.as_deref(), Some(stored_png.as_slice()));
+    assert!(!kept.logo_removed);
+
+    // LogoUpdate::Remove clears logo_png and marks logo_removed = true.
+    run::<Update>(
+        &owner,
+        BrandUpdate {
+            display_name: "Northwind Group".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Remove,
+        },
+    )
+    .await
+    .unwrap();
+    let removed = read(&owner).await.unwrap();
+    assert!(removed.logo_png.is_none());
+    assert!(removed.logo_removed);
+
+    // Company isolation: a second company's owner cannot read or overwrite the first company's brand.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let other_owner = Uuid::now_v7();
+    let other_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Other Co','UTC','GBP',1,'GB');",
+    )
+    .bind(other_company)
+    .bind(other_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Other Owner','other-owner@example.invalid','active');",
+    )
+    .bind(other_owner)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id) VALUES (gen_random_uuid(),$1,$1,$2);",
+    )
+    .bind(other_owner)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour');",
+    )
+    .bind(other_owner)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_ctx = Ctx {
+        pool: &pool,
+        session_hash: &other_hash,
+    };
+    assert_eq!(
+        read(&other_ctx).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    run::<Update>(
+        &other_ctx,
+        BrandUpdate {
+            display_name: "Other Brand".to_owned(),
+            accent_colour: "#aa3c12".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(&owner).await.unwrap().display_name.as_deref(),
+        Some("Northwind Group")
+    );
+    assert_eq!(
+        effective(&pool, Some(&other_hash))
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Other Brand")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn brand_update_works_as_deployed_app_role(pool: PgPool) {
+    use brand::{BrandUpdate, LogoUpdate, Update, effective, read};
+    let _owner = fixture(&pool).await;
+    let super_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = deployed_app_pool(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    assert_eq!(
+        read(&ctx).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    run::<Update>(
+        &ctx,
+        BrandUpdate {
+            display_name: "Deployed Brand".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(10, 10)),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Update>(
+        &ctx,
+        BrandUpdate {
+            display_name: "Deployed Brand Two".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        effective(&app, Some(&[1; 32]))
+            .await
+            .unwrap()
+            .logo_png
+            .is_some()
+    );
+    run::<Update>(
+        &ctx,
+        BrandUpdate {
+            display_name: "Deployed Brand Two".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Remove,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        read(&ctx).await.unwrap().logo_removed,
+        "remove should persist as app role"
+    );
+    for forbidden in [
+        "DELETE FROM brand_override",
+        "TRUNCATE brand_override",
+        "UPDATE brand_override SET company_id = id",
+    ] {
+        assert!(
+            sqlx::raw_sql(forbidden).execute(&app).await.is_err(),
+            "{forbidden} must be denied for app role"
+        );
+    }
+}

@@ -7,7 +7,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "json", "multipart"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time", "fs"] }
 tower = { version = "0.5", features = ["util"] }
 backbone-web = { path = "crates/web" }
