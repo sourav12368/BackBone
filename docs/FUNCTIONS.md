@@ -55,6 +55,7 @@ The breach register can be downloaded by an All-scope `admin.settings` user at `
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
 | `core.plugin_role_set` | `superadmin` | Restricts or restores one plugin for one role (a `<plugin>.view` deny). Refuses owner roles; reports dependent plugins unless acknowledged | `plugin.role_changed` |
 | `core.brand_update` | `superadmin` | Implemented in core. Updates company display name, contrast-checked accent colour and optional PNG logo in `brand_override` | `brand.changed` |
+| `core.activity_list` (read) | `superadmin` | Bounded, keyset-paginated read of the caller company's audit references (`actor`, allow-listed `action` with `unknown` fallback, `subject`, UTC timestamp); never reads values, snapshots, names, free text or event payloads; no audit row | (none) |
 
 ## my_work
 
