@@ -35,16 +35,16 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.processing_activity_history` | `admin.settings` (All) | Lists append-only snapshots for one processing activity | read only |
 | `core.processing_activity_export` | `admin.settings` (All) | Exports the company processing register as CSV (at most 5,000 activities, otherwise `action.too_large`) and audits the download | read only |
 
-The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`. `GET /admin/gdpr` surfaces only the privacy tools each administrator is allowed to use (`admin.settings` All for processing CSV, breach CSV, impact assessment CSV and read-only retention rules; `admin.people` All for erasure in `/admin/people`; self-session `/gdpr/consent` for consent records).
+The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`. `GET /admin/gdpr` surfaces only the privacy tools each administrator is allowed to use (`admin.settings` All for processing CSV, breach CSV and PDF within the 5,000-row limit, impact assessment CSV and read-only retention rules; `admin.people` All for erasure in `/admin/people`; self-session `/gdpr/consent` for consent records).
 
 | Action | Needs | Does | Emits |
 | --- | --- | --- | --- |
 | `core.breach_record` | `admin.settings` (All) | Records a personal-data breach: awareness time, nature, categories and aggregate counts, role, notification decisions and follow-ups. Refuses individual identifiers | `breach.recorded` |
 | `core.breach_revise` | `admin.settings` (All) | Updates a breach record and appends a revision. The original awareness time stays; changing it also emits `breach.awareness_corrected` | `breach.revised` |
 | `core.breach_list` / `core.breach_history` | `admin.settings` (All) | Lists the company's incidents (with the 72-hour review time and late-entry flag) or one incident's revisions | read only |
-| `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV (at most 5,000 incidents, otherwise `action.too_large`) and audits the download | read only |
+| `core.breach_export` | `admin.settings` (All) | Exports the breach register as CSV or PDF (at most 5,000 incidents, otherwise `action.too_large`; PDFs render locally in memory with embedded fonts, bounded pages/bytes and no markup parser) and audits the download | read only |
 
-The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv`. Recording a breach never sends a notification; it only records whether the company decided to notify.
+The breach register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/breach-register.csv` and `GET /gdpr/breach-register.pdf`. Recording a breach never sends a notification; it only records whether the company decided to notify.
 
 | Action | Needs | Does | Emits |
 | --- | --- | --- | --- |
