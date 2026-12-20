@@ -20,3 +20,10 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Capability `projects.edit`. The caller must be a member of the project or have the project owner inside their scope, and the assignee inside their scope.
 - The assignee must be a member of the project, otherwise the input is refused. A task never moves to another project.
 - Events: `task.created` or `task.updated`, one audit entry per call.
+
+## `projects.checklist_add` and `projects.checklist_complete`
+
+- Table `projects_checklist_item` (migration `0003_checklist.sql`): title, and who ticked it off and when. An item is open when both are empty.
+- Capability `projects.edit`. The caller must be a member of the task's project or have its owner inside their scope. An unknown task or item is not found; anyone else is denied. Neither writes anything.
+- Ticking off or putting back an item records the caller and the time, or clears them.
+- Event `checklist.changed` with the task as subject; one audit entry per call.

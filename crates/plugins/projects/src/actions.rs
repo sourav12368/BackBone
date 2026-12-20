@@ -162,6 +162,7 @@ impl Action for Save {
     }
 }
 
+pub mod checklist;
 pub mod tasks;
 
 #[cfg(test)]

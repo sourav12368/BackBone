@@ -33,6 +33,37 @@ impl Validate for TaskInput {
     }
 }
 
+async fn is_member(project: Uuid, person: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS(SELECT 1 FROM projects_member
+           WHERE project_id=$1 AND person_id=$2) AS "e!""#,
+        project,
+        person
+    )
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Who may work on a project's tasks: its members, and anyone whose scope covers its owner.
+pub(super) async fn require_worker(
+    access: &Access,
+    project: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<(), ActionError> {
+    let owner = sqlx::query_scalar!(
+        "SELECT owner_id FROM projects_project WHERE id=$1 FOR SHARE",
+        project
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    if is_member(project, access.actor, tx).await? || access.covers(owner, tx).await? {
+        Ok(())
+    } else {
+        Err(ActionError::Denied)
+    }
+}
+
 pub struct TaskSave;
 
 impl Action for TaskSave {
@@ -48,13 +79,7 @@ impl Action for TaskSave {
         input: &TaskInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
-        let owner = sqlx::query_scalar!(
-            "SELECT owner_id FROM projects_project WHERE id=$1 FOR SHARE",
-            input.project
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ActionError::NotFound)?;
+        require_worker(access, input.project, tx).await?;
         if let Some(id) = input.id {
             let project = sqlx::query_scalar!(
                 "SELECT project_id FROM projects_task WHERE id=$1 FOR UPDATE",
@@ -67,21 +92,7 @@ impl Action for TaskSave {
                 return Err(ActionError::Invalid);
             }
         }
-        let member = |person: Uuid| async move {
-            sqlx::query_scalar!(
-                r#"SELECT EXISTS(SELECT 1 FROM projects_member
-                   WHERE project_id=$1 AND person_id=$2) AS "e!""#,
-                input.project,
-                person
-            )
-        };
-        // Project members and anyone whose scope covers the owner may change its tasks.
-        if !member(access.actor).await.fetch_one(&mut **tx).await?
-            && !access.covers(owner, tx).await?
-        {
-            return Err(ActionError::Denied);
-        }
-        if !member(input.assignee).await.fetch_one(&mut **tx).await? {
+        if !is_member(input.project, input.assignee, tx).await? {
             return Err(ActionError::Invalid);
         }
         if !access.covers(input.assignee, tx).await? {
