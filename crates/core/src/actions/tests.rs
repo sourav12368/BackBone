@@ -1529,6 +1529,373 @@ async fn concurrent_deactivation_has_one_winner(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn deactivation_protects_last_owner_and_allows_extra_owner(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    let invited_owner = Uuid::from_u128(3);
+    let second_owner = Uuid::from_u128(4);
+
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $2,company_id,$1,'Invited Owner','invited-owner@example.invalid','invited'
+         FROM person WHERE id=$1",
+    )
+    .bind(ACTOR)
+    .bind(invited_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(invited_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // An invited person with the owner role does not count as an active owner,
+    // so TARGET is still the last active owner and cannot be deactivated.
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Deactivate>(&ctx, TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
+
+    // Adding a second active owner allows deactivating TARGET, then protects the remaining one.
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $2,company_id,$1,'Second Owner','second-owner@example.invalid','active'
+         FROM person WHERE id=$1",
+    )
+    .bind(ACTOR)
+    .bind(second_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(second_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('04',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(second_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    run::<Deactivate>(&ctx, TARGET).await.unwrap();
+    let (target_status, target_sessions): (String, i64) = sqlx::query_as(
+        "SELECT status, (SELECT count(*) FROM session WHERE person_id=$1) FROM person WHERE id=$1",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((target_status.as_str(), target_sessions), ("inactive", 0));
+
+    let after_first = counts(&pool).await;
+    assert_eq!(
+        run::<Deactivate>(&ctx, second_owner).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, after_first);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn deactivation_isolates_companies_and_revokes_sessions_and_resets(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    let target_ctx = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    assert!(consent::list(&target_ctx).await.is_ok());
+
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company: Uuid = sqlx::query_scalar(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES (gen_random_uuid(),$1,'Other','UTC','GBP',1,'GB') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stranger = Uuid::from_u128(10);
+    let stranger_owner = Uuid::from_u128(11);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status) VALUES
+         ($1,$2,$3,'Stranger','stranger@example.invalid','active'),
+         ($4,$2,$3,'Stranger Owner','stranger-owner@example.invalid','active')",
+    )
+    .bind(stranger)
+    .bind(other_company)
+    .bind(ACTOR)
+    .bind(stranger_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(stranger_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('0a',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(stranger)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Another company's staff cannot be deactivated, and another company's active owner
+    // does not weaken this company's last-owner protection.
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Deactivate>(&ctx, stranger).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<Deactivate>(&ctx, TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<Deactivate>(&ctx, Uuid::now_v7()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
+
+    // An erased person is refused too.
+    let erased = Uuid::from_u128(12);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status,anonymized_at)
+         SELECT $1,company_id,$2,'Erased person','erased@example.invalid','inactive',now()
+         FROM person WHERE id=$2",
+    )
+    .bind(erased)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run::<Deactivate>(&ctx, erased).await,
+        Err(ActionError::Denied)
+    );
+
+    // Deactivate a non-owner with pending reset and active sessions; verify both are gone.
+    let staff = Uuid::from_u128(13);
+    let invited = Uuid::from_u128(14);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Staff','staff@example.invalid','active' FROM person WHERE id=$2",
+    )
+    .bind(staff)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Invited','invited@example.invalid','invited' FROM person WHERE id=$2",
+    )
+    .bind(invited)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('0d',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO password_reset (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+         VALUES (gen_random_uuid(),$1,$2,decode(repeat('11',32),'hex'),now()+interval '15 minutes',
+                 convert_to('cipher','UTF8'))",
+    )
+    .bind(ACTOR)
+    .bind(staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let staff_ctx = Ctx {
+        pool: &pool,
+        session_hash: &[0x0d; 32],
+    };
+    assert!(consent::list(&staff_ctx).await.is_ok());
+    run::<Deactivate>(&ctx, staff).await.unwrap();
+    assert_eq!(consent::list(&staff_ctx).await, Err(ActionError::Denied));
+    let resets_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM password_reset WHERE person_id=$1")
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(resets_left, 0);
+
+    run::<Deactivate>(&ctx, invited).await.unwrap();
+    let invited_status: String = sqlx::query_scalar("SELECT status FROM person WHERE id=$1")
+        .bind(invited)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(invited_status, "inactive");
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn deactivation_works_as_the_deployed_app_role(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO password_reset (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+         VALUES (gen_random_uuid(),$1,$2,decode(repeat('22',32),'hex'),now()+interval '15 minutes',
+                 convert_to('cipher','UTF8'))",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let target_ctx = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<Deactivate>(&ctx, ACTOR).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<Deactivate>(&target_ctx, ACTOR).await,
+        Err(ActionError::Denied)
+    );
+
+    run::<Deactivate>(&ctx, TARGET).await.unwrap();
+    assert_eq!(consent::list(&target_ctx).await, Err(ActionError::Denied));
+    let (status, sessions, resets, events, audits): (String, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT status,
+                (SELECT count(*) FROM session WHERE person_id=$1),
+                (SELECT count(*) FROM password_reset WHERE person_id=$1),
+                (SELECT count(*) FROM event WHERE kind='person.deactivated' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_deactivate' AND subject=$1)
+         FROM person WHERE id=$1",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (status.as_str(), sessions, resets, events, audits),
+        ("inactive", 0, 0, 1, 1)
+    );
+
+    // Sole active owner remains protected under the deployed app role too.
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_admin = Uuid::from_u128(20);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Admin','admin20@example.invalid','active' FROM person WHERE id=$2",
+    )
+    .bind(other_admin)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         SELECT gen_random_uuid(),$2,$1,id FROM role WHERE name='Manager'",
+    )
+    .bind(other_admin)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('14',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(other_admin)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin_ctx = Ctx {
+        pool: &app,
+        session_hash: &[0x14; 32],
+    };
+    assert_eq!(
+        run::<Deactivate>(&admin_ctx, ACTOR).await,
+        Err(ActionError::Denied)
+    );
+    assert!(
+        sqlx::query("UPDATE audit_entry SET action='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn reset_cleanup_removes_expired_and_inactive_but_preserves_active_queue(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let third = Uuid::from_u128(3);
