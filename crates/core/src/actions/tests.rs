@@ -2592,6 +2592,252 @@ async fn the_people_list_shows_roles_and_hides_erased_people(pool: PgPool) {
     assert!(rows.iter().all(|r| r.id != TARGET));
 }
 
+fn grid(cells: &[(&str, roles::Level)]) -> Vec<roles::Cell> {
+    cells
+        .iter()
+        .map(|(capability, level)| roles::Cell {
+            capability: (*capability).to_owned(),
+            level: *level,
+        })
+        .collect()
+}
+
+fn role_input(id: Option<Uuid>, name: &str, cells: &[(&str, roles::Level)]) -> roles::RoleInput {
+    roles::RoleInput {
+        id,
+        name: name.to_owned(),
+        grid: grid(cells),
+    }
+}
+
+async fn grant_roles(pool: &PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.roles','all' FROM role",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn add_owner_role(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name,superadmin)
+         SELECT gen_random_uuid(),created_by,'Owner',true FROM company RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_role_card_is_saved_listed_and_audited_once(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let all = [
+        ("leads.view", All),
+        ("leads.edit", Team),
+        ("payroll.view", Off),
+    ];
+    let id = run::<roles::Save>(&ctx, role_input(None, " Sales lead ", &all))
+        .await
+        .unwrap();
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='role.changed' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.role_save' AND subject=$1)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
+    let cards = roles::list(&ctx).await.unwrap();
+    let card = cards.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(card.name, "Sales lead");
+    assert_eq!(card.members, 0);
+    assert_eq!(card.grid, grid(&all));
+    // Editing replaces the whole grid and renames the card.
+    run::<roles::Save>(&ctx, role_input(Some(id), "Sales", &[("leads.view", Own)]))
+        .await
+        .unwrap();
+    let cards = roles::list(&ctx).await.unwrap();
+    let card = cards.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(card.name, "Sales");
+    assert_eq!(card.grid, grid(&[("leads.view", Own)]));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_saves_refuse_bad_input_conflicts_and_the_owner_role(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let owner = add_owner_role(&pool).await;
+    run::<roles::Save>(&ctx, role_input(None, "Sales", &[]))
+        .await
+        .unwrap();
+    let before = counts(&pool).await;
+    for bad in [
+        role_input(None, "  ", &[]),
+        role_input(None, &"x".repeat(61), &[]),
+        role_input(None, "A", &[("nope.view", All)]),
+        role_input(None, "A", &[("leads.view", All), ("leads.view", Off)]),
+    ] {
+        assert_eq!(
+            run::<roles::Save>(&ctx, bad).await,
+            Err(ActionError::Invalid)
+        );
+    }
+    assert_eq!(
+        run::<roles::Save>(&ctx, role_input(None, "sales", &[])).await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        run::<roles::Save>(&ctx, role_input(Some(Uuid::now_v7()), "Z", &[])).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Save>(&ctx, role_input(Some(owner), "Owner", &[])).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_changes_need_all_scope_roles_access(pool: PgPool) {
+    use roles::Level::*;
+    fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    assert_eq!(
+        run::<roles::Save>(&outsider, role_input(None, "Sales", &[("leads.view", All)])).await,
+        Err(ActionError::Denied)
+    );
+    assert!(matches!(
+        roles::list(&outsider).await,
+        Err(ActionError::Denied)
+    ));
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM role")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let give = roles::AssignInput {
+        person: TARGET,
+        role,
+        assigned: true,
+    };
+    assert_eq!(
+        run::<roles::Assign>(&outsider, give).await,
+        Err(ActionError::Denied)
+    );
+    let (made, held): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM role),(SELECT count(*) FROM person_role WHERE person_id=$1)",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((made, held), (1, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn effective_access_follows_role_assignment_and_grid_changes(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let invited = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    let people_admin = |level| role_input(None, "People admin", &[("admin.people", level)]);
+    let role = run::<roles::Save>(&ctx, people_admin(All)).await.unwrap();
+    // Fixture person TARGET has a live session, so it can show effective access.
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    let give = roles::AssignInput {
+        person: TARGET,
+        role,
+        assigned: true,
+    };
+    run::<roles::Assign>(&ctx, give).await.unwrap();
+    assert_eq!(
+        run::<roles::Assign>(&ctx, give).await,
+        Err(ActionError::Conflict)
+    );
+    assert!(people::list(&target).await.is_ok());
+    // A deliberate refusal in the grid removes access at once.
+    let mut refuse = people_admin(Off);
+    refuse.id = Some(role);
+    run::<roles::Save>(&ctx, refuse).await.unwrap();
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    let mut restore = people_admin(All);
+    restore.id = Some(role);
+    run::<roles::Save>(&ctx, restore).await.unwrap();
+    assert!(people::list(&target).await.is_ok());
+    // Taking the role away ends access; an invited person can hold a role too.
+    let take = roles::AssignInput {
+        assigned: false,
+        ..give
+    };
+    run::<roles::Assign>(&ctx, take).await.unwrap();
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    let invited_gets = roles::AssignInput {
+        person: invited,
+        role,
+        assigned: true,
+    };
+    run::<roles::Assign>(&ctx, invited_gets).await.unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.role_assign'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 3);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn the_owner_role_and_unknown_records_cannot_be_assigned(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let owner = add_owner_role(&pool).await;
+    let plain: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE NOT superadmin")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let assign = |person, role| roles::AssignInput {
+        person,
+        role,
+        assigned: true,
+    };
+    assert_eq!(
+        run::<roles::Assign>(&ctx, assign(TARGET, owner)).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Assign>(&ctx, assign(Uuid::now_v7(), plain)).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(&ctx, assign(TARGET, Uuid::now_v7())).await,
+        Err(ActionError::NotFound)
+    );
+}
+
 /// A pool whose every connection acts as the deployed `app` role, with the
 /// grants from `deploy/init-app.sh` applied to this test database.
 async fn as_app(pool: &PgPool) -> PgPool {
@@ -2701,4 +2947,72 @@ fn invite_validation_rejects_control_characters_before_any_query() {
         Err(ActionError::Invalid)
     );
     assert_eq!(invite("Asha", "a@example.invalid").validate(), Ok(()));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_work_as_the_deployed_app_role_and_are_audited(pool: PgPool) {
+    use roles::Level::*;
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let target = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let people_admin = |id, level| role_input(id, "People admin", &[("admin.people", level)]);
+    let role = run::<roles::Save>(&ctx, people_admin(None, All))
+        .await
+        .unwrap();
+    let give = roles::AssignInput {
+        person: TARGET,
+        role,
+        assigned: true,
+    };
+    run::<roles::Assign>(&ctx, give).await.unwrap();
+    assert!(people::list(&target).await.is_ok());
+    run::<roles::Save>(&ctx, people_admin(Some(role), Off))
+        .await
+        .unwrap();
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    run::<roles::Assign>(
+        &ctx,
+        roles::AssignInput {
+            assigned: false,
+            ..give
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(roles::list(&ctx).await.unwrap().len(), 2);
+    assert!(matches!(
+        roles::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    assert_eq!(
+        run::<roles::Save>(&target, people_admin(None, All)).await,
+        Err(ActionError::Denied)
+    );
+    let (audits, events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_entry WHERE action IN ('core.role_save','core.role_assign')),
+                (SELECT count(*) FROM event WHERE kind IN ('role.changed','person.role_changed'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, events), (4, 4));
+    // The app role can edit grids through actions but cannot rewrite what a grant says by hand.
+    assert!(
+        sqlx::query("UPDATE role_grant SET capability='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
 }

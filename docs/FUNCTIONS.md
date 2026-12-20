@@ -36,7 +36,9 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.processing_activity_export` | `admin.settings` (All) | Exports the company processing register as CSV (at most 5,000 activities, otherwise `action.too_large`) and audits the download | read only |
 
 The company processing register can be downloaded by an All-scope `admin.settings` user at `GET /gdpr/processing-register.csv`.
-| `core.role_save` | `admin.roles` | Creates or edits a role card and its permission grid | `role.changed` |
+| `core.role_save` | `admin.roles` (All) | Implemented in core. Creates or edits a role card and replaces its whole grid. Each cell is `off` (a refusal), `own`, `team` or `all`; a capability left out is unset. Capabilities must exist in the core list or a plugin manifest; names are unique ignoring case; the owner role cannot be edited | `role.changed` |
+| `core.role_assign` | `admin.roles` (All) | Implemented in core. Gives a person a role or takes it away, including an invited person. The owner role and erased people are refused; a repeat is a conflict | `person.role_changed` |
+| `core.roles_list` (read) | `admin.roles` (All) | Role cards with member counts and grids, owner role first; no audit row | (none) |
 | `core.view_as` | `admin.roles` | Read-only preview of the app as another person | (audit only) |
 | `core.plugin_toggle` | `superadmin` | POST `/api/plugins` changes one switch or reports blocking dependencies | `plugin.toggled` |
 | `core.brand_update` | `superadmin` | Changes run-time brand overrides | `brand.changed` |
