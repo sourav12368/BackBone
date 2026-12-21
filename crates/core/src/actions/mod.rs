@@ -101,6 +101,15 @@ pub enum Scope {
     All,
 }
 
+/// Current company-local calendar date and configured ISO week start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompanyDates {
+    /// Current calendar date (`YYYY-MM-DD`) in the company's timezone.
+    pub today: String,
+    /// Configured ISO week start (`1` = Monday .. `7` = Sunday).
+    pub week_start: u8,
+}
+
 pub struct Access {
     pub actor: Uuid,
     pub scope: Scope,
@@ -249,6 +258,35 @@ impl Access {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::Denied)
+    }
+
+    /// Resolve the current company-local calendar date and ISO week start inside
+    /// the caller's transaction, deriving the company from the verified authority.
+    pub async fn company_dates(&self, tx: &mut Tx<'_>) -> Result<CompanyDates, ActionError> {
+        let company_id = self.company_id(tx).await?;
+        let row = sqlx::query!(
+            r#"
+            SELECT to_char((now() AT TIME ZONE timezone)::date, 'YYYY-MM-DD') AS "today!",
+                   week_start
+            FROM company
+            WHERE id = $1
+            "#,
+            company_id
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        if crate::dates::parse(&row.today).is_none() {
+            return Err(ActionError::Invalid);
+        }
+        let week_start = u8::try_from(row.week_start)
+            .ok()
+            .filter(|&w| (1..=7).contains(&w))
+            .ok_or(ActionError::Invalid)?;
+        Ok(CompanyDates {
+            today: row.today,
+            week_start,
+        })
     }
 
     pub async fn covers(&self, owner: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
