@@ -2,6 +2,7 @@ use super::*;
 
 mod activity;
 mod breach_register;
+mod company_dates;
 mod deliveries;
 mod dpia_register;
 mod events;
