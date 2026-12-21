@@ -1728,6 +1728,1130 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
     );
 }
 
+#[sqlx::test(migrations = false)]
+async fn reconcile_page_applies_multiple_pages_completed_tasks_company_isolation_and_audits_under_app_grants(
+    pool: PgPool,
+) {
+    use backbone_core::actions::{EventPayload, TaskEventPayload, TaskReferenceV1};
+    use backbone_plugin_my_work::actions::reconcile::ReconcileOutcome;
+    use sqlx::{Row, types::Json};
+
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.view", "all").await;
+    grant(&pool, ALICE, "projects.view", "all").await;
+
+    sqlx::raw_sql(
+        r#"
+        DROP INDEX company_single_install;
+        INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+        VALUES ('00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Two', 'UTC', 'GBP', 1, 'GB');
+        INSERT INTO person (id, company_id, created_by, name, email, status)
+        VALUES ('00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Foreign', 'foreign@example.invalid', 'active');
+        INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+        VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-000000000021', decode(repeat('21', 32), 'hex'), now() + interval '1 hour');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant(&pool, FOREIGN, "my_work.view", "all").await;
+    grant(&pool, FOREIGN, "projects.view", "all").await;
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+    let app_foreign = ctx(&app, &FOREIGN_HASH);
+
+    // Invalid pagination bounds are refused without writes.
+    assert_eq!(
+        reconcile_page(
+            &app_alice,
+            ReconciliationQuery {
+                after: None,
+                limit: Some(0),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        reconcile_page(
+            &app_alice,
+            ReconciliationQuery {
+                after: None,
+                limit: Some(MAX_RECONCILIATION_LIMIT + 1),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+
+    // Empty company returns empty applied/conflicts and no cursor, with zero writes.
+    let empty = reconcile_page(&app_alice, ReconciliationQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        empty,
+        ReconcilePage {
+            applied: vec![],
+            conflicts: vec![],
+            next_after: None,
+        }
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let project_a1 = project_uuid(61);
+    let project_a2 = project_uuid(62);
+    let project_b = project_uuid(63);
+    create_project(
+        &pool,
+        project_a1,
+        COMPANY_A,
+        ALICE,
+        "Secret Alpha",
+        &[ALICE, BOB],
+    )
+    .await;
+    create_project(
+        &pool,
+        project_a2,
+        COMPANY_A,
+        OUTSIDER,
+        "Secret Beta",
+        &[OUTSIDER],
+    )
+    .await;
+    create_project(
+        &pool,
+        project_b,
+        COMPANY_B,
+        FOREIGN,
+        "Secret Gamma",
+        &[FOREIGN],
+    )
+    .await;
+
+    let t1 = task_uuid(601);
+    let t2 = task_uuid(602);
+    let t3 = task_uuid(603);
+    let t4 = task_uuid(604);
+    let t5 = task_uuid(605);
+    let t_b1 = task_uuid(651);
+
+    // Mark Outsider inactive: completed tasks for inactive same-company staff still reconcile as removals.
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for (id, project_id, assignee, due, status, rev) in [
+        (t1, project_a1, ALICE, "2027-09-01", "todo", 1),
+        (t2, project_a1, BOB, "2027-09-02", "doing", 2),
+        (t3, project_a1, ALICE, "2027-09-03", "done", 3),
+        (t4, project_a2, OUTSIDER, "2027-09-04", "done", 4),
+        (t5, project_a1, BOB, "2027-09-05", "todo", 1),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id,
+                created_by: ALICE,
+                assignee_id: assignee,
+                title: "Secret Task",
+                due_on: due,
+                status,
+                revision: rev,
+            },
+        )
+        .await;
+    }
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_b1,
+            project_id: project_b,
+            created_by: FOREIGN,
+            assignee_id: FOREIGN,
+            title: "Secret Foreign Task",
+            due_on: "2027-09-01",
+            status: "todo",
+            revision: 7,
+        },
+    )
+    .await;
+
+    // Pre-seed t3 as previously active at rev 1 so reconciliation transitions it to removed at rev 3.
+    insert_projection_active(&pool, COMPANY_A, t3, 1, ALICE, Some("2027-09-03")).await;
+
+    let page1 = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page1.applied,
+        vec![
+            ReconcileOutcome::Upserted {
+                task_id: t1,
+                revision: 1,
+            },
+            ReconcileOutcome::Upserted {
+                task_id: t2,
+                revision: 2,
+            },
+        ]
+    );
+    assert!(page1.conflicts.is_empty());
+    let cursor1 = page1.next_after.expect("page 1 cursor");
+    assert!(!format!("{cursor1:?}").contains(&t2.to_string()));
+
+    // Cross-company cursor is refused without writes.
+    assert_eq!(
+        reconcile_page(
+            &app_foreign,
+            ReconciliationQuery {
+                after: Some(cursor1),
+                limit: Some(2),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+
+    let page2 = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: Some(cursor1),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page2.applied,
+        vec![
+            ReconcileOutcome::Removed {
+                task_id: t3,
+                revision: 3,
+            },
+            ReconcileOutcome::Removed {
+                task_id: t4,
+                revision: 4,
+            },
+        ]
+    );
+    assert!(page2.conflicts.is_empty());
+    let cursor2 = page2.next_after.expect("page 2 cursor");
+
+    let page3 = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: Some(cursor2),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page3.applied,
+        vec![ReconcileOutcome::Upserted {
+            task_id: t5,
+            revision: 1,
+        }]
+    );
+    assert!(page3.conflicts.is_empty());
+    assert_eq!(page3.next_after, None);
+
+    // Company B projection remains untouched until Company B reconciles its own page.
+    let company_b_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection WHERE company_id = $1")
+            .bind(COMPANY_B)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(company_b_rows, 0);
+
+    let foreign_page = reconcile_page(&app_foreign, ReconciliationQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign_page,
+        ReconcilePage {
+            applied: vec![ReconcileOutcome::Upserted {
+                task_id: t_b1,
+                revision: 7,
+            }],
+            conflicts: vec![],
+            next_after: None,
+        }
+    );
+
+    // Verify projected rows: open tasks active, completed tasks removed with cleared assignee and due_on.
+    let rows = sqlx::query(
+        "SELECT company_id, task_id, revision, assignee_id, due_on::text AS due_on, removed_at IS NOT NULL AS is_removed
+         FROM my_work_task_projection
+         ORDER BY task_id ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 6);
+    type ProjectedRow = (Uuid, Uuid, i64, Option<Uuid>, Option<String>, bool);
+    let projected: Vec<ProjectedRow> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get("company_id"),
+                r.get("task_id"),
+                r.get("revision"),
+                r.get("assignee_id"),
+                r.get("due_on"),
+                r.get("is_removed"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        projected,
+        vec![
+            (
+                COMPANY_A,
+                t1,
+                1,
+                Some(ALICE),
+                Some("2027-09-01".into()),
+                false
+            ),
+            (
+                COMPANY_A,
+                t2,
+                2,
+                Some(BOB),
+                Some("2027-09-02".into()),
+                false
+            ),
+            (COMPANY_A, t3, 3, None, None, true),
+            (COMPANY_A, t4, 4, None, None, true),
+            (
+                COMPANY_A,
+                t5,
+                1,
+                Some(BOB),
+                Some("2027-09-05".into()),
+                false
+            ),
+            (
+                COMPANY_B,
+                t_b1,
+                7,
+                Some(FOREIGN),
+                Some("2027-09-01".into()),
+                false
+            ),
+        ]
+    );
+
+    // Personal and team My Work views reflect the reconciled projection under live visibility checks.
+    grant(&pool, ALICE, "my_work.team", "team").await;
+    let personal = personal_tasks(&app_alice, PersonalTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        personal.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t1]
+    );
+    let team = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        team.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t2, t5]
+    );
+
+    // Exactly one reference-only audit and one v1 task.reconciled event per applied revision.
+    type AuditRow = (Option<Uuid>, String, Uuid, Option<String>, Option<String>);
+    let audits: Vec<AuditRow> = sqlx::query_as(
+        "SELECT actor, action, subject, before::text, after::text FROM audit_entry ORDER BY id ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits,
+        vec![
+            (Some(ALICE), "my_work.task_reconcile".into(), t1, None, None),
+            (Some(ALICE), "my_work.task_reconcile".into(), t2, None, None),
+            (Some(ALICE), "my_work.task_reconcile".into(), t3, None, None),
+            (Some(ALICE), "my_work.task_reconcile".into(), t4, None, None),
+            (Some(ALICE), "my_work.task_reconcile".into(), t5, None, None),
+            (
+                Some(FOREIGN),
+                "my_work.task_reconcile".into(),
+                t_b1,
+                None,
+                None
+            ),
+        ]
+    );
+
+    let events: Vec<(Uuid, String, Uuid, Json<EventPayload>)> =
+        sqlx::query_as("SELECT company_id, kind, subject, payload FROM event ORDER BY id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        events,
+        vec![
+            (
+                COMPANY_A,
+                "task.reconciled".into(),
+                t1,
+                Json(EventPayload::Task(TaskEventPayload::V1(
+                    TaskReferenceV1::new(COMPANY_A, 1).unwrap()
+                ))),
+            ),
+            (
+                COMPANY_A,
+                "task.reconciled".into(),
+                t2,
+                Json(EventPayload::Task(TaskEventPayload::V1(
+                    TaskReferenceV1::new(COMPANY_A, 2).unwrap()
+                ))),
+            ),
+            (
+                COMPANY_A,
+                "task.reconciled".into(),
+                t3,
+                Json(EventPayload::Task(TaskEventPayload::V1(
+                    TaskReferenceV1::new(COMPANY_A, 3).unwrap()
+                ))),
+            ),
+            (
+                COMPANY_A,
+                "task.reconciled".into(),
+                t4,
+                Json(EventPayload::Task(TaskEventPayload::V1(
+                    TaskReferenceV1::new(COMPANY_A, 4).unwrap()
+                ))),
+            ),
+            (
+                COMPANY_A,
+                "task.reconciled".into(),
+                t5,
+                Json(EventPayload::Task(TaskEventPayload::V1(
+                    TaskReferenceV1::new(COMPANY_A, 1).unwrap()
+                ))),
+            ),
+            (
+                COMPANY_B,
+                "task.reconciled".into(),
+                t_b1,
+                Json(EventPayload::Task(TaskEventPayload::V1(
+                    TaskReferenceV1::new(COMPANY_B, 7).unwrap()
+                ))),
+            ),
+        ]
+    );
+
+    // Output never leaks task titles or names, and my_work listeners stay unactivated.
+    let rendered = format!("{page1:?} {page2:?} {page3:?} {foreign_page:?}");
+    for forbidden in [
+        "Secret", "Alpha", "Beta", "Gamma", "Alice", "Bob", "Foreign",
+    ] {
+        assert!(!rendered.contains(forbidden), "leaked {forbidden}");
+    }
+    assert!(
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn reconcile_page_stops_at_failed_row_and_replays_without_duplicate_effects_or_masking_conflicts(
+    pool: PgPool,
+) {
+    use backbone_plugin_my_work::actions::reconcile::ReconcileOutcome;
+
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.view", "all").await;
+    grant(&pool, ALICE, "projects.view", "all").await;
+
+    let project_a = project_uuid(64);
+    create_project(&pool, project_a, COMPANY_A, ALICE, "Replay", &[ALICE, BOB]).await;
+
+    let t1 = task_uuid(611);
+    let t2 = task_uuid(612);
+    let t3 = task_uuid(613);
+    let t4 = task_uuid(614);
+
+    for (id, assignee, due) in [
+        (t1, ALICE, "2027-10-01"),
+        (t2, BOB, "2027-10-02"),
+        (t3, ALICE, "2027-10-03"),
+        (t4, ALICE, "2027-10-04"),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id: project_a,
+                created_by: ALICE,
+                assignee_id: assignee,
+                title: "Replay Task",
+                due_on: due,
+                status: "todo",
+                revision: 1,
+            },
+        )
+        .await;
+    }
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+
+    // Fail t2 mid-page (open task assigned to inactive Bob); t1 commits, t3 must not be attempted.
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(BOB)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        reconcile_page(
+            &app_alice,
+            ReconciliationQuery {
+                after: None,
+                limit: Some(3),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+
+    let projected_after_fail: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT task_id, revision FROM my_work_task_projection ORDER BY task_id ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(projected_after_fail, vec![(t1, 1)]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Reactivate Bob and replay the exact same page: t1 reports a duplicate conflict with zero new effects;
+    // t2 and t3 apply once and advance the cursor to page 2.
+    sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+        .bind(BOB)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let replayed = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replayed.applied,
+        vec![
+            ReconcileOutcome::Upserted {
+                task_id: t2,
+                revision: 1,
+            },
+            ReconcileOutcome::Upserted {
+                task_id: t3,
+                revision: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        replayed.conflicts,
+        vec![ReconcileConflict {
+            task_id: t1,
+            revision: 1,
+        }]
+    );
+    let cursor1 = replayed.next_after.expect("page 1 cursor after replay");
+
+    // Advance t1 to revision 2 and replay page 1 again: t1 applies rev 2 once, t2 and t3 report conflicts.
+    sqlx::query("UPDATE projects_task SET revision = 2 WHERE id = $1")
+        .bind(t1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let advanced = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        advanced.applied,
+        vec![ReconcileOutcome::Upserted {
+            task_id: t1,
+            revision: 2,
+        }]
+    );
+    assert_eq!(
+        advanced.conflicts,
+        vec![
+            ReconcileConflict {
+                task_id: t2,
+                revision: 1,
+            },
+            ReconcileConflict {
+                task_id: t3,
+                revision: 1,
+            },
+        ]
+    );
+
+    // Full duplicate replay produces zero writes, audits, or events.
+    let duplicate = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(duplicate.applied.is_empty());
+    assert_eq!(
+        duplicate.conflicts,
+        vec![
+            ReconcileConflict {
+                task_id: t1,
+                revision: 2,
+            },
+            ReconcileConflict {
+                task_id: t2,
+                revision: 1,
+            },
+            ReconcileConflict {
+                task_id: t3,
+                revision: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry WHERE subject = $1")
+            .bind(t1)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        4
+    );
+
+    // Stale snapshot (projection at rev 5 while projects_task is at rev 2) reports conflict without downgrading
+    // projection or masking a later row failure on the same page.
+    sqlx::query(
+        "UPDATE my_work_task_projection SET revision = 5 WHERE company_id = $1 AND task_id = $2",
+    )
+    .bind(COMPANY_A)
+    .bind(t1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(BOB)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconcile_page(
+            &app_alice,
+            ReconciliationQuery {
+                after: None,
+                limit: Some(3),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    sqlx::query("UPDATE person SET status = 'active' WHERE id = $1")
+        .bind(BOB)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let stale_page = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(stale_page.applied.is_empty());
+    assert_eq!(
+        stale_page.conflicts,
+        vec![
+            ReconcileConflict {
+                task_id: t1,
+                revision: 2,
+            },
+            ReconcileConflict {
+                task_id: t2,
+                revision: 1,
+            },
+            ReconcileConflict {
+                task_id: t3,
+                revision: 1,
+            },
+        ]
+    );
+    let rev_t1: i64 = sqlx::query_scalar(
+        "SELECT revision FROM my_work_task_projection WHERE company_id = $1 AND task_id = $2",
+    )
+    .bind(COMPANY_A)
+    .bind(t1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rev_t1, 5);
+
+    // Page 2 completes cleanly from cursor1.
+    let page2 = reconcile_page(
+        &app_alice,
+        ReconciliationQuery {
+            after: Some(cursor1),
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page2,
+        ReconcilePage {
+            applied: vec![ReconcileOutcome::Upserted {
+                task_id: t4,
+                revision: 1,
+            }],
+            conflicts: vec![],
+            next_after: None,
+        }
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        5
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn reconcile_page_enforces_all_grants_and_revocation_mid_page_and_between_pages_without_masking(
+    pool: PgPool,
+) {
+    use backbone_plugin_my_work::actions::reconcile::ReconcileOutcome;
+
+    fixture(&pool).await;
+
+    let project_a = project_uuid(65);
+    create_project(
+        &pool,
+        project_a,
+        COMPANY_A,
+        ALICE,
+        "Role Reconcile",
+        &[ALICE, BOB],
+    )
+    .await;
+    let t1 = task_uuid(621);
+    let t2 = task_uuid(622);
+    let t3 = task_uuid(623);
+    let t4 = task_uuid(624);
+    for (id, due) in [
+        (t1, "2027-11-01"),
+        (t2, "2027-11-02"),
+        (t3, "2027-11-03"),
+        (t4, "2027-11-04"),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id: project_a,
+                created_by: ALICE,
+                assignee_id: ALICE,
+                title: "Secret Role Reconcile",
+                due_on: due,
+                status: "todo",
+                revision: 1,
+            },
+        )
+        .await;
+    }
+
+    let role_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO role (id, created_by, name) VALUES ($1, $2, 'Reconciler')")
+        .bind(role_id)
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id, created_by, role_id, capability, scope) VALUES
+         (gen_random_uuid(), $1, $2, 'my_work.view', 'all'),
+         (gen_random_uuid(), $1, $2, 'projects.view', 'all')",
+    )
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES (gen_random_uuid(), $1, $2, $3)",
+    )
+    .bind(ALICE)
+    .bind(BOB)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let app_bob = ctx(&app, &BOB_HASH);
+    let app_outsider = ctx(&app, &OUTSIDER_HASH);
+
+    // Mid-page role revocation: t1 applies, trigger revokes Bob's role, t2 is Denied, t3 is untouched.
+    sqlx::raw_sql(
+        r#"
+        CREATE OR REPLACE FUNCTION test_revoke_bob_role_once() RETURNS TRIGGER AS $$
+        BEGIN
+            IF NEW.actor = '00000000-0000-0000-0000-000000000012'::uuid
+               AND NEW.action = 'my_work.task_reconcile' THEN
+                DELETE FROM person_role
+                WHERE person_id = '00000000-0000-0000-0000-000000000012'::uuid;
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql SECURITY DEFINER;
+        CREATE TRIGGER trg_test_revoke_bob_role_once
+        AFTER INSERT ON audit_entry
+        FOR EACH ROW EXECUTE FUNCTION test_revoke_bob_role_once();
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        reconcile_page(
+            &app_bob,
+            ReconciliationQuery {
+                after: None,
+                limit: Some(3),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    let projected_mid: Vec<Uuid> =
+        sqlx::query_scalar("SELECT task_id FROM my_work_task_projection ORDER BY task_id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(projected_mid, vec![t1]);
+
+    // Restore Bob's role while keeping the trigger: on replay, t1 hits Conflict (does NOT trigger audit insert),
+    // t2 applies and triggers revocation, and t3 is Denied — t1's Conflict never masks t3's Denied!
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES (gen_random_uuid(), $1, $2, $3)",
+    )
+    .bind(ALICE)
+    .bind(BOB)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        reconcile_page(
+            &app_bob,
+            ReconciliationQuery {
+                after: None,
+                limit: Some(3),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    let projected_mid_2: Vec<Uuid> =
+        sqlx::query_scalar("SELECT task_id FROM my_work_task_projection ORDER BY task_id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(projected_mid_2, vec![t1, t2]);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER trg_test_revoke_bob_role_once ON audit_entry;
+         DROP FUNCTION test_revoke_bob_role_once();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Restore Bob's role and complete page 1; t1 and t2 are conflicts, t3 applies once.
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES (gen_random_uuid(), $1, $2, $3)",
+    )
+    .bind(ALICE)
+    .bind(BOB)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let page1 = reconcile_page(
+        &app_bob,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page1.applied,
+        vec![ReconcileOutcome::Upserted {
+            task_id: t3,
+            revision: 1,
+        }]
+    );
+    assert_eq!(
+        page1.conflicts,
+        vec![
+            ReconcileConflict {
+                task_id: t1,
+                revision: 1,
+            },
+            ReconcileConflict {
+                task_id: t2,
+                revision: 1,
+            },
+        ]
+    );
+    let cursor1 = page1.next_after.expect("cursor to page 2");
+
+    let audits_before_refusals: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audits_before_refusals, 3);
+
+    // Downgrading either capability to own or team, adding role_deny, revoking a grant, or disabling a plugin
+    // refuses page 2 (and refuses replaying page 1 even though page 1 has only conflicts) with zero writes.
+    for capability in ["my_work.view", "projects.view"] {
+        for scope in ["own", "team"] {
+            sqlx::query("UPDATE role_grant SET scope = $1 WHERE role_id = $2 AND capability = $3")
+                .bind(scope)
+                .bind(role_id)
+                .bind(capability)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                reconcile_page(
+                    &app_bob,
+                    ReconciliationQuery {
+                        after: Some(cursor1),
+                        limit: Some(3),
+                    },
+                )
+                .await,
+                Err(ActionError::Denied)
+            );
+            assert_eq!(
+                reconcile_page(
+                    &app_bob,
+                    ReconciliationQuery {
+                        after: None,
+                        limit: Some(3),
+                    },
+                )
+                .await,
+                Err(ActionError::Denied)
+            );
+        }
+        sqlx::query("UPDATE role_grant SET scope = 'all' WHERE role_id = $1 AND capability = $2")
+            .bind(role_id)
+            .bind(capability)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+             VALUES (gen_random_uuid(), $1, $2, $3, 'owner_switch')",
+        )
+        .bind(ALICE)
+        .bind(role_id)
+        .bind(capability)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reconcile_page(
+                &app_bob,
+                ReconciliationQuery {
+                    after: Some(cursor1),
+                    limit: Some(3),
+                },
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+        sqlx::query("DELETE FROM role_deny WHERE role_id = $1 AND capability = $2")
+            .bind(role_id)
+            .bind(capability)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    for plugin in ["my_work", "projects"] {
+        sqlx::query("UPDATE plugin_state SET enabled = false WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reconcile_page(
+                &app_bob,
+                ReconciliationQuery {
+                    after: Some(cursor1),
+                    limit: Some(3),
+                },
+            )
+            .await,
+            Err(ActionError::PluginDisabled)
+        );
+        sqlx::query("UPDATE plugin_state SET enabled = true WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Ungranted caller, unknown session, inactive caller, and erased caller are denied.
+    assert_eq!(
+        reconcile_page(&app_outsider, ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    let unknown_hash = [0x99; 32];
+    assert_eq!(
+        reconcile_page(&ctx(&app, &unknown_hash), ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, OUTSIDER, "my_work.view", "all").await;
+    grant(&pool, OUTSIDER, "projects.view", "all").await;
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconcile_page(&app_outsider, ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person SET anonymized_at = now() WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconcile_page(&app_outsider, ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        audits_before_refusals
+    );
+
+    // Restored grants complete page 2 cleanly.
+    let page2 = reconcile_page(
+        &app_bob,
+        ReconciliationQuery {
+            after: Some(cursor1),
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page2,
+        ReconcilePage {
+            applied: vec![ReconcileOutcome::Upserted {
+                task_id: t4,
+                revision: 1,
+            }],
+            conflicts: vec![],
+            next_after: None,
+        }
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        4
+    );
+}
+
 #[test]
 fn group_visible_personal_tasks_handles_exact_calendar_week_month_and_leap_boundaries() {
     fn reference(id: u128, due_on: &str, status: Column) -> TaskReference {

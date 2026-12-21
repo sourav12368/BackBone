@@ -1,10 +1,10 @@
-//! App-level composition for personal and team My Work tasks and reconciliation reads (ADR 0031).
+//! App-level composition for personal and team My Work tasks and reconciliation (ADR 0031).
 //!
 //! Intersects bounded `my_work` candidate pagination with live `projects`
-//! visibility checks (and `Access::managed_staff` for team reads) and maps
-//! bounded `projects` reconciliation pages to `my_work` [`TaskSnapshot`] values
-//! without adding plugin-to-plugin dependencies, direct SQL queries, database
-//! writes, or screen activation.
+//! visibility checks (and `Access::managed_staff` for team reads), maps bounded
+//! `projects` reconciliation pages to `my_work` [`TaskSnapshot`] values, and
+//! reconciles bounded legacy pages through [`ReconcileTask`] without adding
+//! plugin-to-plugin dependencies, direct SQL queries, or screen activation.
 
 use backbone_core::{
     actions::{
@@ -13,10 +13,12 @@ use backbone_core::{
         deliveries::{
             ConsumerLease, LeasedEventReference, authorize_consumer_read, read_leased_payload,
         },
+        run,
     },
     db::PgPool,
 };
 use backbone_plugin_my_work::{
+    actions::reconcile::{ReconcileInput, ReconcileOutcome, ReconcileTask},
     occurrences::LocalDate,
     projection::{
         CurrentTaskState, ProjectionState, ProjectionUpdate, RejectionReason, TaskInvalidation,
@@ -613,6 +615,62 @@ pub async fn reconciliation_tasks(
     Ok(ReconciliationPage {
         items,
         next_after: page.next_after.map(|inner| ReconciliationCursor { inner }),
+    })
+}
+
+/// Reference-only record of a task snapshot skipped during page reconciliation
+/// because `my_work_task_projection` already holds the same or a newer
+/// revision (`ActionError::Conflict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileConflict {
+    pub task_id: Uuid,
+    pub revision: i64,
+}
+
+/// Outcome of reconciling one bounded legacy task page through
+/// [`ReconcileTask`].
+///
+/// Reports applied outcomes and stale/duplicate conflicts separately, and
+/// returns `next_after` only after every item on the page completes without a
+/// non-conflict failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcilePage {
+    pub applied: Vec<ReconcileOutcome>,
+    pub conflicts: Vec<ReconcileConflict>,
+    pub next_after: Option<ReconciliationCursor>,
+}
+
+/// Reconcile one bounded page of current company task snapshots from
+/// [`reconciliation_tasks`] through the server-only [`ReconcileTask`] action.
+///
+/// Accepts only the authenticated context and opaque pagination controls,
+/// rechecks both `all`-scope grants via [`reconciliation_tasks`] and per row
+/// through `core::actions::run`, stops immediately without advancing past any
+/// non-conflict failure, and reports stale or duplicate conflicts separately
+/// without masking access or storage failures.
+pub async fn reconcile_page(
+    ctx: &Ctx<'_>,
+    query: ReconciliationQuery,
+) -> Result<ReconcilePage, ActionError> {
+    let page = reconciliation_tasks(ctx, query).await?;
+    let mut applied = Vec::with_capacity(page.items.len());
+    let mut conflicts = Vec::new();
+
+    for snap in page.items {
+        match run::<ReconcileTask>(ctx, ReconcileInput::from_snapshot(snap)).await {
+            Ok(outcome) => applied.push(outcome),
+            Err(ActionError::Conflict) => conflicts.push(ReconcileConflict {
+                task_id: snap.task_id,
+                revision: snap.revision,
+            }),
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(ReconcilePage {
+        applied,
+        conflicts,
+        next_after: page.next_after,
     })
 }
 
