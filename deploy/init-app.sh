@@ -187,9 +187,9 @@ BEGIN
 END
 $$;
 
--- My Work duties: the table exists only once the my_work migrations have run, so grant
--- on first sight and on every later run. Rows are never deleted by the app, and the
--- server sets created_at, so neither is granted.
+-- My Work duties and task projection: tables exist only once the my_work migrations
+-- have run, so grant on first sight and on every later run. Rows are never deleted
+-- by the app, and the server sets created_at/updated_at defaults, so neither is granted.
 DO $$
 BEGIN
     IF to_regclass('public.my_work_duty') IS NOT NULL THEN
@@ -197,6 +197,12 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, created_at, updated_at) ON my_work_duty TO app';
         EXECUTE 'GRANT INSERT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on) ON my_work_duty TO app';
         EXECUTE 'GRANT UPDATE (assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, updated_at) ON my_work_duty TO app';
+    END IF;
+    IF to_regclass('public.my_work_task_projection') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON my_work_task_projection FROM app';
+        EXECUTE 'GRANT SELECT (company_id, task_id, revision, assignee_id, due_on, removed_at) ON my_work_task_projection TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at) ON my_work_task_projection TO app';
+        EXECUTE 'GRANT UPDATE (revision, assignee_id, due_on, removed_at, updated_at) ON my_work_task_projection TO app';
     END IF;
 END
 $$;
