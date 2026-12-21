@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(\n                   SELECT 1 FROM person\n                   WHERE id = $1\n                     AND company_id = $2\n                     AND status = 'active'\n                     AND anonymized_at IS NULL\n               ) AS \"e!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "e!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3fbc21653523ae8b403db90c6f7717b8a4b65cff3487d1d4f46349acbd9cc495"
+}

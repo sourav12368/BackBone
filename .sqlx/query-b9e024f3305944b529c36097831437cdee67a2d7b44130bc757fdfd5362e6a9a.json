@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT company_id, task_id, revision, assignee_id,\n                      due_on::text AS due_on, removed_at IS NOT NULL AS \"is_removed!\"\n               FROM my_work_task_projection\n               WHERE company_id = $1 AND task_id = $2\n               FOR UPDATE",
+  "query": "SELECT company_id, task_id, revision, assignee_id,\n                  due_on::text AS due_on, removed_at IS NOT NULL AS \"is_removed!\"\n           FROM my_work_task_projection\n           WHERE company_id = $1 AND task_id = $2\n           FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -75,5 +75,5 @@
       null
     ]
   },
-  "hash": "241d53db00d19bd2cd69b9a67d09c8c8a3ac03ed515ad9491c8ae42d5bdcc4a1"
+  "hash": "b9e024f3305944b529c36097831437cdee67a2d7b44130bc757fdfd5362e6a9a"
 }

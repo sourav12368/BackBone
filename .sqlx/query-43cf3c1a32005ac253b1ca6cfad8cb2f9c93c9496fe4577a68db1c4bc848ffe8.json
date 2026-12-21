@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT EXISTS(\n                       SELECT 1 FROM person\n                       WHERE id = $1 AND company_id = $2\n                   ) AS \"e!\"",
+  "query": "SELECT EXISTS(\n                   SELECT 1 FROM person\n                   WHERE id = $1 AND company_id = $2\n               ) AS \"e!\"",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "d88adb033112975d0adf7b2280eafec187554f1dfea3d2a87fa21ef45583bd63"
+  "hash": "43cf3c1a32005ac253b1ca6cfad8cb2f9c93c9496fe4577a68db1c4bc848ffe8"
 }
