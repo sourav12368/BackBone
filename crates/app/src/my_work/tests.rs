@@ -1727,3 +1727,1162 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
         Err(ActionError::Denied)
     );
 }
+
+#[test]
+fn group_visible_personal_tasks_handles_exact_calendar_week_month_and_leap_boundaries() {
+    fn reference(id: u128, due_on: &str, status: Column) -> TaskReference {
+        TaskReference {
+            id: task_uuid(id),
+            company_id: COMPANY_A,
+            revision: 1,
+            assignee: ALICE,
+            due_on: due_on.into(),
+            status,
+        }
+    }
+
+    // Monday start (1) on 2026-12-21:
+    // week = 2026-12-21..=2026-12-27, remaining month = 2026-12-28..=2026-12-31.
+    let mon_windows = DateWindows::parse("2026-12-21", 1).unwrap();
+    let older_overdue = reference(701, "2026-12-15", Column::Todo);
+    let yesterday_low = reference(702, "2026-12-20", Column::Doing);
+    let yesterday_high = reference(703, "2026-12-20", Column::Todo);
+    let today_low = reference(704, "2026-12-21", Column::Todo);
+    let today_high = reference(705, "2026-12-21", Column::Doing);
+    let week_mid = reference(706, "2026-12-22", Column::Todo);
+    let week_end = reference(707, "2026-12-27", Column::Todo);
+    let month_first = reference(708, "2026-12-28", Column::Todo);
+    let month_last = reference(709, "2026-12-31", Column::Todo);
+    let later = reference(710, "2027-01-01", Column::Todo);
+    let done = reference(711, "2026-12-21", Column::Done);
+
+    let grouped = group_visible_personal_tasks(
+        mon_windows,
+        vec![
+            done.clone(),
+            later.clone(),
+            month_last.clone(),
+            month_first.clone(),
+            week_end.clone(),
+            week_mid.clone(),
+            today_high.clone(),
+            today_low.clone(),
+            yesterday_high.clone(),
+            yesterday_low.clone(),
+            older_overdue.clone(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        grouped,
+        PersonalTaskGroups {
+            overdue: vec![older_overdue, yesterday_low, yesterday_high],
+            today: vec![today_low, today_high],
+            this_week: vec![week_mid, week_end],
+            this_month: vec![month_first, month_last],
+        }
+    );
+
+    // Sunday start (7) on 2026-12-21: week = 2026-12-20..=2026-12-26.
+    // 2026-12-20 is before today -> overdue; 2026-12-26 -> this_week; 2026-12-27 -> this_month.
+    let sun_windows = DateWindows::parse("2026-12-21", 7).unwrap();
+    let sun_yesterday = reference(720, "2026-12-20", Column::Todo);
+    let sun_week_end = reference(721, "2026-12-26", Column::Todo);
+    let sun_after_week = reference(722, "2026-12-27", Column::Todo);
+    assert_eq!(
+        group_visible_personal_tasks(
+            sun_windows,
+            vec![
+                sun_after_week.clone(),
+                sun_week_end.clone(),
+                sun_yesterday.clone(),
+            ],
+        )
+        .unwrap(),
+        PersonalTaskGroups {
+            overdue: vec![sun_yesterday],
+            today: Vec::new(),
+            this_week: vec![sun_week_end],
+            this_month: vec![sun_after_week],
+        }
+    );
+
+    // Year-end crossing: on 2026-12-30 (Wed, week_start = 1), week extends to 2027-01-03.
+    let year_end_windows = DateWindows::parse("2026-12-30", 1).unwrap();
+    let jan3 = reference(730, "2027-01-03", Column::Todo);
+    let jan4 = reference(731, "2027-01-04", Column::Todo);
+    assert_eq!(
+        group_visible_personal_tasks(year_end_windows, vec![jan4, jan3.clone()]).unwrap(),
+        PersonalTaskGroups {
+            overdue: Vec::new(),
+            today: Vec::new(),
+            this_week: vec![jan3],
+            this_month: Vec::new(),
+        }
+    );
+
+    // Leap-day boundaries: 2024-02-29 is this_month from 2024-02-01, today on 2024-02-29,
+    // and overdue on 2024-03-01.
+    let leap_day = reference(740, "2024-02-29", Column::Todo);
+    assert_eq!(
+        group_visible_personal_tasks(
+            DateWindows::parse("2024-02-01", 1).unwrap(),
+            vec![leap_day.clone()],
+        )
+        .unwrap()
+        .this_month,
+        vec![leap_day.clone()]
+    );
+    assert_eq!(
+        group_visible_personal_tasks(
+            DateWindows::parse("2024-02-29", 1).unwrap(),
+            vec![leap_day.clone()],
+        )
+        .unwrap()
+        .today,
+        vec![leap_day.clone()]
+    );
+    assert_eq!(
+        group_visible_personal_tasks(
+            DateWindows::parse("2024-03-01", 1).unwrap(),
+            vec![leap_day.clone()],
+        )
+        .unwrap()
+        .overdue,
+        vec![leap_day]
+    );
+
+    // Invalid date in a TaskReference is refused.
+    assert_eq!(
+        group_visible_personal_tasks(
+            mon_windows,
+            vec![reference(750, "2027-02-29", Column::Todo)],
+        ),
+        Err(ActionError::Invalid)
+    );
+}
+
+async fn pg_date_offset(pool: &PgPool, base_date: &str, offset_days: i32) -> String {
+    sqlx::query_scalar::<_, String>("SELECT to_char(($1::text::date + $2::int4), 'YYYY-MM-DD')")
+        .bind(base_date)
+        .bind(offset_days)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn pg_tz_today(pool: &PgPool, timezone: &str) -> String {
+    sqlx::query_scalar::<_, String>("SELECT to_char((now() AT TIME ZONE $1)::date, 'YYYY-MM-DD')")
+        .bind(timezone)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn personal_task_groups_orders_yesterday_first_across_boundaries_and_excludes_stale_inaccessible_and_later_tasks(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.view", "own").await;
+    grant(&pool, ALICE, "projects.view", "own").await;
+    grant(&pool, ALICE, "projects.edit", "all").await;
+
+    let today_str = pg_tz_today(&pool, "Europe/London").await;
+    let today = LocalDate::parse(&today_str).unwrap();
+    let start_of_today_week = today.weekday();
+    sqlx::query("UPDATE company SET timezone = 'Europe/London', week_start = $1 WHERE id = $2")
+        .bind(i32::from(start_of_today_week))
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let windows = DateWindows::parse(&today_str, start_of_today_week).unwrap();
+    let month_end_str = windows.month_ends_on().to_string();
+    let older_overdue_str = pg_date_offset(&pool, &today_str, -4).await;
+    let yesterday_str = pg_date_offset(&pool, &today_str, -1).await;
+    let week_mid_str = pg_date_offset(&pool, &today_str, 1).await;
+    let week_end_str = windows.week_ends_on().unwrap().to_string();
+    let next_month_str = pg_date_offset(&pool, &month_end_str, 1).await;
+
+    let visible_project = project_uuid(60);
+    let hidden_project = project_uuid(61);
+    create_project(
+        &pool,
+        visible_project,
+        COMPANY_A,
+        ALICE,
+        "Secret Visible",
+        &[ALICE, BOB],
+    )
+    .await;
+    create_project(
+        &pool,
+        hidden_project,
+        COMPANY_A,
+        OUTSIDER,
+        "Secret Hidden",
+        &[OUTSIDER],
+    )
+    .await;
+
+    let t_older_overdue = task_uuid(601);
+    let t_yesterday = task_uuid(602);
+    let t_today_low = task_uuid(603);
+    let t_today_high = task_uuid(604);
+    let t_week_mid = task_uuid(605);
+    let t_week_end = task_uuid(606);
+    let t_month_after_week = task_uuid(607);
+    let t_month_end = task_uuid(608);
+    let t_later = task_uuid(609);
+    let t_stale_rev = task_uuid(610);
+    let t_ahead_rev = task_uuid(611);
+    let t_inaccessible = task_uuid(612);
+    let t_reassigned = task_uuid(613);
+    let t_done = task_uuid(614);
+    let t_tombstone = task_uuid(615);
+    let t_missing_live = task_uuid(616);
+
+    let has_post_week_month_days = windows.week_ends_on().unwrap() < windows.month_ends_on();
+    let week_plus_one_str = pg_date_offset(&pool, &week_end_str, 1).await;
+
+    let mut live_seeds = vec![
+        (
+            t_older_overdue,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Older Overdue",
+            older_overdue_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_yesterday,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Yesterday",
+            yesterday_str.as_str(),
+            "doing",
+            1,
+        ),
+        (
+            t_today_high,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Today High",
+            today_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_today_low,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Today Low",
+            today_str.as_str(),
+            "doing",
+            1,
+        ),
+        (
+            t_week_mid,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Week Mid",
+            week_mid_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_week_end,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Week End",
+            week_end_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_later,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Later",
+            next_month_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_stale_rev,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Stale Rev",
+            yesterday_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_ahead_rev,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Ahead Rev",
+            today_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_inaccessible,
+            hidden_project,
+            OUTSIDER,
+            ALICE,
+            "Secret Inaccessible",
+            yesterday_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_reassigned,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Reassigned",
+            today_str.as_str(),
+            "todo",
+            1,
+        ),
+        (
+            t_done,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Done",
+            yesterday_str.as_str(),
+            "todo",
+            1,
+        ),
+    ];
+    if has_post_week_month_days {
+        live_seeds.push((
+            t_month_after_week,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Month After Week",
+            week_plus_one_str.as_str(),
+            "todo",
+            1,
+        ));
+        live_seeds.push((
+            t_month_end,
+            visible_project,
+            ALICE,
+            ALICE,
+            "Secret Month End",
+            month_end_str.as_str(),
+            "todo",
+            1,
+        ));
+    }
+
+    for (id, project_id, created_by, assignee_id, title, due_on, status, revision) in live_seeds {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id,
+                created_by,
+                assignee_id,
+                title,
+                due_on,
+                status,
+                revision,
+            },
+        )
+        .await;
+    }
+
+    for (id, rev, due) in [
+        (t_older_overdue, 1, older_overdue_str.as_str()),
+        (t_yesterday, 1, yesterday_str.as_str()),
+        (t_today_high, 1, today_str.as_str()),
+        (t_today_low, 1, today_str.as_str()),
+        (t_week_mid, 1, week_mid_str.as_str()),
+        (t_week_end, 1, week_end_str.as_str()),
+        (t_later, 1, next_month_str.as_str()),
+        (t_stale_rev, 1, yesterday_str.as_str()),
+        (t_ahead_rev, 3, today_str.as_str()),
+        (t_inaccessible, 1, yesterday_str.as_str()),
+        (t_reassigned, 1, today_str.as_str()),
+        (t_done, 1, yesterday_str.as_str()),
+        (t_missing_live, 1, today_str.as_str()),
+    ] {
+        insert_projection_active(&pool, COMPANY_A, id, rev, ALICE, Some(due)).await;
+    }
+    if has_post_week_month_days {
+        insert_projection_active(
+            &pool,
+            COMPANY_A,
+            t_month_after_week,
+            1,
+            ALICE,
+            Some(&week_plus_one_str),
+        )
+        .await;
+        insert_projection_active(
+            &pool,
+            COMPANY_A,
+            t_month_end,
+            1,
+            ALICE,
+            Some(&month_end_str),
+        )
+        .await;
+    }
+    sqlx::query(
+        "INSERT INTO my_work_task_projection
+         (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)
+         VALUES (gen_random_uuid(), $1, $2, $3, 4, NULL, NULL, now())",
+    )
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(t_tombstone)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Mutate live Projects rows without updating projection yet.
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_stale_rev),
+            project: visible_project,
+            title: "Secret Stale Updated".into(),
+            assignee: ALICE,
+            due_on: yesterday_str.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_reassigned),
+            project: visible_project,
+            title: "Secret Reassigned".into(),
+            assignee: BOB,
+            due_on: today_str.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &ALICE_HASH),
+        MoveInput {
+            task: t_done,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let projection_before: i64 = sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let page = personal_task_groups(&app_alice, PersonalTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(page.windows, windows);
+    assert_eq!(page.next_after, None);
+    assert_eq!(
+        page.groups.overdue.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_older_overdue, t_yesterday]
+    );
+    assert_eq!(
+        page.groups.today.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_today_low, t_today_high]
+    );
+    assert_eq!(
+        page.groups
+            .this_week
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_week_mid, t_week_end]
+    );
+    if has_post_week_month_days {
+        assert_eq!(
+            page.groups
+                .this_month
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![t_month_after_week, t_month_end]
+        );
+    } else {
+        assert!(page.groups.this_month.is_empty());
+    }
+
+    // Read-only composition never leaks titles, activates projection listeners, or writes to DB.
+    assert!(!format!("{page:?}").contains("Secret"));
+    assert!(
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens
+            .is_empty()
+    );
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_after: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let projection_after: i64 = sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before);
+    assert_eq!(event_after, event_before);
+    assert_eq!(projection_after, projection_before);
+
+    // Changing company week_start so today ends the week shifts remaining week days in this month into this_month.
+    let end_of_week_start = (start_of_today_week % 7) + 1;
+    sqlx::query("UPDATE company SET week_start = $1 WHERE id = $2")
+        .bind(i32::from(end_of_week_start))
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let shifted = personal_task_groups(&app_alice, PersonalTaskQuery::default())
+        .await
+        .unwrap();
+    assert!(shifted.groups.this_week.is_empty());
+    if today < windows.month_ends_on() {
+        assert!(shifted.groups.this_month.iter().any(|t| t.id == t_week_mid));
+    }
+
+    // Once the stale projection row catches up to live revision 2, t_stale_rev appears in overdue.
+    sqlx::query("UPDATE my_work_task_projection SET revision = 2 WHERE task_id = $1")
+        .bind(t_stale_rev)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let caught_up = personal_task_groups(&app_alice, PersonalTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        caught_up
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_older_overdue, t_yesterday, t_stale_rev]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn personal_task_groups_uses_company_timezone_and_week_start_ignoring_session_timezone(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.view", "own").await;
+    grant(&pool, ALICE, "projects.view", "own").await;
+
+    sqlx::raw_sql(
+        r#"
+        DROP INDEX company_single_install;
+        INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+        VALUES ('00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Two', 'Asia/Nicosia', 'GBP', 3, 'GB');
+        INSERT INTO person (id, company_id, created_by, name, email, status)
+        VALUES ('00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Foreign', 'foreign@example.invalid', 'active');
+        INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+        VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-000000000021', decode(repeat('21', 32), 'hex'), now() + interval '1 hour');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant(&pool, FOREIGN, "my_work.view", "own").await;
+    grant(&pool, FOREIGN, "projects.view", "own").await;
+
+    sqlx::query("UPDATE company SET timezone = 'Atlantic/Azores', week_start = 7 WHERE id = $1")
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let azores_today = pg_tz_today(&pool, "Atlantic/Azores").await;
+    let azores_yesterday = pg_date_offset(&pool, &azores_today, -1).await;
+    let nicosia_today = pg_tz_today(&pool, "Asia/Nicosia").await;
+    let nicosia_yesterday = pg_date_offset(&pool, &nicosia_today, -1).await;
+
+    let project_a = project_uuid(70);
+    let project_b = project_uuid(71);
+    create_project(&pool, project_a, COMPANY_A, ALICE, "A", &[ALICE]).await;
+    create_project(&pool, project_b, COMPANY_B, FOREIGN, "B", &[FOREIGN]).await;
+
+    let t_a_yesterday = task_uuid(771);
+    let t_a_today = task_uuid(772);
+    let t_b_yesterday = task_uuid(773);
+    let t_b_today = task_uuid(774);
+
+    for (id, project_id, owner, due_on) in [
+        (t_a_yesterday, project_a, ALICE, azores_yesterday.as_str()),
+        (t_a_today, project_a, ALICE, azores_today.as_str()),
+        (
+            t_b_yesterday,
+            project_b,
+            FOREIGN,
+            nicosia_yesterday.as_str(),
+        ),
+        (t_b_today, project_b, FOREIGN, nicosia_today.as_str()),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id,
+                created_by: owner,
+                assignee_id: owner,
+                title: "Secret TZ Task",
+                due_on,
+                status: "todo",
+                revision: 1,
+            },
+        )
+        .await;
+    }
+
+    insert_projection_active(
+        &pool,
+        COMPANY_A,
+        t_a_yesterday,
+        1,
+        ALICE,
+        Some(&azores_yesterday),
+    )
+    .await;
+    insert_projection_active(&pool, COMPANY_A, t_a_today, 1, ALICE, Some(&azores_today)).await;
+    // Corrupt cross-company projection pointer stays excluded.
+    insert_projection_active(&pool, COMPANY_A, t_b_today, 1, ALICE, Some(&nicosia_today)).await;
+    insert_projection_active(
+        &pool,
+        COMPANY_B,
+        t_b_yesterday,
+        1,
+        FOREIGN,
+        Some(&nicosia_yesterday),
+    )
+    .await;
+    insert_projection_active(
+        &pool,
+        COMPANY_B,
+        t_b_today,
+        1,
+        FOREIGN,
+        Some(&nicosia_today),
+    )
+    .await;
+
+    let _app = as_app(&pool).await;
+    let pool_for_alice = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(&mut *conn).await?;
+                sqlx::query("SET TIME ZONE 'Pacific/Kiritimati'")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let pool_for_foreign = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(&mut *conn).await?;
+                sqlx::query("SET TIME ZONE 'Pacific/Pago_Pago'")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+
+    let page_a = personal_task_groups(
+        &ctx(&pool_for_alice, &ALICE_HASH),
+        PersonalTaskQuery::default(),
+    )
+    .await
+    .unwrap();
+    let page_b = personal_task_groups(
+        &ctx(&pool_for_foreign, &FOREIGN_HASH),
+        PersonalTaskQuery::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        page_a.windows,
+        DateWindows::parse(&azores_today, 7).unwrap()
+    );
+    assert_eq!(
+        page_b.windows,
+        DateWindows::parse(&nicosia_today, 3).unwrap()
+    );
+    assert_eq!(
+        page_a
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_a_yesterday]
+    );
+    assert_eq!(
+        page_a.groups.today.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_a_today]
+    );
+    assert_eq!(
+        page_b
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_b_yesterday]
+    );
+    assert_eq!(
+        page_b.groups.today.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_b_today]
+    );
+
+    // Deterministic cross-timezone boundary: the same due date 2026-12-21 is Today in
+    // Company A (still on 2026-12-21) and Overdue in Company B (already on 2026-12-22).
+    let shared_ref = TaskReference {
+        id: t_a_today,
+        company_id: COMPANY_A,
+        revision: 1,
+        assignee: ALICE,
+        due_on: "2026-12-21".into(),
+        status: Column::Todo,
+    };
+    assert_eq!(
+        group_visible_personal_tasks(
+            DateWindows::parse("2026-12-21", 7).unwrap(),
+            vec![shared_ref.clone()],
+        )
+        .unwrap()
+        .today,
+        vec![shared_ref.clone()]
+    );
+    assert_eq!(
+        group_visible_personal_tasks(
+            DateWindows::parse("2026-12-22", 3).unwrap(),
+            vec![shared_ref.clone()],
+        )
+        .unwrap()
+        .overdue,
+        vec![shared_ref]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn personal_task_groups_preserves_opaque_pagination_across_empty_and_hidden_pages_and_enforces_grants(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.view", "own").await;
+    grant(&pool, ALICE, "projects.view", "own").await;
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+    let app_outsider = ctx(&app, &OUTSIDER_HASH);
+
+    // Invalid limits are rejected cleanly.
+    assert_eq!(
+        personal_task_groups(
+            &app_alice,
+            PersonalTaskQuery {
+                after: None,
+                limit: Some(0),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        personal_task_groups(
+            &app_alice,
+            PersonalTaskQuery {
+                after: None,
+                limit: Some(MAX_PERSONAL_TASK_LIMIT + 1),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+
+    // Empty company returns empty groups and no cursor.
+    let empty_page = personal_task_groups(&app_alice, PersonalTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(empty_page.groups, PersonalTaskGroups::default());
+    assert_eq!(empty_page.next_after, None);
+
+    let today_str = pg_tz_today(&pool, "UTC").await;
+    let today = LocalDate::parse(&today_str).unwrap();
+    sqlx::query("UPDATE company SET timezone = 'UTC', week_start = $1 WHERE id = $2")
+        .bind(i32::from(today.weekday()))
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let yesterday_str = pg_date_offset(&pool, &today_str, -1).await;
+    let hidden_day_1 = pg_date_offset(&pool, &today_str, 1).await;
+    let hidden_day_2 = pg_date_offset(&pool, &today_str, 2).await;
+    let week_day_3 = pg_date_offset(&pool, &today_str, 3).await;
+    let later_day_1 = pg_date_offset(&pool, &today_str, 400).await;
+    let later_day_2 = pg_date_offset(&pool, &today_str, 401).await;
+    let tail_done_day = pg_date_offset(&pool, &today_str, 402).await;
+
+    let visible_project = project_uuid(80);
+    let hidden_project = project_uuid(81);
+    create_project(
+        &pool,
+        visible_project,
+        COMPANY_A,
+        ALICE,
+        "Visible",
+        &[ALICE],
+    )
+    .await;
+    create_project(
+        &pool,
+        hidden_project,
+        COMPANY_A,
+        OUTSIDER,
+        "Hidden",
+        &[OUTSIDER],
+    )
+    .await;
+
+    let t1_yesterday = task_uuid(801);
+    let t2_today = task_uuid(802);
+    let t3_inaccessible = task_uuid(803);
+    let t4_stale = task_uuid(804);
+    let t5_week = task_uuid(805);
+    let t6_done = task_uuid(806);
+    let t7_later_1 = task_uuid(807);
+    let t8_later_2 = task_uuid(808);
+    let t9_tail_done = task_uuid(809);
+
+    for (id, project_id, created_by, due_on, status, live_rev, proj_rev) in [
+        (
+            t1_yesterday,
+            visible_project,
+            ALICE,
+            &yesterday_str,
+            "todo",
+            1,
+            1,
+        ),
+        (t2_today, visible_project, ALICE, &today_str, "doing", 1, 1),
+        (
+            t3_inaccessible,
+            hidden_project,
+            OUTSIDER,
+            &hidden_day_1,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t4_stale,
+            visible_project,
+            ALICE,
+            &hidden_day_2,
+            "todo",
+            2,
+            1,
+        ),
+        (t5_week, visible_project, ALICE, &week_day_3, "todo", 1, 1),
+        (t6_done, visible_project, ALICE, &week_day_3, "done", 1, 1),
+        (
+            t7_later_1,
+            visible_project,
+            ALICE,
+            &later_day_1,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t8_later_2,
+            visible_project,
+            ALICE,
+            &later_day_2,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t9_tail_done,
+            visible_project,
+            ALICE,
+            &tail_done_day,
+            "done",
+            1,
+            1,
+        ),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id,
+                created_by,
+                assignee_id: ALICE,
+                title: "Secret Paginated",
+                due_on,
+                status,
+                revision: live_rev,
+            },
+        )
+        .await;
+        insert_projection_active(&pool, COMPANY_A, id, proj_rev, ALICE, Some(due_on)).await;
+    }
+
+    let page1 = personal_task_groups(
+        &app_alice,
+        PersonalTaskQuery {
+            after: None,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page1
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t1_yesterday]
+    );
+    assert_eq!(
+        page1.groups.today.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t2_today]
+    );
+    let cursor1 = page1.next_after.expect("page 1 has cursor");
+    assert!(!format!("{cursor1:?}").contains(&t2_today.to_string()));
+    assert!(!format!("{cursor1:?}").contains(&today_str));
+
+    // Page 2 has only inaccessible + stale candidates: empty groups yet preserves cursor.
+    let page2 = personal_task_groups(
+        &app_alice,
+        PersonalTaskQuery {
+            after: Some(cursor1),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page2.groups, PersonalTaskGroups::default());
+    let cursor2 = page2
+        .next_after
+        .expect("hidden intermediate page keeps cursor");
+    assert!(!format!("{cursor2:?}").contains(&t4_stale.to_string()));
+    assert!(!format!("{cursor2:?}").contains(&hidden_day_2));
+
+    // Page 3 recovers active grouped items (filtering out t6_done) after the empty hidden page.
+    let page3 = personal_task_groups(
+        &app_alice,
+        PersonalTaskQuery {
+            after: Some(cursor2),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page3
+            .groups
+            .this_week
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t5_week]
+    );
+    let cursor3 = page3.next_after.expect("page 3 keeps cursor");
+    assert!(!format!("{cursor3:?}").contains(&t6_done.to_string()));
+
+    // Page 4 has only `Later` visible candidates: empty active groups yet preserves cursor.
+    let page4 = personal_task_groups(
+        &app_alice,
+        PersonalTaskQuery {
+            after: Some(cursor3),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page4.groups, PersonalTaskGroups::default());
+    let cursor4 = page4
+        .next_after
+        .expect("later-only intermediate page keeps cursor");
+    assert!(!format!("{cursor4:?}").contains(&t8_later_2.to_string()));
+
+    // Page 5 sees only t9_tail_done and ends cleanly with `next_after = None`.
+    let page5 = personal_task_groups(
+        &app_alice,
+        PersonalTaskQuery {
+            after: Some(cursor4),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page5.groups, PersonalTaskGroups::default());
+    assert_eq!(page5.next_after, None);
+
+    // Disabled plugins refuse with PluginDisabled.
+    for plugin in ["projects", "my_work"] {
+        sqlx::query("UPDATE plugin_state SET enabled = false WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            personal_task_groups(&app_alice, PersonalTaskQuery::default()).await,
+            Err(ActionError::PluginDisabled)
+        );
+        sqlx::query("UPDATE plugin_state SET enabled = true WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Revoking projects.view mid-pagination denies the next page immediately.
+    sqlx::query("DELETE FROM person_grant WHERE person_id = $1 AND capability = 'projects.view'")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        personal_task_groups(
+            &app_alice,
+            PersonalTaskQuery {
+                after: Some(cursor1),
+                limit: Some(2),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, ALICE, "projects.view", "own").await;
+
+    // Revoking my_work.view denies immediately.
+    sqlx::query("DELETE FROM person_grant WHERE person_id = $1 AND capability = 'my_work.view'")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        personal_task_groups(&app_alice, PersonalTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, ALICE, "my_work.view", "own").await;
+
+    // Role deny override denies even with a direct grant.
+    let role_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO role (id, created_by, name) VALUES ($1, $2, 'Worker')")
+        .bind(role_id)
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id) VALUES (gen_random_uuid(), $1, $2, $3)",
+    )
+    .bind(ALICE)
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+         VALUES (gen_random_uuid(), $1, $2, 'my_work.view', 'owner_switch')",
+    )
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        personal_task_groups(&app_alice, PersonalTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Ungranted caller, unknown session, inactive caller, and erased caller are denied.
+    assert_eq!(
+        personal_task_groups(&app_outsider, PersonalTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    let unknown_hash = [0x99; 32];
+    assert_eq!(
+        personal_task_groups(&ctx(&app, &unknown_hash), PersonalTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, OUTSIDER, "my_work.view", "own").await;
+    grant(&pool, OUTSIDER, "projects.view", "own").await;
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        personal_task_groups(&app_outsider, PersonalTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person SET anonymized_at = now() WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        personal_task_groups(&app_outsider, PersonalTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+}

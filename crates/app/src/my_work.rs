@@ -11,8 +11,9 @@ use backbone_plugin_my_work::{
     projection::TaskSnapshot,
     queries::{
         DEFAULT_CANDIDATE_LIMIT, MAX_CANDIDATE_LIMIT, PersonalCandidateCursor,
-        PersonalCandidateQuery, personal_candidates,
+        PersonalCandidatePage, PersonalCandidateQuery, group_due_windows, personal_candidates,
     },
+    windows::{DateWindows, DueKey},
 };
 use backbone_plugin_projects::{
     actions::board::Column,
@@ -89,6 +90,34 @@ pub struct PersonalTaskPage {
     pub next_after: Option<PersonalTaskCursor>,
 }
 
+/// Already visibility-checked, current-revision, unfinished personal task
+/// references grouped into the four active My Work due windows.
+///
+/// Within each bucket, tasks follow [`DateWindows::compare`] (earliest due date
+/// first, then task ID). Tasks due beyond the current company week and month
+/// are omitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonalTaskGroups {
+    pub overdue: Vec<TaskReference>,
+    pub today: Vec<TaskReference>,
+    pub this_week: Vec<TaskReference>,
+    pub this_month: Vec<TaskReference>,
+}
+
+/// One bounded page of grouped visible, unfinished personal task references
+/// alongside the authorised company-local [`DateWindows`] from the same
+/// candidate query.
+///
+/// Empty groups with `next_after = Some(...)` preserve pagination across hidden,
+/// stale, completed, reassigned, or later-due intermediate pages without
+/// leaking raw candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalTaskGroupPage {
+    pub groups: PersonalTaskGroups,
+    pub windows: DateWindows,
+    pub next_after: Option<PersonalTaskCursor>,
+}
+
 /// Opaque pagination cursor for [`reconciliation_tasks`].
 ///
 /// Keeps the underlying Projects keyset cursor private so callers cannot forge
@@ -155,12 +184,15 @@ async fn authenticate_caller(
     Ok((my_work.actor, company_id))
 }
 
-/// Return currently visible, unfinished task references assigned to the actual
-/// authenticated caller whose live revision matches the projection candidate.
-pub async fn personal_tasks(
+struct ResolvedPersonalTasks {
+    candidates: PersonalCandidatePage,
+    items: Vec<TaskReference>,
+}
+
+async fn resolve_personal_tasks(
     ctx: &Ctx<'_>,
     query: PersonalTaskQuery,
-) -> Result<PersonalTaskPage, ActionError> {
+) -> Result<ResolvedPersonalTasks, ActionError> {
     query.validate()?;
 
     let (caller_id, company_id) = authenticate_caller(ctx, None).await?;
@@ -181,7 +213,7 @@ pub async fn personal_tasks(
 
     let items = candidates
         .items
-        .into_iter()
+        .iter()
         .filter_map(|candidate| {
             let reference = visible_by_id.get(&candidate.task_id)?;
             if reference.company_id != company_id
@@ -195,9 +227,76 @@ pub async fn personal_tasks(
         })
         .collect();
 
+    Ok(ResolvedPersonalTasks { candidates, items })
+}
+
+fn group_visible_personal_tasks(
+    windows: DateWindows,
+    items: Vec<TaskReference>,
+) -> Result<PersonalTaskGroups, ActionError> {
+    let mut by_id = HashMap::with_capacity(items.len());
+    let mut keys = Vec::with_capacity(items.len());
+    for reference in items {
+        let due_on = LocalDate::parse(&reference.due_on)?;
+        let key = DueKey {
+            due_on: Some(due_on),
+            completed: reference.status == Column::Done,
+            tie: reference.id,
+        };
+        if by_id.insert(reference.id, reference).is_some() {
+            return Err(ActionError::Storage);
+        }
+        keys.push(key);
+    }
+
+    let grouped = group_due_windows(windows, keys);
+    let take_bucket = |bucket: Vec<DueKey<Uuid>>, by_id: &mut HashMap<Uuid, TaskReference>| {
+        bucket
+            .into_iter()
+            .map(|key| by_id.remove(&key.tie).ok_or(ActionError::Storage))
+            .collect::<Result<Vec<_>, ActionError>>()
+    };
+
+    Ok(PersonalTaskGroups {
+        overdue: take_bucket(grouped.overdue, &mut by_id)?,
+        today: take_bucket(grouped.today, &mut by_id)?,
+        this_week: take_bucket(grouped.this_week, &mut by_id)?,
+        this_month: take_bucket(grouped.this_month, &mut by_id)?,
+    })
+}
+
+/// Return currently visible, unfinished task references assigned to the actual
+/// authenticated caller whose live revision matches the projection candidate.
+pub async fn personal_tasks(
+    ctx: &Ctx<'_>,
+    query: PersonalTaskQuery,
+) -> Result<PersonalTaskPage, ActionError> {
+    let resolved = resolve_personal_tasks(ctx, query).await?;
+
     Ok(PersonalTaskPage {
-        items,
-        next_after: candidates
+        items: resolved.items,
+        next_after: resolved
+            .candidates
+            .next_after
+            .map(|inner| PersonalTaskCursor { inner }),
+    })
+}
+
+/// Return currently visible, unfinished personal task references grouped into
+/// `overdue`, `today`, `this_week`, and `this_month` using the authorised
+/// company-local [`DateWindows`] from the same `personal_candidates` page.
+pub async fn personal_task_groups(
+    ctx: &Ctx<'_>,
+    query: PersonalTaskQuery,
+) -> Result<PersonalTaskGroupPage, ActionError> {
+    let resolved = resolve_personal_tasks(ctx, query).await?;
+    let groups = group_visible_personal_tasks(resolved.candidates.windows, resolved.items)?;
+
+    Ok(PersonalTaskGroupPage {
+        groups,
+        windows: resolved.candidates.windows,
+        next_after: resolved
+            .candidates
             .next_after
             .map(|inner| PersonalTaskCursor { inner }),
     })
