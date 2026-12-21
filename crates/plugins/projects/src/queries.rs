@@ -13,6 +13,9 @@ pub const DEFAULT_TASK_REFERENCE_LIMIT: usize = 100;
 /// Maximum number of task references allowed in a single reconciliation page.
 pub const MAX_TASK_REFERENCE_LIMIT: usize = 200;
 
+/// Maximum number of task IDs accepted in a single visibility recheck.
+pub const MAX_VISIBLE_TASK_IDS: usize = MAX_TASK_REFERENCE_LIMIT;
+
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct TaskFilter {
@@ -60,6 +63,14 @@ pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow
     Ok(rows)
 }
 
+fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Own => "own",
+        Scope::Team => "team",
+        Scope::All => "all",
+    }
+}
+
 /// Runs inside the caller's authorising transaction, so every read sees one snapshot.
 async fn fetch(
     access: &Access,
@@ -70,11 +81,7 @@ async fn fetch(
     for day in [&filter.due_from, &filter.due_to].into_iter().flatten() {
         dates::parse(day).ok_or(ActionError::Invalid)?;
     }
-    let scope = match access.scope {
-        Scope::Own => "own",
-        Scope::Team => "team",
-        Scope::All => "all",
-    };
+    let scope = scope_name(access.scope);
     let rows = sqlx::query!(
         r#"SELECT t.id, t.project_id, t.title, t.assignee_id, t.due_on::text AS "due_on!", t.status,
                   (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date) AS "overdue!"
@@ -230,6 +237,24 @@ fn parse_status(status: &str) -> Result<Column, ActionError> {
     }
 }
 
+fn build_task_reference(
+    id: Uuid,
+    company_id: Uuid,
+    revision: i64,
+    assignee: Uuid,
+    due_on: String,
+    status: &str,
+) -> Result<TaskReference, ActionError> {
+    Ok(TaskReference {
+        id,
+        company_id,
+        revision,
+        assignee,
+        due_on,
+        status: parse_status(status)?,
+    })
+}
+
 /// Page current task references for the caller's company, ordered by `task.id ASC`.
 ///
 /// Requires a live session with `projects.view` and `all` scope, binds the company from
@@ -287,14 +312,14 @@ pub async fn task_references(
         .into_iter()
         .take(limit)
         .map(|row| {
-            Ok(TaskReference {
-                id: row.id,
-                company_id: row.company_id,
-                revision: row.revision,
-                assignee: row.assignee_id,
-                due_on: row.due_on,
-                status: parse_status(&row.status)?,
-            })
+            build_task_reference(
+                row.id,
+                row.company_id,
+                row.revision,
+                row.assignee_id,
+                row.due_on,
+                &row.status,
+            )
         })
         .collect::<Result<Vec<_>, ActionError>>()?;
     let next_after = if has_more {
@@ -304,6 +329,86 @@ pub async fn task_references(
     };
 
     Ok(TaskReferencePage { items, next_after })
+}
+
+/// Bounded visibility-recheck query for projected task IDs (ADR 0031).
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VisibleTaskReferenceQuery {
+    /// Non-nil task IDs to check against the caller's live scope (`0..=MAX_VISIBLE_TASK_IDS`).
+    pub task_ids: Vec<Uuid>,
+}
+
+impl Validate for VisibleTaskReferenceQuery {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.task_ids.len() > MAX_VISIBLE_TASK_IDS || self.task_ids.iter().any(Uuid::is_nil) {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// Recheck visibility for a bounded set of task IDs under the caller's live session.
+///
+/// Enforces plugin state, active non-erased company binding, and `projects.view`
+/// (`own`, `team`, or `all`) in SQL using [`list_tasks`] semantics. Silently omits
+/// missing, cross-company, and out-of-scope tasks without exposing an existence oracle,
+/// includes `done` tasks, and never returns titles or names.
+pub async fn visible_task_references(
+    ctx: &Ctx<'_>,
+    query: VisibleTaskReferenceQuery,
+) -> Result<Vec<TaskReference>, ActionError> {
+    query.validate()?;
+
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
+    let company_id = access.company_id(&mut tx).await?;
+    if query.task_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
+
+    let scope = scope_name(access.scope);
+    let rows = sqlx::query!(
+        r#"SELECT t.id, p.company_id, t.revision, t.assignee_id, t.due_on::text AS "due_on!", t.status
+           FROM projects_task t
+           JOIN projects_project p ON p.id = t.project_id
+           WHERE p.company_id = $2
+             AND t.id = ANY($4::uuid[])
+             AND ($3 = 'all'
+               OR EXISTS (
+                   SELECT 1
+                   FROM projects_member m
+                   WHERE m.project_id = t.project_id AND m.person_id = $1
+               )
+               OR ($3 = 'team' AND EXISTS (
+                   SELECT 1
+                   FROM active_team_member a
+                   JOIN active_team_member b USING (team_id)
+                   WHERE a.person_id = $1 AND b.person_id IN (p.owner_id, t.assignee_id)
+               )))
+           ORDER BY t.id ASC"#,
+        access.actor,
+        company_id,
+        scope,
+        &query.task_ids
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    rows.into_iter()
+        .map(|row| {
+            build_task_reference(
+                row.id,
+                row.company_id,
+                row.revision,
+                row.assignee_id,
+                row.due_on,
+                &row.status,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

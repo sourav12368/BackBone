@@ -66,3 +66,10 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Requires a live authorised session with `projects.view` and `all` scope (`own` and `team` scopes and `role_deny` overrides are denied). Re-checks plugin state, scope, active company binding, and cursor visibility on every page.
 - Keyset pagination ordered by `projects_task.id ASC` with exclusive cursor `after` and bounded `limit` (`1..=200`, defaulting to `100`).
 - Includes completed (`done`) tasks and returns only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status`, never titles or names.
+
+## `projects::queries::visible_task_references`
+
+- A pure bounded read for personal and team task projections (ADR 0031), with no events and no audit entry.
+- Requires a live authorised session with `projects.view` (`own`, `team`, or `all` scope; `role_deny` overrides and inactive or erased callers are denied). Re-checks plugin state, active company binding, and visibility in SQL using `list_tasks` semantics.
+- Takes `task_ids` (`0..=200` non-nil UUIDs; exceeding `200` or passing a nil UUID is refused as invalid).
+- Silently omits tasks that are missing, belong to another company, or fall outside the caller's current scope (no hidden ID oracle). Returns only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status` (including `done` tasks), ordered by `projects_task.id ASC`, never titles or names.

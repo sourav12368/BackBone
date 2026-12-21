@@ -941,3 +941,675 @@ async fn task_references_isolates_companies_and_runs_under_app_role(pool: PgPool
         Err(ActionError::NotFound)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn visible_task_references_follows_scope_semantics_and_omits_titles(pool: PgPool) {
+    use crate::actions::board::{Move, MoveInput};
+    use std::collections::BTreeSet;
+
+    fixture(&pool, "all").await;
+    // OWNER and MATE share team Crew; OUTSIDER is not on Crew.
+    view_grant(&pool, OWNER, "own").await;
+    view_grant(&pool, MATE, "own").await;
+    view_grant(&pool, OUTSIDER, "own").await;
+
+    let crew_project = project(&pool, &OWNER_HASH, "Sensitive Crew Project", vec![MATE]).await;
+    let solo_project = project(&pool, &OWNER_HASH, "Sensitive Solo Project", vec![]).await;
+    let outsider_project = project(
+        &pool,
+        &OWNER_HASH,
+        "Sensitive Outsider Project",
+        vec![OUTSIDER],
+    )
+    .await;
+
+    // Force outsider_project to be owned by OUTSIDER so OWNER/MATE do not cover its owner via team.
+    sqlx::query("UPDATE projects_project SET owner_id = $1 WHERE id = $2")
+        .bind(OUTSIDER)
+        .bind(outsider_project)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let id_b = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0102);
+    let id_a = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0101);
+    let id_solo = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0103);
+    let id_outsider = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0104);
+    for (id, proj, assignee, due, title) in [
+        (id_b, crew_project, MATE, "2027-02-02", "Secret Crew B"),
+        (id_a, crew_project, OWNER, "2027-02-01", "Secret Crew A"),
+        (id_solo, solo_project, OWNER, "2027-02-03", "Secret Solo C"),
+        (
+            id_outsider,
+            outsider_project,
+            OUTSIDER,
+            "2027-02-04",
+            "Secret Outsider D",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+             VALUES ($1,$2,$3,$4,$5,$6::text::date)",
+        )
+        .bind(id)
+        .bind(OWNER)
+        .bind(proj)
+        .bind(assignee)
+        .bind(title)
+        .bind(due)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Bump revisions and move one visible task to 'done' to verify current status & revision.
+    run::<Move>(
+        &ctx(&pool, &OWNER_HASH),
+        MoveInput {
+            task: id_b,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+    run::<TaskSave>(
+        &ctx(&pool, &OWNER_HASH),
+        TaskInput {
+            id: Some(id_a),
+            project: crew_project,
+            title: "Secret Crew A Updated".into(),
+            assignee: MATE,
+            due_on: "2027-02-10".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Own scope for MATE: sees crew_project (including done and reassigned tasks), deduplicated and sorted by id ASC.
+    let all_ids = vec![id_outsider, id_b, id_solo, id_a, id_b];
+    let mate_own = visible_task_references(
+        &ctx(&pool, &MATE_HASH),
+        VisibleTaskReferenceQuery {
+            task_ids: all_ids.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mate_own,
+        vec![
+            TaskReference {
+                id: id_a,
+                company_id: COMPANY,
+                revision: 2,
+                assignee: MATE,
+                due_on: "2027-02-10".into(),
+                status: Column::Todo,
+            },
+            TaskReference {
+                id: id_b,
+                company_id: COMPANY,
+                revision: 2,
+                assignee: MATE,
+                due_on: "2027-02-02".into(),
+                status: Column::Done,
+            },
+        ]
+    );
+
+    // Serialized references never expose titles or names.
+    let json = serde_json::to_value(&mate_own).unwrap();
+    let encoded = json.to_string();
+    for forbidden in ["Secret", "Sensitive", "Owner", "Mate", "Outsider"] {
+        assert!(!encoded.contains(forbidden), "leaked {forbidden}");
+    }
+    let keys: BTreeSet<&str> = json[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "assignee",
+            "company_id",
+            "due_on",
+            "id",
+            "revision",
+            "status"
+        ])
+    );
+
+    // Team scope for MATE adds solo_project via shared team with OWNER, while outsider_project remains hidden.
+    sqlx::query(
+        "UPDATE person_grant SET scope='team' WHERE person_id=$1 AND capability='projects.view'",
+    )
+    .bind(MATE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mate_team = visible_task_references(
+        &ctx(&pool, &MATE_HASH),
+        VisibleTaskReferenceQuery {
+            task_ids: all_ids.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let mate_team_ids: Vec<Uuid> = mate_team.iter().map(|r| r.id).collect();
+    assert_eq!(mate_team_ids, vec![id_a, id_b, id_solo]);
+
+    // Reassigning id_outsider to MATE brings it into MATE's team scope; reassigning back removes it.
+    sqlx::query("UPDATE projects_task SET assignee_id=$1, revision=revision+1 WHERE id=$2")
+        .bind(MATE)
+        .bind(id_outsider)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after_reassign_in: Vec<Uuid> = visible_task_references(
+        &ctx(&pool, &MATE_HASH),
+        VisibleTaskReferenceQuery {
+            task_ids: vec![id_outsider],
+        },
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+    assert_eq!(after_reassign_in, vec![id_outsider]);
+
+    sqlx::query("UPDATE projects_task SET assignee_id=$1, revision=revision+1 WHERE id=$2")
+        .bind(OUTSIDER)
+        .bind(id_outsider)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        visible_task_references(
+            &ctx(&pool, &MATE_HASH),
+            VisibleTaskReferenceQuery {
+                task_ids: vec![id_outsider],
+            },
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // Manager-only membership (via team.manager_id without a team_member row) grants team visibility;
+    // archiving that team immediately revokes it.
+    let managed_team = Uuid::now_v7();
+    sqlx::query("INSERT INTO team (id,created_by,name,manager_id) VALUES ($1,$2,'Managed',$3)")
+        .bind(managed_team)
+        .bind(OWNER)
+        .bind(MATE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO team_member (id,created_by,team_id,person_id) VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(OWNER)
+    .bind(managed_team)
+    .bind(OUTSIDER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &MATE_HASH),
+            VisibleTaskReferenceQuery {
+                task_ids: vec![id_outsider],
+            },
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+    sqlx::query("UPDATE team SET archived = true WHERE id = $1")
+        .bind(managed_team)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        visible_task_references(
+            &ctx(&pool, &MATE_HASH),
+            VisibleTaskReferenceQuery {
+                task_ids: vec![id_outsider],
+            },
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // All scope sees every task in the company, including outsider_project.
+    sqlx::query(
+        "UPDATE person_grant SET scope='all' WHERE person_id=$1 AND capability='projects.view'",
+    )
+    .bind(MATE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mate_all_ids: Vec<Uuid> = visible_task_references(
+        &ctx(&pool, &MATE_HASH),
+        VisibleTaskReferenceQuery { task_ids: all_ids },
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+    assert_eq!(mate_all_ids, vec![id_a, id_b, id_solo, id_outsider]);
+
+    // Removing a member under own scope immediately drops visibility of that project's tasks.
+    sqlx::query(
+        "UPDATE person_grant SET scope='own' WHERE person_id=$1 AND capability='projects.view'",
+    )
+    .bind(MATE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM projects_member WHERE project_id=$1 AND person_id=$2")
+        .bind(crew_project)
+        .bind(MATE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        visible_task_references(
+            &ctx(&pool, &MATE_HASH),
+            VisibleTaskReferenceQuery {
+                task_ids: vec![id_a, id_b],
+            },
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // Pure read: no audit entries or events emitted.
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_after: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before);
+    assert_eq!(event_after, event_before);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn visible_task_references_refuses_revoked_access_disabled_plugin_and_invalid_limits(
+    pool: PgPool,
+) {
+    fixture(&pool, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Crew job", vec![MATE]).await;
+    let t = task(&pool, &OWNER_HASH, p, "One", MATE, "2027-01-01").await;
+
+    // Missing projects.view capability is denied.
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OUTSIDER_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Role grant works, then role_deny revokes it immediately.
+    let role_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO role (id,created_by,name,superadmin) VALUES ($1,$2,'Viewer',false)")
+        .bind(role_id)
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope) VALUES ($1,$2,$3,'projects.view','own')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(OWNER)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO person_role (id,created_by,person_id,role_id) VALUES ($1,$2,$3,$4)")
+        .bind(Uuid::now_v7())
+        .bind(OWNER)
+        .bind(MATE)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &MATE_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+    sqlx::query(
+        "INSERT INTO role_deny (id,created_by,role_id,capability,source) VALUES ($1,$2,$3,'projects.view','owner_switch')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(OWNER)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &MATE_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    // Even an empty task_ids batch still checks live authorization.
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &MATE_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![] },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Unknown, expired, inactive, and anonymized callers are refused.
+    static UNKNOWN_HASH: [u8; 32] = [0xf1; 32];
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &UNKNOWN_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    static EXPIRED_HASH: [u8; 32] = [0xf2; 32];
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()-interval '1 minute')",
+    )
+    .bind(OWNER)
+    .bind(&EXPIRED_HASH[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    view_grant(&pool, OWNER, "all").await;
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &EXPIRED_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OWNER_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person SET anonymized_at = now() WHERE id = $1")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OWNER_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person SET status = 'active', anonymized_at = NULL WHERE id = $1")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Valid empty batch returns empty Vec when authorized.
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OWNER_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![] },
+        )
+        .await,
+        Ok(Vec::new())
+    );
+
+    // Invalid limits: nil UUID and exceeding MAX_VISIBLE_TASK_IDS are refused; exact max is accepted.
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OWNER_HASH),
+            VisibleTaskReferenceQuery {
+                task_ids: vec![t, Uuid::nil()],
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let over_limit: Vec<Uuid> = (0..=MAX_VISIBLE_TASK_IDS).map(|_| Uuid::now_v7()).collect();
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OWNER_HASH),
+            VisibleTaskReferenceQuery {
+                task_ids: over_limit,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let mut at_limit: Vec<Uuid> = (1..MAX_VISIBLE_TASK_IDS).map(|_| Uuid::now_v7()).collect();
+    at_limit.push(t);
+    let boundary = visible_task_references(
+        &ctx(&pool, &OWNER_HASH),
+        VisibleTaskReferenceQuery { task_ids: at_limit },
+    )
+    .await
+    .unwrap();
+    assert_eq!(boundary.len(), 1);
+    assert_eq!(boundary[0].id, t);
+
+    // Unknown JSON fields are refused at deserialization.
+    let extra_field =
+        serde_json::from_str::<VisibleTaskReferenceQuery>(r#"{"task_ids":[],"extra":true}"#);
+    assert!(extra_field.is_err());
+
+    // Disabling the plugin stops both non-empty and empty queries.
+    sqlx::query("UPDATE plugin_state SET enabled = false WHERE plugin = 'projects'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OWNER_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![t] },
+        )
+        .await,
+        Err(ActionError::PluginDisabled)
+    );
+    assert_eq!(
+        visible_task_references(
+            &ctx(&pool, &OWNER_HASH),
+            VisibleTaskReferenceQuery { task_ids: vec![] },
+        )
+        .await,
+        Err(ActionError::PluginDisabled)
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn visible_task_references_prevents_oracle_isolates_companies_and_runs_under_app_role(
+    pool: PgPool,
+) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    view_grant(&pool, MATE, "team").await;
+    view_grant(&pool, OUTSIDER, "own").await;
+
+    let crew_project = project(&pool, &OWNER_HASH, "Mine", vec![MATE]).await;
+    let t_visible_to_mate = task(
+        &pool,
+        &OWNER_HASH,
+        crew_project,
+        "Crew task",
+        MATE,
+        "2027-01-01",
+    )
+    .await;
+    let outsider_project = project(&pool, &OWNER_HASH, "Outsider own", vec![OUTSIDER]).await;
+    sqlx::query("UPDATE projects_project SET owner_id = $1 WHERE id = $2")
+        .bind(OUTSIDER)
+        .bind(outsider_project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let t_hidden_same_company = task(
+        &pool,
+        &OWNER_HASH,
+        outsider_project,
+        "Hidden task",
+        OUTSIDER,
+        "2027-01-02",
+    )
+    .await;
+
+    foreign_company(&pool).await;
+    let t_foreign = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_00f2);
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on,status)
+         VALUES ($1,$2,$3,$2,'Foreign task','2027-01-01','todo')",
+    )
+    .bind(t_foreign)
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let t_missing = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_dead);
+
+    // Run under the deployed least-privilege `app` role via deploy/init-app.sh.
+    let app = as_app(&pool).await;
+    let app_owner = ctx(&app, &OWNER_HASH);
+    let app_mate = ctx(&app, &MATE_HASH);
+    let app_outsider = ctx(&app, &OUTSIDER_HASH);
+
+    // No hidden ID oracle: missing, foreign-company, and out-of-scope IDs all yield the same Ok([]).
+    for probe in [t_missing, t_foreign, t_hidden_same_company] {
+        assert_eq!(
+            visible_task_references(
+                &app_mate,
+                VisibleTaskReferenceQuery {
+                    task_ids: vec![probe],
+                },
+            )
+            .await,
+            Ok(Vec::new())
+        );
+    }
+
+    // Even with all scope under app role, foreign company tasks are never returned.
+    assert_eq!(
+        visible_task_references(
+            &app_owner,
+            VisibleTaskReferenceQuery {
+                task_ids: vec![t_foreign, t_missing],
+            },
+        )
+        .await,
+        Ok(Vec::new())
+    );
+    let owner_visible: Vec<Uuid> = visible_task_references(
+        &app_owner,
+        VisibleTaskReferenceQuery {
+            task_ids: vec![
+                t_visible_to_mate,
+                t_hidden_same_company,
+                t_foreign,
+                t_missing,
+            ],
+        },
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| {
+        assert_eq!(r.company_id, COMPANY);
+        r.id
+    })
+    .collect();
+    let mut expected_owner = vec![t_visible_to_mate, t_hidden_same_company];
+    expected_owner.sort();
+    assert_eq!(owner_visible, expected_owner);
+
+    // Team scope (MATE) and own scope (OUTSIDER) both work under deployed app role grants.
+    let mate_visible: Vec<Uuid> = visible_task_references(
+        &app_mate,
+        VisibleTaskReferenceQuery {
+            task_ids: vec![t_visible_to_mate, t_hidden_same_company, t_foreign],
+        },
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+    assert_eq!(mate_visible, vec![t_visible_to_mate]);
+
+    let outsider_visible: Vec<Uuid> = visible_task_references(
+        &app_outsider,
+        VisibleTaskReferenceQuery {
+            task_ids: vec![t_visible_to_mate, t_hidden_same_company, t_foreign],
+        },
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+    assert_eq!(outsider_visible, vec![t_hidden_same_company]);
+
+    // Revoking access under app role takes effect immediately.
+    sqlx::query("DELETE FROM person_grant WHERE person_id=$1 AND capability='projects.view'")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_task_references(
+            &app_outsider,
+            VisibleTaskReferenceQuery {
+                task_ids: vec![t_hidden_same_company],
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+}
