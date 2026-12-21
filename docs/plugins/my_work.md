@@ -31,5 +31,12 @@ Table `my_work_duty` (migration `migrations/my_work/0001_duties.sql`): a recurri
 
 ## `my_work::queries::group_due_windows`
 
-- Groups already visibility-checked `DueKey<T>` items into `DueWindowGroups` (`overdue`, `today`, `this_week`, `this_month`) using server-derived `DateWindows` (`PersonalCandidatePage::group_due_windows` or `group_due_windows`), sorting each bucket deterministically via `DateWindows::compare` and omitting `Later`, `NoDate`, and `Completed` items.
+- Groups already visibility-checked `DueKey<T>` items into `DueWindowGroups` (`overdue`, `today`, `this_week`, `this_month`) using server-derived `DateWindows` (`PersonalCandidatePage::group_due_windows`, `TeamCandidatePage::group_due_windows`, or `group_due_windows`), sorting each bucket deterministically via `DateWindows::compare` and omitting `Later`, `NoDate`, and `Completed` items.
 - Operates strictly on visibility-checked inputs supplied by the app layer; never reads or exposes raw `my_work_task_projection` due dates directly and never activates screens.
+
+## `my_work::queries::team_candidates`
+
+- Internal bounded candidate read over `my_work_task_projection` (ADR 0031), with no events, no audit entry, no direct queries against `team` or `projects_*` tables, and no direct HTTP or screen exposure.
+- Requires a live authorised session with `my_work.team` (`team` or `all` scope; `own` scope, `role_deny` overrides on `my_work.team` or `my_work.view`, expired sessions, and inactive or erased callers are denied; a disabled `my_work` plugin returns `PluginDisabled`).
+- Verifies projected assignees via `Access::managed_staff` inside the same authorised transaction so only active, non-erased, same-company members of active teams managed by the caller are returned (no peers, no self, no archived teams, no `all`-scope bypass), and derives company-local `DateWindows` via `Access::company_dates` (`TeamCandidatePage.windows`).
+- Omits removal markers (`removed_at IS NULL`), orders deterministically by `(due_on ASC NULLS LAST, task_id ASC)` with an opaque redacted keyset cursor (`TeamCandidateCursor` with private fields, no `Serialize`, and redacted `Debug`) that progresses across filtered/hidden pages without exposing hidden data or an ID oracle, and returns only `task_id` and `revision` for the app to pass to `projects::queries::visible_task_references`.
