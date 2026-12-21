@@ -568,7 +568,7 @@ async fn managed_staff_refuses_revocation_own_scope_disabled_plugin_and_bad_auth
     let bad_actor = Access {
         actor: Uuid::nil(),
         scope: Scope::Team,
-        session_authorized: false,
+        session_id: None,
         consumer: None,
     };
     assert_eq!(
@@ -578,7 +578,7 @@ async fn managed_staff_refuses_revocation_own_scope_disabled_plugin_and_bad_auth
     let own_scope = Access {
         actor: MGR1,
         scope: Scope::Own,
-        session_authorized: true,
+        session_id: None,
         consumer: None,
     };
     assert_eq!(

@@ -331,7 +331,7 @@ async fn access_company_dates_refuses_unavailable_authority_and_revoked_access(p
         let bad_access = Access {
             actor: bad_actor,
             scope: Scope::Own,
-            session_authorized: false,
+            session_id: None,
             consumer: None,
         };
         assert_eq!(

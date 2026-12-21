@@ -587,17 +587,27 @@ async fn verify_projects_view_all_refuses_live_revocation_disabled_plugin_and_no
     let forged = Access {
         actor: USER_ALL,
         scope: Scope::All,
-        session_authorized: false,
+        session_id: None,
         consumer: None,
     };
     assert_eq!(
         forged.verify_projects_view_all(&mut tx).await,
         Err(ActionError::Denied)
     );
+    let nil_session = Access {
+        actor: USER_ALL,
+        scope: Scope::All,
+        session_id: Some(Uuid::nil()),
+        consumer: None,
+    };
+    assert_eq!(
+        nil_session.verify_projects_view_all(&mut tx).await,
+        Err(ActionError::Denied)
+    );
     let nil_actor = Access {
         actor: Uuid::nil(),
         scope: Scope::All,
-        session_authorized: true,
+        session_id: Some(Uuid::now_v7()),
         consumer: None,
     };
     assert_eq!(
@@ -752,5 +762,79 @@ async fn verify_projects_view_all_refuses_live_revocation_disabled_plugin_and_no
     assert_eq!(
         check_projects_view_all(&app, &TOK_ALL).await,
         Err(ActionError::PluginDisabled)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn verify_projects_view_all_binds_to_initiating_session_not_other_browser_session(
+    pool: PgPool,
+) {
+    seed(&pool).await;
+    let app = super::as_app(&pool).await;
+
+    const TOK_SECOND_BROWSER: [u8; 32] = [0x46; 32];
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(USER_ALL)
+    .bind(&TOK_SECOND_BROWSER[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ctx_first = Ctx {
+        pool: &app,
+        session_hash: &TOK_ALL,
+    };
+
+    // Removing only the initiating session inside the same transaction must refuse,
+    // even while the second browser session for the same actor remains active.
+    let mut tx = app.begin().await.unwrap();
+    let access = authorize_read(&ctx_first, "my_work", "my_work.view", &mut tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM session WHERE token_hash=$1")
+        .bind(&TOK_ALL[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        access.verify_projects_view_all(&mut tx).await,
+        Err(ActionError::Denied)
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        check_projects_view_all(&app, &TOK_SECOND_BROWSER).await,
+        Ok(CO1)
+    );
+
+    // Expiring only the initiating session inside the same transaction must also refuse,
+    // while the second browser session remains valid.
+    let mut tx = pool.begin().await.unwrap();
+    let access = authorize_read(
+        &Ctx {
+            pool: &pool,
+            session_hash: &TOK_ALL,
+        },
+        "my_work",
+        "my_work.view",
+        &mut tx,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE session SET expires_at = now() - interval '1 minute' WHERE token_hash=$1")
+        .bind(&TOK_ALL[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        access.verify_projects_view_all(&mut tx).await,
+        Err(ActionError::Denied)
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        check_projects_view_all(&app, &TOK_SECOND_BROWSER).await,
+        Ok(CO1)
     );
 }
