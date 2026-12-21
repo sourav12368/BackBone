@@ -97,7 +97,7 @@ async fn counts(pool: &PgPool) -> (i64, i64) {
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
-async fn upload_download_and_unlink_enforce_scoped_capabilities_and_membership(pool: PgPool) {
+async fn upload_download_and_unlink_enforce_capabilities_and_current_membership(pool: PgPool) {
     fixture(&pool, "all").await;
     let crew_project = project(&pool, &OWNER_HASH, "Crew job", vec![MATE]).await;
     let crew_task = task(&pool, &OWNER_HASH, crew_project, "Crew task", MATE).await;
@@ -194,35 +194,34 @@ async fn upload_download_and_unlink_enforce_scoped_capabilities_and_membership(p
         Err(ActionError::Denied)
     );
 
-    // `own` scope non-member gets NotFound on all three operations.
+    // Non-members get NotFound across all scopes (`own`, `team`, `all`) and even with SuperAdmin,
+    // because current project membership is required in addition to capability.
     set_grant(&pool, MATE, "projects.view", "own").await;
-    for op in [
-        AttachmentOperation::Download,
-        AttachmentOperation::Upload,
-        AttachmentOperation::Unlink,
-    ] {
-        assert_eq!(
-            check_attachment(&ctx(&pool, &MATE_HASH), solo_task, op).await,
-            Err(ActionError::NotFound)
-        );
+    for scope in ["own", "team", "all"] {
+        set_grant(&pool, MATE, "projects.view", scope).await;
+        set_grant(&pool, MATE, "projects.edit", scope).await;
+        for op in [
+            AttachmentOperation::Download,
+            AttachmentOperation::Upload,
+            AttachmentOperation::Unlink,
+        ] {
+            assert_eq!(
+                check_attachment(&ctx(&pool, &MATE_HASH), solo_task, op).await,
+                Err(ActionError::NotFound),
+                "expected non-member refusal for scope {scope} and {op:?}"
+            );
+            // Current member with `team` or `all` scope is allowed.
+            assert!(
+                check_attachment(&ctx(&pool, &MATE_HASH), crew_task, op)
+                    .await
+                    .is_ok(),
+                "expected member allowance for scope {scope} and {op:?}"
+            );
+        }
     }
 
-    // `team` scope: MATE shares a team with OWNER (project owner), so all three succeed on solo_task.
-    set_grant(&pool, MATE, "projects.view", "team").await;
-    set_grant(&pool, MATE, "projects.edit", "team").await;
-    for op in [
-        AttachmentOperation::Download,
-        AttachmentOperation::Upload,
-        AttachmentOperation::Unlink,
-    ] {
-        let access = check_attachment(&ctx(&pool, &MATE_HASH), solo_task, op)
-            .await
-            .unwrap();
-        assert!(access.scope == Scope::Team);
-    }
-
-    // `team` scope download also covers a task assigned to a teammate even if project owner is outside team,
-    // whereas upload/unlink still require covering the project owner (or being a project member).
+    // Even under `team` scope when MATE shares a team with the task's assignee (`OWNER`) on
+    // `outsider_project`, MATE is not a member of `outsider_project` and is refused.
     assert_eq!(counts(&pool).await, before);
     sqlx::query("UPDATE projects_project SET owner_id = $1 WHERE id = $2")
         .bind(OUTSIDER)
@@ -230,7 +229,7 @@ async fn upload_download_and_unlink_enforce_scoped_capabilities_and_membership(p
         .execute(&pool)
         .await
         .unwrap();
-    let mate_assigned_in_outsider_proj = task(
+    let owner_assigned_in_outsider_proj = task(
         &pool,
         &OWNER_HASH,
         outsider_project,
@@ -239,35 +238,21 @@ async fn upload_download_and_unlink_enforce_scoped_capabilities_and_membership(p
     )
     .await;
     let before = counts(&pool).await;
-    assert!(
-        check_op(
-            &ctx(&pool, &MATE_HASH),
-            mate_assigned_in_outsider_proj,
-            AttachmentOperation::Download,
-        )
-        .await
-        .is_ok()
-    );
-    assert_eq!(
-        check_op(
-            &ctx(&pool, &MATE_HASH),
-            mate_assigned_in_outsider_proj,
-            AttachmentOperation::Upload,
-        )
-        .await,
-        Err(ActionError::NotFound)
-    );
-    assert_eq!(
-        check_op(
-            &ctx(&pool, &MATE_HASH),
-            mate_assigned_in_outsider_proj,
-            AttachmentOperation::Unlink,
-        )
-        .await,
-        Err(ActionError::NotFound)
-    );
+    set_grant(&pool, MATE, "projects.view", "team").await;
+    set_grant(&pool, MATE, "projects.edit", "team").await;
+    for op in [
+        AttachmentOperation::Download,
+        AttachmentOperation::Upload,
+        AttachmentOperation::Unlink,
+    ] {
+        assert_eq!(
+            check_op(&ctx(&pool, &MATE_HASH), owner_assigned_in_outsider_proj, op).await,
+            Err(ActionError::NotFound)
+        );
+    }
 
-    // `all` scope and SuperAdmin see any task in their company.
+    // `all` scope and SuperAdmin require current project membership too: OWNER is a member of
+    // `outsider_project` (added by `Save`), OUTSIDER is not a member of `solo_project`.
     set_grant(&pool, OUTSIDER, "projects.view", "all").await;
     set_grant(&pool, OUTSIDER, "projects.edit", "all").await;
     for op in [
@@ -275,10 +260,9 @@ async fn upload_download_and_unlink_enforce_scoped_capabilities_and_membership(p
         AttachmentOperation::Upload,
         AttachmentOperation::Unlink,
     ] {
-        assert!(
-            check_attachment(&ctx(&pool, &OUTSIDER_HASH), solo_task, op)
-                .await
-                .is_ok()
+        assert_eq!(
+            check_attachment(&ctx(&pool, &OUTSIDER_HASH), solo_task, op).await,
+            Err(ActionError::NotFound)
         );
     }
 
@@ -317,27 +301,56 @@ async fn upload_download_and_unlink_enforce_scoped_capabilities_and_membership(p
                 .is_ok()
         );
     }
+    // Removing OWNER from `projects_member` of `outsider_project` revokes SuperAdmin access too.
+    sqlx::query("DELETE FROM projects_member WHERE project_id = $1 AND person_id = $2")
+        .bind(outsider_project)
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for op in [
+        AttachmentOperation::Download,
+        AttachmentOperation::Upload,
+        AttachmentOperation::Unlink,
+    ] {
+        assert_eq!(
+            check_attachment(&ctx(&pool, &OWNER_HASH), outsider_task, op).await,
+            Err(ActionError::NotFound)
+        );
+    }
 
     // Pure authorization checks emit no events or audit entries.
     assert_eq!(counts(&pool).await, before);
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
-async fn recheck_on_each_call_reflects_revoked_membership_team_and_role_deny(pool: PgPool) {
+async fn recheck_on_each_call_reflects_revoked_membership_across_all_scopes_and_role_deny(
+    pool: PgPool,
+) {
     fixture(&pool, "team").await;
     set_grant(&pool, MATE, "projects.view", "own").await;
     set_grant(&pool, MATE, "projects.edit", "own").await;
     let p = project(&pool, &OWNER_HASH, "Revocable", vec![MATE]).await;
     let t = task(&pool, &OWNER_HASH, p, "Attachable", MATE).await;
 
-    // 1. Allowed initially (e.g. before accepting upload bytes).
-    assert!(
-        check_op(&ctx(&pool, &MATE_HASH), t, AttachmentOperation::Upload)
-            .await
-            .is_ok()
-    );
+    // 1. Allowed initially across own, team, and all while MATE is a member.
+    for scope in ["own", "team", "all"] {
+        set_grant(&pool, MATE, "projects.view", scope).await;
+        set_grant(&pool, MATE, "projects.edit", scope).await;
+        for op in [
+            AttachmentOperation::Upload,
+            AttachmentOperation::Download,
+            AttachmentOperation::Unlink,
+        ] {
+            assert!(
+                check_op(&ctx(&pool, &MATE_HASH), t, op).await.is_ok(),
+                "expected allowed for member under scope {scope} and {op:?}"
+            );
+        }
+    }
 
-    // 2. Revoking project membership via project_save immediately refuses on recheck (e.g. before publish).
+    // 2. Revoking project membership via project_save immediately refuses on recheck even with
+    // `team` and `all` scopes across all three operations (e.g. before publish).
     run::<Save>(
         &ctx(&pool, &OWNER_HASH),
         ProjectInput {
@@ -350,15 +363,20 @@ async fn recheck_on_each_call_reflects_revoked_membership_team_and_role_deny(poo
     )
     .await
     .unwrap();
-    for op in [
-        AttachmentOperation::Upload,
-        AttachmentOperation::Download,
-        AttachmentOperation::Unlink,
-    ] {
-        assert_eq!(
-            check_attachment(&ctx(&pool, &MATE_HASH), t, op).await,
-            Err(ActionError::NotFound)
-        );
+    for scope in ["own", "team", "all"] {
+        set_grant(&pool, MATE, "projects.view", scope).await;
+        set_grant(&pool, MATE, "projects.edit", scope).await;
+        for op in [
+            AttachmentOperation::Upload,
+            AttachmentOperation::Download,
+            AttachmentOperation::Unlink,
+        ] {
+            assert_eq!(
+                check_attachment(&ctx(&pool, &MATE_HASH), t, op).await,
+                Err(ActionError::NotFound),
+                "expected NotFound after revocation under scope {scope} and {op:?}"
+            );
+        }
     }
 
     // 3. Re-add member, then verify two calls in the same caller transaction work even after
@@ -405,34 +423,47 @@ async fn recheck_on_each_call_reflects_revoked_membership_team_and_role_deny(poo
         tx.rollback().await.unwrap();
     }
 
-    // 4. Team revocation (archiving the team) drops team-scoped access immediately.
-    set_grant(&pool, MATE, "projects.view", "team").await;
-    set_grant(&pool, MATE, "projects.edit", "team").await;
-    let solo = project(&pool, &OWNER_HASH, "Solo", vec![]).await;
-    let solo_task = task(&pool, &OWNER_HASH, solo, "Solo task", OWNER).await;
-    assert!(
-        check_op(
-            &ctx(&pool, &MATE_HASH),
-            solo_task,
-            AttachmentOperation::Upload,
-        )
-        .await
-        .is_ok()
-    );
-    sqlx::query("UPDATE team SET archived = true")
-        .execute(&pool)
+    // 4. Concurrent membership revocation (holding projects_project FOR UPDATE as project_save
+    // does) blocks authorization under FOR SHARE OF t, p and sees the revocation before
+    // returning, so revocation cannot race publication.
+    set_grant(&pool, MATE, "projects.view", "all").await;
+    set_grant(&pool, MATE, "projects.edit", "all").await;
+    let mut revoke_tx = pool.begin().await.unwrap();
+    let _locked: Uuid =
+        sqlx::query_scalar("SELECT owner_id FROM projects_project WHERE id = $1 FOR UPDATE")
+            .bind(p)
+            .fetch_one(&mut *revoke_tx)
+            .await
+            .unwrap();
+    sqlx::query("DELETE FROM projects_member WHERE project_id = $1 AND person_id = $2")
+        .bind(p)
+        .bind(MATE)
+        .execute(&mut *revoke_tx)
         .await
         .unwrap();
-    for op in [
-        AttachmentOperation::Upload,
-        AttachmentOperation::Download,
-        AttachmentOperation::Unlink,
-    ] {
-        assert_eq!(
-            check_attachment(&ctx(&pool, &MATE_HASH), solo_task, op).await,
-            Err(ActionError::NotFound)
-        );
-    }
+    let pool_clone = pool.clone();
+    let auth_handle = tokio::spawn(async move {
+        let mate_ctx = ctx(&pool_clone, &MATE_HASH);
+        check_op(&mate_ctx, t, AttachmentOperation::Upload).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!auth_handle.is_finished());
+    revoke_tx.commit().await.unwrap();
+    assert_eq!(auth_handle.await.unwrap(), Err(ActionError::NotFound));
+
+    // Re-add MATE for role_deny checks below.
+    run::<Save>(
+        &ctx(&pool, &OWNER_HASH),
+        ProjectInput {
+            id: Some(p),
+            name: "Revocable".into(),
+            starts_on: None,
+            ends_on: None,
+            members: vec![MATE],
+        },
+    )
+    .await
+    .unwrap();
 
     // 5. role_deny overrides grants immediately: denying projects.edit blocks upload/unlink,
     // while denying projects.view blocks download, upload, and unlink.
@@ -501,8 +532,8 @@ async fn absent_cross_company_inaccessible_and_plugin_states_return_expected_ref
 ) {
     fixture(&pool, "all").await;
     set_grant(&pool, OWNER, "projects.view", "all").await;
-    set_grant(&pool, MATE, "projects.view", "own").await;
-    set_grant(&pool, MATE, "projects.edit", "own").await;
+    set_grant(&pool, MATE, "projects.view", "all").await;
+    set_grant(&pool, MATE, "projects.edit", "all").await;
 
     let solo_project = project(&pool, &OWNER_HASH, "Solo", vec![]).await;
     let inaccessible_task = task(&pool, &OWNER_HASH, solo_project, "Private", OWNER).await;
@@ -522,7 +553,7 @@ async fn absent_cross_company_inaccessible_and_plugin_states_return_expected_ref
     .unwrap();
 
     // Absent, cross-company (even under Scope::All), and inaccessible same-company tasks
-    // all yield the exact same refusal: ActionError::NotFound.
+    // (including non-member with Scope::All) all yield the exact same refusal: ActionError::NotFound.
     for op in [
         AttachmentOperation::Download,
         AttachmentOperation::Upload,
@@ -644,8 +675,8 @@ async fn attachment_authorization_runs_under_deployed_app_grants(pool: PgPool) {
     fixture(&pool, "own").await;
     set_grant(&pool, OWNER, "projects.view", "all").await;
     set_grant(&pool, OWNER, "projects.edit", "all").await;
-    set_grant(&pool, MATE, "projects.view", "own").await;
-    set_grant(&pool, MATE, "projects.edit", "own").await;
+    set_grant(&pool, MATE, "projects.view", "all").await;
+    set_grant(&pool, MATE, "projects.edit", "all").await;
 
     let crew_project = project(&pool, &OWNER_HASH, "Crew", vec![MATE]).await;
     let crew_task = task(&pool, &OWNER_HASH, crew_project, "Shared", MATE).await;
@@ -685,7 +716,7 @@ async fn attachment_authorization_runs_under_deployed_app_grants(pool: PgPool) {
         );
     }
 
-    // Absent, foreign, and inaccessible tasks return NotFound under app role.
+    // Absent, foreign, and inaccessible tasks (even under Scope::All) return NotFound under app role.
     for target in [absent_task, foreign_task, solo_task] {
         assert_eq!(
             check_op(&app_mate, target, AttachmentOperation::Download).await,
@@ -703,7 +734,7 @@ async fn attachment_authorization_runs_under_deployed_app_grants(pool: PgPool) {
         Err(ActionError::Denied)
     );
 
-    // Revoked membership immediately returns NotFound under app role.
+    // Revoked membership immediately returns NotFound under app role even with `all` scope.
     sqlx::query("DELETE FROM projects_member WHERE project_id = $1 AND person_id = $2")
         .bind(crew_project)
         .bind(MATE)

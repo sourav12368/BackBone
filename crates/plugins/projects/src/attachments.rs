@@ -2,8 +2,8 @@
 //!
 //! Runs inside the caller's transaction, verifying live company binding, plugin state,
 //! scoped capability (`projects.view` for download; `projects.edit` for upload and unlink),
-//! and current project membership or scope on the task. Absent, cross-company, and
-//! inaccessible tasks all return `ActionError::NotFound` to avoid an existence oracle.
+//! and current project membership on the task. Absent, cross-company, and inaccessible
+//! tasks all return `ActionError::NotFound` to avoid an existence oracle.
 use crate::ID;
 use crate::actions::tasks::is_member;
 use backbone_core::actions::{ActionError, Ctx, Scope, Tx, authorize_read};
@@ -60,9 +60,9 @@ impl fmt::Debug for TaskAttachmentAccess {
 /// Verify inside the caller's transaction that the caller may perform `operation` on
 /// attachments for `task_id`.
 ///
-/// Re-checks live plugin state, active non-erased caller/company binding, scoped
-/// capability (`projects.view` for download, `projects.edit` for upload/unlink) including
-/// `role_deny`, and current project membership/scope on every call. Returns
+/// Re-checks live plugin state, active non-erased caller/company binding, capability
+/// (`projects.view` for download, `projects.edit` for upload/unlink) including `role_deny`,
+/// and current project membership on every call (even with `team` or `all` scope). Returns
 /// `ActionError::NotFound` uniformly for absent, cross-company, and inaccessible tasks.
 pub async fn authorize_task_attachment(
     ctx: &Ctx<'_>,
@@ -78,8 +78,11 @@ pub async fn authorize_task_attachment(
     let company_id = access.company_id(tx).await?;
 
     // Lock only within the caller's live company so foreign tasks are never locked.
-    let task = sqlx::query!(
-        "SELECT t.project_id, p.owner_id, t.assignee_id
+    // Holding FOR SHARE on `projects_project` serializes against `projects.project_save`
+    // (`FOR UPDATE` on `projects_project`) before the subsequent membership check runs under
+    // a fresh READ COMMITTED snapshot.
+    let project_id = sqlx::query_scalar!(
+        "SELECT t.project_id
          FROM projects_task t
          JOIN projects_project p ON p.id = t.project_id
          JOIN company c ON c.id = p.company_id
@@ -92,23 +95,13 @@ pub async fn authorize_task_attachment(
     .await?
     .ok_or(ActionError::NotFound)?;
 
-    let allowed = match access.scope {
-        Scope::All => true,
-        Scope::Own => is_member(task.project_id, access.actor, tx).await?,
-        Scope::Team => {
-            is_member(task.project_id, access.actor, tx).await?
-                || access.covers(task.owner_id, tx).await?
-                || (matches!(operation, AttachmentOperation::Download)
-                    && access.covers(task.assignee_id, tx).await?)
-        }
-    };
-    if !allowed {
+    if !is_member(project_id, access.actor, tx).await? {
         return Err(ActionError::NotFound);
     }
 
     Ok(TaskAttachmentAccess {
         company_id,
-        project_id: task.project_id,
+        project_id,
         task_id,
         actor: access.actor,
         scope: access.scope,
