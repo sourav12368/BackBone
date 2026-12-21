@@ -974,7 +974,7 @@ async fn reconciliation_maps_current_rows_including_completed_tasks_and_revision
     };
 
     fixture(&pool).await;
-    grant(&pool, ALICE, "my_work.view", "own").await;
+    grant(&pool, ALICE, "my_work.view", "all").await;
     grant(&pool, ALICE, "projects.view", "all").await;
     grant(&pool, ALICE, "projects.edit", "all").await;
 
@@ -1252,7 +1252,7 @@ async fn reconciliation_pages_stably_and_enforces_opaque_cursor_and_company_isol
     use backbone_plugin_my_work::projection::TaskSnapshot;
 
     fixture(&pool).await;
-    grant(&pool, ALICE, "my_work.view", "own").await;
+    grant(&pool, ALICE, "my_work.view", "all").await;
     grant(&pool, ALICE, "projects.view", "all").await;
 
     sqlx::raw_sql(
@@ -1480,7 +1480,7 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
         .await;
     }
 
-    // Grant Bob both My Work and all-scope Projects access through a role.
+    // Grant Bob both My Work and Projects all-scope access through a role.
     let role_id = Uuid::now_v7();
     sqlx::query("INSERT INTO role (id, created_by, name) VALUES ($1, $2, 'Reconciler')")
         .bind(role_id)
@@ -1490,7 +1490,7 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
         .unwrap();
     sqlx::query(
         "INSERT INTO role_grant (id, created_by, role_id, capability, scope) VALUES
-         (gen_random_uuid(), $1, $2, 'my_work.view', 'own'),
+         (gen_random_uuid(), $1, $2, 'my_work.view', 'all'),
          (gen_random_uuid(), $1, $2, 'projects.view', 'all')",
     )
     .bind(ALICE)
@@ -1513,7 +1513,7 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
     let app_bob = ctx(&app, &BOB_HASH);
     let app_outsider = ctx(&app, &OUTSIDER_HASH);
 
-    // Page 1 succeeds with the role active.
+    // Page 1 succeeds with both all-scope role grants active.
     let page1 = reconciliation_tasks(
         &app_bob,
         ReconciliationQuery {
@@ -1545,7 +1545,7 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
         Err(ActionError::Denied)
     );
 
-    // Restoring the role allows page 2, then adding a role_deny on my_work.view denies page 3.
+    // Restoring the role allows page 2.
     sqlx::query(
         "INSERT INTO person_role (id, created_by, person_id, role_id)
          VALUES (gen_random_uuid(), $1, $2, $3)",
@@ -1568,39 +1568,51 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
     assert_eq!(page2.items.len(), 1);
     let cursor2 = page2.next_after.unwrap();
 
-    sqlx::query(
-        "INSERT INTO role_deny (id, created_by, role_id, capability, source)
-         VALUES (gen_random_uuid(), $1, $2, 'my_work.view', 'owner_switch')",
-    )
-    .bind(ALICE)
-    .bind(role_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        reconciliation_tasks(
-            &app_bob,
-            ReconciliationQuery {
-                after: Some(cursor2),
-                limit: Some(1),
-            },
-        )
-        .await,
-        Err(ActionError::Denied)
-    );
+    // Downgrading either my_work.view or projects.view to own or team independently denies page 3,
+    // while personal_tasks continues to accept own and team scopes.
+    for capability in ["my_work.view", "projects.view"] {
+        for scope in ["own", "team"] {
+            sqlx::query("UPDATE role_grant SET scope = $1 WHERE role_id = $2 AND capability = $3")
+                .bind(scope)
+                .bind(role_id)
+                .bind(capability)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                reconciliation_tasks(
+                    &app_bob,
+                    ReconciliationQuery {
+                        after: Some(cursor2),
+                        limit: Some(1),
+                    },
+                )
+                .await,
+                Err(ActionError::Denied)
+            );
+            assert!(
+                personal_tasks(&app_bob, PersonalTaskQuery::default())
+                    .await
+                    .is_ok()
+            );
+        }
+        sqlx::query("UPDATE role_grant SET scope = 'all' WHERE role_id = $1 AND capability = $2")
+            .bind(role_id)
+            .bind(capability)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 
-    // Removing the role_deny and downgrading projects.view to team or own denies reconciliation.
-    sqlx::query("DELETE FROM role_deny WHERE role_id = $1")
-        .bind(role_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    for scope in ["team", "own"] {
+    // Adding a role_deny on either capability between pages denies page 3.
+    for capability in ["my_work.view", "projects.view"] {
         sqlx::query(
-            "UPDATE role_grant SET scope = $1 WHERE role_id = $2 AND capability = 'projects.view'",
+            "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+             VALUES (gen_random_uuid(), $1, $2, $3, 'owner_switch')",
         )
-        .bind(scope)
+        .bind(ALICE)
         .bind(role_id)
+        .bind(capability)
         .execute(&pool)
         .await
         .unwrap();
@@ -1615,16 +1627,45 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
             .await,
             Err(ActionError::Denied)
         );
+        sqlx::query("DELETE FROM role_deny WHERE role_id = $1 AND capability = $2")
+            .bind(role_id)
+            .bind(capability)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
-    // Restoring projects.view = all succeeds on page 3, and removing my_work.view denies.
-    sqlx::query(
-        "UPDATE role_grant SET scope = 'all' WHERE role_id = $1 AND capability = 'projects.view'",
-    )
-    .bind(role_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    // Revoking either my_work.view or projects.view between pages denies page 3, then restoring both succeeds.
+    for capability in ["my_work.view", "projects.view"] {
+        sqlx::query("DELETE FROM role_grant WHERE role_id = $1 AND capability = $2")
+            .bind(role_id)
+            .bind(capability)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reconciliation_tasks(
+                &app_bob,
+                ReconciliationQuery {
+                    after: Some(cursor2),
+                    limit: Some(1),
+                },
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+        sqlx::query(
+            "INSERT INTO role_grant (id, created_by, role_id, capability, scope)
+             VALUES (gen_random_uuid(), $1, $2, $3, 'all')",
+        )
+        .bind(ALICE)
+        .bind(role_id)
+        .bind(capability)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
     let page3 = reconciliation_tasks(
         &app_bob,
         ReconciliationQuery {
@@ -1636,25 +1677,6 @@ async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pag
     .unwrap();
     assert_eq!(page3.items.len(), 1);
     assert_eq!(page3.next_after, None);
-
-    sqlx::query("DELETE FROM role_grant WHERE role_id = $1 AND capability = 'my_work.view'")
-        .bind(role_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        reconciliation_tasks(&app_bob, ReconciliationQuery::default()).await,
-        Err(ActionError::Denied)
-    );
-    sqlx::query(
-        "INSERT INTO role_grant (id, created_by, role_id, capability, scope)
-         VALUES (gen_random_uuid(), $1, $2, 'my_work.view', 'own')",
-    )
-    .bind(ALICE)
-    .bind(role_id)
-    .execute(&pool)
-    .await
-    .unwrap();
 
     // Disabling either plugin refuses with PluginDisabled.
     for plugin in ["my_work", "projects"] {

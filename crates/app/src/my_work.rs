@@ -136,7 +136,7 @@ pub struct ReconciliationPage {
 
 async fn authenticate_caller(
     ctx: &Ctx<'_>,
-    required_projects_scope: Option<Scope>,
+    required_scope: Option<Scope>,
 ) -> Result<(Uuid, Uuid), ActionError> {
     let mut tx = ctx.pool.begin().await?;
     let my_work = authorize_read(ctx, backbone_plugin_my_work::ID, "my_work.view", &mut tx).await?;
@@ -146,8 +146,8 @@ async fn authenticate_caller(
     if projects.actor != my_work.actor {
         return Err(ActionError::Denied);
     }
-    if let Some(required) = required_projects_scope
-        && projects.scope != required
+    if let Some(required) = required_scope
+        && (my_work.scope != required || projects.scope != required)
     {
         return Err(ActionError::Denied);
     }
