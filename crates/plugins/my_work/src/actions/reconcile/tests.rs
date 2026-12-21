@@ -446,7 +446,8 @@ async fn applies_upsert_reassignment_completion_reopen_and_writes_single_referen
         );
     }
 
-    let audits: Vec<(Option<Uuid>, String, Uuid, Option<String>, Option<String>)> = sqlx::query_as(
+    type AuditRow = (Option<Uuid>, String, Uuid, Option<String>, Option<String>);
+    let audits: Vec<AuditRow> = sqlx::query_as(
         "SELECT actor, action, subject, before::text, after::text FROM audit_entry ORDER BY id ASC",
     )
     .fetch_all(&pool)
