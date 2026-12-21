@@ -1613,3 +1613,596 @@ async fn visible_task_references_prevents_oracle_isolates_companies_and_runs_und
         Err(ActionError::Denied)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn leased_task_reference_refuses_unsupported_expired_mismatched_foreign_and_unactivated_cases_under_app_role(
+    pool: PgPool,
+) {
+    use crate::actions::board::{Move, MoveInput};
+    use backbone_core::actions::deliveries::{self, ClaimInput, ClaimedDelivery, FanOutInput};
+    use backbone_core::actions::run;
+    use serde_json::json;
+
+    fixture(&pool, "all").await;
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','my_work',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','leads',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','whatsapp',true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let p = project(&pool, &OWNER_HASH, "Leased Job", vec![MATE]).await;
+    let t = task(&pool, &OWNER_HASH, p, "Leased Task", MATE, "2027-04-01").await;
+    let t2 = task(
+        &pool,
+        &OWNER_HASH,
+        p,
+        "Leased Task Two",
+        OWNER,
+        "2027-04-04",
+    )
+    .await;
+    run::<TaskSave>(
+        &ctx(&pool, &OWNER_HASH),
+        TaskInput {
+            id: Some(t),
+            project: p,
+            title: "Leased Task Updated".into(),
+            assignee: MATE,
+            due_on: "2027-04-02".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &OWNER_HASH),
+        MoveInput {
+            task: t,
+            to: Column::Doing,
+        },
+    )
+    .await
+    .unwrap();
+
+    foreign_company(&pool).await;
+    let foreign_task = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_00f3);
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on,status)
+         VALUES ($1,$2,$3,$2,'Foreign Leased','2027-04-03','todo')",
+    )
+    .bind(foreign_task)
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ev_foreign = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id,created_by,company_id,kind,subject,payload)
+         VALUES ($1,$2,$3,'task.updated',$4,$5)",
+    )
+    .bind(ev_foreign)
+    .bind(FOREIGN)
+    .bind(Uuid::from_u128(0xa2))
+    .bind(foreign_task)
+    .bind(json!({"version": 1, "company_id": Uuid::from_u128(0xa2), "revision": 1}))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ev_created: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'task.created' AND subject = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(t)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ev_created_2: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'task.created' AND subject = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(t2)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ev_updated: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'task.updated' AND subject = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(t)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ev_moved: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'task.moved' AND subject = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(t)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ev_project_created: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'project.created' AND subject = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(p)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Non-task event emitted for whatsapp/leads so a genuine registered delivery exists for `leads`.
+    let ev_whatsapp = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id,created_by,company_id,kind,subject,payload)
+         VALUES ($1,$2,$3,'whatsapp.message_received',$4,'{}'::jsonb)",
+    )
+    .bind(ev_whatsapp)
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    deliveries::fan_out(
+        &app,
+        FanOutInput {
+            company_id: COMPANY,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    let leads_claimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: COMPANY,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(leads_claimed.len(), 1);
+    let leads_lease = leads_claimed[0].lease();
+
+    async fn insert_active_delivery(
+        pool: &PgPool,
+        company_id: Uuid,
+        event_id: Uuid,
+        subscriber: &str,
+        plugin: &str,
+        subject: Uuid,
+        kind: &str,
+    ) -> ClaimedDelivery {
+        let delivery_id = Uuid::now_v7();
+        let lease_token = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO event_delivery
+                (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 seconds',1)",
+        )
+        .bind(delivery_id)
+        .bind(OWNER)
+        .bind(company_id)
+        .bind(event_id)
+        .bind(subscriber)
+        .bind(plugin)
+        .bind(lease_token)
+        .execute(pool)
+        .await
+        .unwrap();
+        ClaimedDelivery {
+            id: delivery_id,
+            company_id,
+            event_id,
+            kind: kind.into(),
+            subject,
+            subscriber: subscriber.into(),
+            plugin: plugin.into(),
+            attempts: 1,
+            lease_token,
+            lease_expires_at: String::new(),
+        }
+    }
+
+    let d_created = insert_active_delivery(
+        &pool,
+        COMPANY,
+        ev_created,
+        "my_work",
+        "my_work",
+        t,
+        "task.created",
+    )
+    .await;
+    let d_created_active = insert_active_delivery(
+        &pool,
+        COMPANY,
+        ev_created_2,
+        "my_work",
+        "my_work",
+        t2,
+        "task.created",
+    )
+    .await;
+    let d_updated = insert_active_delivery(
+        &pool,
+        COMPANY,
+        ev_updated,
+        "my_work",
+        "my_work",
+        t,
+        "task.updated",
+    )
+    .await;
+    let d_moved = insert_active_delivery(
+        &pool,
+        COMPANY,
+        ev_moved,
+        "my_work",
+        "my_work",
+        t,
+        "task.moved",
+    )
+    .await;
+    let d_project = insert_active_delivery(
+        &pool,
+        COMPANY,
+        ev_project_created,
+        "my_work",
+        "my_work",
+        p,
+        "project.created",
+    )
+    .await;
+    let d_whatsapp_my_work = insert_active_delivery(
+        &pool,
+        COMPANY,
+        ev_whatsapp,
+        "my_work",
+        "my_work",
+        Uuid::now_v7(),
+        "whatsapp.message_received",
+    )
+    .await;
+    let d_cross_company = insert_active_delivery(
+        &pool,
+        COMPANY,
+        ev_foreign,
+        "my_work",
+        "my_work",
+        foreign_task,
+        "task.updated",
+    )
+    .await;
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // 1. Non-my_work subscriber (even with a genuine active lease) and unsupported event kinds are refused.
+    assert_eq!(
+        leased_task_reference(&app, &leads_lease).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        leased_task_reference(&app, &d_project.lease()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        leased_task_reference(&app, &d_whatsapp_my_work.lease()).await,
+        Err(ActionError::Denied)
+    );
+
+    // 2. Invalid / nil lease fields and missing deliveries are refused.
+    let mut nil_token = d_created.clone();
+    nil_token.lease_token = Uuid::nil();
+    assert_eq!(
+        leased_task_reference(&app, &nil_token.lease()).await,
+        Err(ActionError::Invalid)
+    );
+    let mut missing = d_created.clone();
+    missing.id = Uuid::now_v7();
+    assert_eq!(
+        leased_task_reference(&app, &missing.lease()).await,
+        Err(ActionError::NotFound)
+    );
+
+    // 3. Mismatched lease token -> Conflict; mismatched event/subscriber/plugin/company -> Denied.
+    let mut mismatched_token = d_created.clone();
+    mismatched_token.lease_token = Uuid::now_v7();
+    assert_eq!(
+        leased_task_reference(&app, &mismatched_token.lease()).await,
+        Err(ActionError::Conflict)
+    );
+    let mut swapped_event = d_created.clone();
+    swapped_event.event_id = ev_updated;
+    assert_eq!(
+        leased_task_reference(&app, &swapped_event.lease()).await,
+        Err(ActionError::Denied)
+    );
+    let mut swapped_sub = d_created.clone();
+    swapped_sub.subscriber = "leads".into();
+    assert_eq!(
+        leased_task_reference(&app, &swapped_sub.lease()).await,
+        Err(ActionError::Denied)
+    );
+    let mut swapped_plugin = d_created.clone();
+    swapped_plugin.plugin = "projects".into();
+    assert_eq!(
+        leased_task_reference(&app, &swapped_plugin.lease()).await,
+        Err(ActionError::Denied)
+    );
+
+    // 4. Foreign company and cross-company event deliveries are refused.
+    let mut foreign_company_lease = d_created.clone();
+    foreign_company_lease.company_id = Uuid::from_u128(0xa2);
+    assert_eq!(
+        leased_task_reference(&app, &foreign_company_lease.lease()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        leased_task_reference(&app, &d_cross_company.lease()).await,
+        Err(ActionError::Denied)
+    );
+
+    // 5. Expired, delivered (acked), and quarantined leases are refused with Conflict.
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = $1",
+    )
+    .bind(d_created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leased_task_reference(&app, &d_created.lease()).await,
+        Err(ActionError::Conflict)
+    );
+
+    sqlx::query(
+        "UPDATE event_delivery
+         SET status = 'delivered', lease_token = NULL, lease_expires_at = NULL, delivered_at = clock_timestamp()
+         WHERE id = $1",
+    )
+    .bind(d_created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leased_task_reference(&app, &d_created.lease()).await,
+        Err(ActionError::Conflict)
+    );
+
+    sqlx::query(
+        "UPDATE event_delivery
+         SET status = 'quarantined', lease_token = NULL, lease_expires_at = NULL,
+             delivered_at = NULL, quarantined_at = clock_timestamp(), error_code = 'delivery.poison_event'
+         WHERE id = $1",
+    )
+    .bind(d_created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leased_task_reference(&app, &d_created.lease()).await,
+        Err(ActionError::Conflict)
+    );
+
+    // 6. While `my_work` has no activated `listens` entries in `plugin.toml` (no early manifest
+    //    activation and no test-only production bypass), active `my_work` leases for
+    //    `task.created`/`task.updated`/`task.moved` fail closed at `verify_registered_subscription`
+    //    with Denied, including when `projects` or `my_work` is disabled.
+    for d in [&d_created_active, &d_updated, &d_moved] {
+        assert_eq!(
+            leased_task_reference(&app, &d.lease()).await,
+            Err(ActionError::Denied)
+        );
+    }
+
+    sqlx::query("UPDATE plugin_state SET enabled = false WHERE plugin = 'projects'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        leased_task_reference(&app, &d_updated.lease()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::raw_sql(
+        "UPDATE plugin_state SET enabled = true WHERE plugin = 'projects';
+         UPDATE plugin_state SET enabled = false WHERE plugin = 'my_work';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leased_task_reference(&app, &d_moved.lease()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Pure read: no events or audit entries created.
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_after: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before);
+    assert_eq!(event_after, event_before);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn fetch_leased_task_reference_resolves_verified_subject_without_titles_under_app_role(
+    pool: PgPool,
+) {
+    use crate::actions::board::{Move, MoveInput};
+    use backbone_core::actions::deliveries::LeasedEventReference;
+    use backbone_core::actions::run;
+    use std::collections::BTreeSet;
+
+    assert!(is_supported_leased_task_event("task.created"));
+    assert!(is_supported_leased_task_event("task.updated"));
+    assert!(is_supported_leased_task_event("task.moved"));
+    for unsupported in [
+        "",
+        "project.created",
+        "project.updated",
+        "checklist.changed",
+        "comment.added",
+        "time.logged",
+        "task.completed",
+        "task.deleted",
+        "whatsapp.message_received",
+    ] {
+        assert!(
+            !is_supported_leased_task_event(unsupported),
+            "unexpectedly accepted {unsupported}"
+        );
+    }
+
+    fixture(&pool, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Sensitive Project Name", vec![MATE]).await;
+    let t = task(
+        &pool,
+        &OWNER_HASH,
+        p,
+        "Sensitive Task Title",
+        OWNER,
+        "2027-04-01",
+    )
+    .await;
+    run::<TaskSave>(
+        &ctx(&pool, &OWNER_HASH),
+        TaskInput {
+            id: Some(t),
+            project: p,
+            title: "Sensitive Task Renamed".into(),
+            assignee: MATE,
+            due_on: "2027-04-15".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &OWNER_HASH),
+        MoveInput {
+            task: t,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+
+    foreign_company(&pool).await;
+    let foreign_task = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_00f4);
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on,status)
+         VALUES ($1,$2,$3,$2,'Foreign Secret','2027-04-20','todo')",
+    )
+    .bind(foreign_task)
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let mut tx = app.begin().await.unwrap();
+
+    let verified = LeasedEventReference {
+        company_id: COMPANY,
+        delivery_id: Uuid::now_v7(),
+        event_id: Uuid::now_v7(),
+        kind: "task.moved".into(),
+        subject: t,
+    };
+    let resolved = fetch_leased_task_reference(&verified, &mut tx)
+        .await
+        .unwrap()
+        .expect("task present in verified company");
+    assert_eq!(
+        resolved,
+        TaskReference {
+            id: t,
+            company_id: COMPANY,
+            revision: 3,
+            assignee: MATE,
+            due_on: "2027-04-15".into(),
+            status: Column::Done,
+        }
+    );
+
+    let json = serde_json::to_value(&resolved).unwrap();
+    let encoded = json.to_string();
+    for forbidden in ["Sensitive", "Owner", "Mate", "Foreign"] {
+        assert!(!encoded.contains(forbidden), "leaked {forbidden}");
+    }
+    let keys: BTreeSet<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "assignee",
+            "company_id",
+            "due_on",
+            "id",
+            "revision",
+            "status"
+        ])
+    );
+
+    // Cross-company and deleted/missing tasks yield Ok(None), never foreign data.
+    let cross_company = LeasedEventReference {
+        company_id: COMPANY,
+        delivery_id: Uuid::now_v7(),
+        event_id: Uuid::now_v7(),
+        kind: "task.updated".into(),
+        subject: foreign_task,
+    };
+    assert_eq!(
+        fetch_leased_task_reference(&cross_company, &mut tx)
+            .await
+            .unwrap(),
+        None
+    );
+    let missing_task = LeasedEventReference {
+        company_id: COMPANY,
+        delivery_id: Uuid::now_v7(),
+        event_id: Uuid::now_v7(),
+        kind: "task.created".into(),
+        subject: Uuid::now_v7(),
+    };
+    assert_eq!(
+        fetch_leased_task_reference(&missing_task, &mut tx)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let nil_subject = LeasedEventReference {
+        company_id: COMPANY,
+        delivery_id: Uuid::now_v7(),
+        event_id: Uuid::now_v7(),
+        kind: "task.created".into(),
+        subject: Uuid::nil(),
+    };
+    assert_eq!(
+        fetch_leased_task_reference(&nil_subject, &mut tx).await,
+        Err(ActionError::Invalid)
+    );
+    tx.commit().await.unwrap();
+}

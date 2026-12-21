@@ -1,8 +1,12 @@
 //! Reads. Every query resolves the caller's scope first and filters in SQL.
 use crate::actions::board::Column;
+use backbone_core::actions::deliveries::{
+    ConsumerLease, LeasedEventReference, authorize_consumer_read,
+};
 use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, Validate, authorize_read};
 use backbone_core::dates;
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 const LIMIT: i64 = 200;
@@ -409,6 +413,67 @@ pub async fn visible_task_references(
             )
         })
         .collect()
+}
+
+const MY_WORK_SUBSCRIBER: &str = "my_work";
+
+fn is_supported_leased_task_event(kind: &str) -> bool {
+    matches!(kind, "task.created" | "task.updated" | "task.moved")
+}
+
+async fn fetch_leased_task_reference(
+    event: &LeasedEventReference,
+    tx: &mut Tx<'_>,
+) -> Result<Option<TaskReference>, ActionError> {
+    if event.company_id.is_nil() || event.subject.is_nil() {
+        return Err(ActionError::Invalid);
+    }
+    let row = sqlx::query!(
+        r#"SELECT t.id, p.company_id, t.revision, t.assignee_id, t.due_on::text AS "due_on!", t.status
+           FROM projects_task t
+           JOIN projects_project p ON p.id = t.project_id
+           WHERE t.id = $1 AND p.company_id = $2"#,
+        event.subject,
+        event.company_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|r| {
+        build_task_reference(
+            r.id,
+            r.company_id,
+            r.revision,
+            r.assignee_id,
+            r.due_on,
+            &r.status,
+        )
+    })
+    .transpose()
+}
+
+/// Resolve the current bounded [`TaskReference`] for a verified Projects task event lease
+/// (ADR 0031, ADR 0032).
+///
+/// Verifies `lease` via [`authorize_consumer_read`] with `projects` in the same database
+/// transaction, accepts only the registered `my_work` subscriber for `task.created`,
+/// `task.updated`, and `task.moved`, never accepts a caller-supplied task ID or company, and
+/// returns the current task reference (or `None` if removed) solely from the verified stored
+/// event subject and company without titles or names.
+pub async fn leased_task_reference(
+    pool: &PgPool,
+    lease: &ConsumerLease,
+) -> Result<Option<TaskReference>, ActionError> {
+    let mut tx = pool.begin().await?;
+    let event = authorize_consumer_read(lease, crate::ID, &mut tx).await?;
+    if lease.subscriber() != MY_WORK_SUBSCRIBER
+        || lease.plugin() != MY_WORK_SUBSCRIBER
+        || !is_supported_leased_task_event(&event.kind)
+    {
+        return Err(ActionError::Denied);
+    }
+    let task = fetch_leased_task_reference(&event, &mut tx).await?;
+    tx.commit().await?;
+    Ok(task)
 }
 
 #[cfg(test)]
