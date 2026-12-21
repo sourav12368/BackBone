@@ -2820,7 +2820,7 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
             company_id: company,
             subscribers: Some(vec!["leads".into()]),
             limit: Some(10),
-            lease_ttl_ms: Some(25),
+            lease_ttl_ms: Some(60_000),
         },
     )
     .await
@@ -3067,7 +3067,15 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
         .unwrap();
 
     // 8. Expired, delivered, and quarantined leases are refused with Conflict.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = ANY($1)",
+    )
+    .bind(&[d1.id, d2.id][..])
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         run_authorized_read(&app, &d1.lease(), "whatsapp").await,
         Err(ActionError::Conflict)
