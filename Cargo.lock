@@ -358,9 +358,11 @@ dependencies = [
  "fluent-bundle",
  "hex",
  "lettre",
+ "serde_json",
  "sqlx",
  "tokio",
  "unic-langid",
+ "uuid",
  "zeroize",
 ]
 

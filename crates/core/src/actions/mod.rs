@@ -71,6 +71,8 @@ pub enum AuthorityKind {
     ResetSystem,
     /// Narrow authority for background event fan-out and delivery leasing.
     EventWorker,
+    /// Narrow authority for a registered event consumer holding an active delivery lease.
+    EventConsumer,
     /// A person proved by a reset code and a fresh authenticator code.
     ResetVerified,
     /// First-run install for an empty company.
@@ -102,6 +104,7 @@ pub enum Scope {
 pub struct Access {
     pub actor: Uuid,
     pub scope: Scope,
+    consumer: Option<deliveries::ConsumerLease>,
 }
 
 pub struct Event {
@@ -221,12 +224,24 @@ async fn access(
     Ok(Access {
         actor: row.id,
         scope,
+        consumer: None,
     })
 }
 
 impl Access {
-    /// Derive the caller's company from their active, non-erased person record.
+    /// Active delivery lease when dispatched under [`AuthorityKind::EventConsumer`].
+    pub fn consumer(&self) -> Option<&deliveries::ConsumerLease> {
+        self.consumer.as_ref()
+    }
+
+    /// Derive the caller's company from their active, non-erased person record,
+    /// or from the verified delivery lease for [`AuthorityKind::EventConsumer`].
     pub async fn company_id(&self, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+        if let Some(consumer) = &self.consumer
+            && self.actor == deliveries::EVENT_WORKER
+        {
+            return Ok(consumer.company_id());
+        }
         sqlx::query_scalar!(
             "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
             self.actor
@@ -287,10 +302,24 @@ where
     dispatch::<A>(ctx.pool, Authority::Session(ctx), input).await
 }
 
+/// Run a consumer action under the narrow [`AuthorityKind::EventConsumer`] authority
+/// bound to an active delivery lease.
+pub async fn run_consumer<A: Action>(
+    pool: &PgPool,
+    lease: &deliveries::ConsumerLease,
+    input: A::Input,
+) -> Result<A::Output, ActionError>
+where
+    A::Input: DeserializeOwned,
+{
+    dispatch::<A>(pool, Authority::EventConsumer(lease), input).await
+}
+
 #[derive(Clone, Copy)]
 enum Authority<'a> {
     ResetSystem,
     EventWorker,
+    EventConsumer(&'a deliveries::ConsumerLease),
     ResetVerified(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
@@ -306,23 +335,38 @@ async fn dispatch<A: Action>(
     let mut tx = pool.begin().await?;
     input.validate()?;
     lock(A::CHANGES_ACCESS, &mut tx).await?;
-    let system = matches!(authority, Authority::ResetSystem | Authority::EventWorker);
+    let system = matches!(
+        authority,
+        Authority::ResetSystem | Authority::EventWorker | Authority::EventConsumer(_)
+    );
     let mut actor = match (authority, A::AUTHORITY) {
         (Authority::ResetSystem, AuthorityKind::ResetSystem) => Access {
             actor: reset::SYSTEM,
             scope: Scope::Own,
+            consumer: None,
         },
         (Authority::EventWorker, AuthorityKind::EventWorker) => Access {
             actor: deliveries::EVENT_WORKER,
             scope: Scope::Own,
+            consumer: None,
         },
+        (Authority::EventConsumer(lease), AuthorityKind::EventConsumer) => {
+            deliveries::authorize_consumer_dispatch(A::NAME, lease, &mut tx).await?;
+            Access {
+                actor: deliveries::EVENT_WORKER,
+                scope: Scope::Own,
+                consumer: Some(lease.clone()),
+            }
+        }
         (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
             scope: Scope::Own,
+            consumer: None,
         },
         (Authority::Session(ctx), AuthorityKind::SelfSession) => Access {
             actor: self_actor(ctx, &mut tx).await?,
             scope: Scope::Own,
+            consumer: None,
         },
         (Authority::Session(ctx), AuthorityKind::Session) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
@@ -331,10 +375,12 @@ async fn dispatch<A: Action>(
         (Authority::Install(actor), AuthorityKind::Install) => Access {
             actor,
             scope: Scope::All,
+            consumer: None,
         },
         (Authority::Credentials(actor), AuthorityKind::Credentials) => Access {
             actor,
             scope: Scope::Own,
+            consumer: None,
         },
         (Authority::Revoke(hash), AuthorityKind::Revoke) => {
             let actor = sqlx::query_scalar!("SELECT person_id FROM session WHERE token_hash=$1 AND expires_at > clock_timestamp() FOR UPDATE", &hash[..])
@@ -342,6 +388,7 @@ async fn dispatch<A: Action>(
             Access {
                 actor,
                 scope: Scope::Own,
+                consumer: None,
             }
         }
         _ => return Err(ActionError::Denied),

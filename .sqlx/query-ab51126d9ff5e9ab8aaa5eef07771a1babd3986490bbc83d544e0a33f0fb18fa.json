@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE event_delivery\n            SET status = 'pending',\n                attempts = 0,\n                lease_token = NULL,\n                lease_expires_at = NULL,\n                next_attempt_at = clock_timestamp(),\n                delivered_at = NULL,\n                quarantined_at = NULL,\n                error_code = NULL,\n                updated_at = clock_timestamp()\n            WHERE id = $1\n              AND company_id = $2\n              AND status = 'quarantined'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ab51126d9ff5e9ab8aaa5eef07771a1babd3986490bbc83d544e0a33f0fb18fa"
+}
