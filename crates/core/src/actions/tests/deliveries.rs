@@ -8,13 +8,14 @@ use super::super::deliveries::{
     MAX_LEASE_TTL_MS, MAX_RETRY_BACKOFF_MS, MIN_LEASE_TTL_MS, QuarantineInput, QuarantineOutcome,
     ReceiptRecordInput, ReceiptState, ReleaseInput, ReleaseOutcome, RenewInput, ReplayInput,
     ReplayOutcome, RetryInput, RetryOutcome, Subscriber, authorize_consumer_read,
-    claim_receipt_in_tx, claim_synthetic, fan_out_checked_against_registry, fan_out_synthetic,
-    registered_subscribers, retry_backoff_ms, save_receipt_in_tx,
-    subscribers_from_registry_for_test,
+    authorize_consumer_read_with_payload,
+    authorize_consumer_read_with_payload_in_registry_for_test, claim_receipt_in_tx,
+    claim_synthetic, fan_out_checked_against_registry, fan_out_synthetic, registered_subscribers,
+    retry_backoff_ms, save_receipt_in_tx, subscribers_from_registry_for_test,
 };
 use super::super::{
-    Access, Action, ActionError, ActionEvent, Authority, AuthorityKind, Ctx, Event, Scope, Tx,
-    Validate, dispatch, run, run_consumer,
+    Access, Action, ActionError, ActionEvent, Authority, AuthorityKind, Ctx, Event, EventPayload,
+    Scope, Tx, Validate, dispatch, run, run_consumer,
 };
 use super::{ACTOR, as_app, counts, fixture};
 use crate::plugin;
@@ -3161,5 +3162,558 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     assert_eq!(
         run_authorized_read(&app, &r2.lease(), "whatsapp").await,
         Err(ActionError::Conflict)
+    );
+}
+
+async fn run_authorized_read_with_payload(
+    pool: &PgPool,
+    lease: &deliveries::ConsumerLease,
+    reader_plugin: &str,
+) -> Result<(LeasedEventReference, EventPayload), ActionError> {
+    let mut tx = pool.begin().await.unwrap();
+    let res = authorize_consumer_read_with_payload(lease, reader_plugin, &mut tx).await;
+    if res.is_ok() {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    res
+}
+
+async fn run_authorized_read_with_payload_in_registry(
+    pool: &PgPool,
+    lease: &deliveries::ConsumerLease,
+    reader_plugin: &str,
+    registry: &plugin::Registry,
+) -> Result<(LeasedEventReference, EventPayload), ActionError> {
+    let mut tx = pool.begin().await.unwrap();
+    let res = authorize_consumer_read_with_payload_in_registry_for_test(
+        lease,
+        reader_plugin,
+        registry,
+        &mut tx,
+    )
+    .await;
+    if res.is_ok() {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    res
+}
+
+fn task_subscription_registry() -> plugin::Registry {
+    let mut registry = plugin::Registry::new();
+    let ver = semver::Version::new(1, 0, 0);
+    registry.insert(
+        "my_work".into(),
+        plugin::Manifest {
+            id: "my_work".into(),
+            name: "plugin-my-work".into(),
+            version: ver.clone(),
+            requires: vec!["core>=1.0".into()],
+            optional: Vec::new(),
+            capabilities: vec![plugin::Capability {
+                id: "my_work.view".into(),
+            }],
+            menu: plugin::Menu {
+                section: "plugin-my-work".into(),
+                icon: "my_work".into(),
+            },
+            events: plugin::Events {
+                publishes: vec![
+                    "task.completed".into(),
+                    "task.overdue".into(),
+                    "duty.changed".into(),
+                    "task.reconciled".into(),
+                ],
+                listens: vec![
+                    "task.created".into(),
+                    "task.updated".into(),
+                    "task.moved".into(),
+                ],
+            },
+        },
+    );
+    registry.insert(
+        "projects".into(),
+        plugin::Manifest {
+            id: "projects".into(),
+            name: "plugin-projects".into(),
+            version: ver,
+            requires: vec!["core>=1.0".into(), "my_work>=1.0".into()],
+            optional: Vec::new(),
+            capabilities: vec![plugin::Capability {
+                id: "projects.view".into(),
+            }],
+            menu: plugin::Menu {
+                section: "plugin-projects".into(),
+                icon: "projects".into(),
+            },
+            events: plugin::Events {
+                publishes: vec![
+                    "task.created".into(),
+                    "task.updated".into(),
+                    "task.moved".into(),
+                ],
+                listens: Vec::new(),
+            },
+        },
+    );
+    registry
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn authorized_consumer_read_with_payload_verifies_typed_legacy_switches_leases_company_and_grants(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    seed_foreign_company(&pool).await;
+    let company = company_id(&pool).await;
+
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','whatsapp',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','my_work',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','projects',true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let wa_subject = Uuid::now_v7();
+    let ev_wa = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        wa_subject,
+        json!({}),
+    )
+    .await;
+    let ev_wa_bad_payload = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        Uuid::now_v7(),
+        json!({"version": 1, "company_id": company, "revision": 1}),
+    )
+    .await;
+
+    let app = as_app(&pool).await;
+    deliveries::fan_out(
+        &app,
+        FanOutInput {
+            company_id: company,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    let wa_claimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    let d_wa = wa_claimed
+        .iter()
+        .find(|d| d.event_id == ev_wa)
+        .unwrap()
+        .clone();
+    let d_wa_bad_payload = wa_claimed
+        .iter()
+        .find(|d| d.event_id == ev_wa_bad_payload)
+        .unwrap()
+        .clone();
+
+    let task_typed_subject = Uuid::now_v7();
+    let task_legacy_subject = Uuid::now_v7();
+    let ev_task_typed = insert_event(
+        &pool,
+        ACTOR,
+        "task.updated",
+        task_typed_subject,
+        json!({"version": 1, "company_id": company, "revision": 4}),
+    )
+    .await;
+    let ev_task_legacy =
+        insert_event(&pool, ACTOR, "task.updated", task_legacy_subject, json!({})).await;
+    let ev_task_payload_company_mismatch = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1,$2,$3,'task.updated',$4,$5)",
+    )
+    .bind(ev_task_payload_company_mismatch)
+    .bind(ACTOR)
+    .bind(company)
+    .bind(Uuid::now_v7())
+    .bind(json!({"version": 1, "company_id": FOREIGN_COMPANY, "revision": 2}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ev_task_unknown_version = insert_event(
+        &pool,
+        ACTOR,
+        "task.updated",
+        Uuid::now_v7(),
+        json!({"version": 2, "company_id": company, "revision": 1}),
+    )
+    .await;
+    let ev_task_foreign = insert_event(
+        &pool,
+        FOREIGN_PERSON,
+        "task.updated",
+        Uuid::now_v7(),
+        json!({"version": 1, "company_id": FOREIGN_COMPANY, "revision": 1}),
+    )
+    .await;
+
+    let task_subs = vec![
+        Subscriber::synthetic(
+            "my_work",
+            "my_work",
+            ["task.created", "task.updated", "task.moved"],
+        )
+        .unwrap(),
+    ];
+    fan_out_synthetic(&app, company, task_subs, None)
+        .await
+        .unwrap();
+    let task_claimed = claim_synthetic(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["my_work".into()]),
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    let d_task_typed = task_claimed
+        .iter()
+        .find(|d| d.event_id == ev_task_typed)
+        .unwrap()
+        .clone();
+    let d_task_legacy = task_claimed
+        .iter()
+        .find(|d| d.event_id == ev_task_legacy)
+        .unwrap()
+        .clone();
+    let d_task_payload_mismatch = task_claimed
+        .iter()
+        .find(|d| d.event_id == ev_task_payload_company_mismatch)
+        .unwrap()
+        .clone();
+    let d_task_unknown_ver = task_claimed
+        .iter()
+        .find(|d| d.event_id == ev_task_unknown_version)
+        .unwrap()
+        .clone();
+
+    let before_counts = counts(&pool).await;
+    let deliveries_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_delivery")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let receipts_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_receipt")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // 1. Production helper returns verified reference + legacy Empty payload under deployed `app` grants,
+    //    matching `authorize_consumer_read` exactly.
+    let (wa_ref, wa_payload) = run_authorized_read_with_payload(&app, &d_wa.lease(), "whatsapp")
+        .await
+        .unwrap();
+    let wa_ref_only = run_authorized_read(&app, &d_wa.lease(), "whatsapp")
+        .await
+        .unwrap();
+    assert_eq!(wa_ref, wa_ref_only);
+    assert_eq!(
+        wa_ref,
+        LeasedEventReference {
+            company_id: company,
+            delivery_id: d_wa.id,
+            event_id: ev_wa,
+            kind: "whatsapp.message_received".into(),
+            subject: wa_subject,
+        }
+    );
+    assert_eq!(wa_payload, EventPayload::Empty);
+
+    // Caller-supplied subject/kind substitutions on ClaimedDelivery are ignored.
+    let mut wa_sub = d_wa.clone();
+    wa_sub.subject = Uuid::now_v7();
+    wa_sub.kind = "task.updated".into();
+    let (wa_sub_ref, wa_sub_payload) =
+        run_authorized_read_with_payload(&app, &wa_sub.lease(), "whatsapp")
+            .await
+            .unwrap();
+    assert_eq!(wa_sub_ref, wa_ref);
+    assert_eq!(wa_sub_payload, EventPayload::Empty);
+
+    // Without manifest registration, production `authorize_consumer_read_with_payload` still fails closed.
+    assert_eq!(
+        run_authorized_read_with_payload(&app, &d_task_typed.lease(), "projects").await,
+        Err(ActionError::Denied)
+    );
+
+    // 2. Typed V1 and legacy `{}` task payloads decode together inside the transaction under deployed `app` grants.
+    let task_registry = task_subscription_registry();
+    let (task_ref, task_payload) = run_authorized_read_with_payload_in_registry(
+        &app,
+        &d_task_typed.lease(),
+        "projects",
+        &task_registry,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        task_ref,
+        LeasedEventReference {
+            company_id: company,
+            delivery_id: d_task_typed.id,
+            event_id: ev_task_typed,
+            kind: "task.updated".into(),
+            subject: task_typed_subject,
+        }
+    );
+    assert_eq!(task_payload, EventPayload::task_v1(company, 4).unwrap());
+
+    let (task_legacy_ref, task_legacy_payload) = run_authorized_read_with_payload_in_registry(
+        &app,
+        &d_task_legacy.lease(),
+        "projects",
+        &task_registry,
+    )
+    .await
+    .unwrap();
+    assert_eq!(task_legacy_ref.subject, task_legacy_subject);
+    assert_eq!(task_legacy_payload, EventPayload::Empty);
+
+    // 3. Invalid / unknown-version / inconsistent-kind payloads are refused fail-closed.
+    assert_eq!(
+        run_authorized_read_with_payload(&app, &d_wa_bad_payload.lease(), "whatsapp").await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &d_task_unknown_ver.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+
+    // 4. Company mismatch (lease company, cross-company event, and payload company_id) is refused with Denied.
+    let mut foreign_company = d_task_typed.clone();
+    foreign_company.company_id = FOREIGN_COMPANY;
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &foreign_company.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &d_task_payload_mismatch.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    let cross_delivery = Uuid::now_v7();
+    let cross_token = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event_delivery
+            (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
+         VALUES ($1,$2,$3,$4,'my_work','my_work',$5,clock_timestamp()+interval '60 seconds',1)",
+    )
+    .bind(cross_delivery)
+    .bind(ACTOR)
+    .bind(company)
+    .bind(ev_task_foreign)
+    .bind(cross_token)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cross_lease = ClaimedDelivery {
+        id: cross_delivery,
+        company_id: company,
+        event_id: ev_task_foreign,
+        kind: "task.updated".into(),
+        subject: Uuid::now_v7(),
+        subscriber: "my_work".into(),
+        plugin: "my_work".into(),
+        attempts: 1,
+        lease_token: cross_token,
+        lease_expires_at: String::new(),
+    }
+    .lease();
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &cross_lease,
+            "projects",
+            &task_registry
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // 5. Disabled publisher and subscriber return PluginDisabled on both production and typed paths.
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='whatsapp'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_authorized_read_with_payload(&app, &d_wa.lease(), "whatsapp").await,
+        Err(ActionError::PluginDisabled)
+    );
+    sqlx::raw_sql(
+        "UPDATE plugin_state SET enabled=true WHERE plugin='whatsapp';
+         UPDATE plugin_state SET enabled=false WHERE plugin='leads';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run_authorized_read_with_payload(&app, &d_wa.lease(), "whatsapp").await,
+        Err(ActionError::PluginDisabled)
+    );
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='projects'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &d_task_typed.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::PluginDisabled)
+    );
+    sqlx::raw_sql(
+        "UPDATE plugin_state SET enabled=true WHERE plugin='projects';
+         UPDATE plugin_state SET enabled=false WHERE plugin='my_work';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &d_task_typed.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::PluginDisabled)
+    );
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='my_work'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 6. Wrong or expired lease is refused fail-closed.
+    let mut wrong_token = d_task_typed.clone();
+    wrong_token.lease_token = Uuid::now_v7();
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &wrong_token.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+    let mut wrong_event = d_task_typed.clone();
+    wrong_event.event_id = ev_task_legacy;
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &wrong_event.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    let mut missing_delivery = d_task_typed.clone();
+    missing_delivery.id = Uuid::now_v7();
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &missing_delivery.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = ANY($1)",
+    )
+    .bind(&[d_wa.id, d_task_typed.id][..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run_authorized_read_with_payload(&app, &d_wa.lease(), "whatsapp").await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        run_authorized_read_with_payload_in_registry(
+            &app,
+            &d_task_typed.lease(),
+            "projects",
+            &task_registry,
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+
+    // Zero events, audit entries, deliveries, or receipts created by read checks.
+    assert_eq!(counts(&pool).await, before_counts);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_delivery")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        deliveries_before + 1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_receipt")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        receipts_before
     );
 }
