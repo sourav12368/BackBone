@@ -2769,6 +2769,7 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     sqlx::raw_sql(
         "INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES
             (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','whatsapp',true),
             (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','projects',true)",
     )
     .execute(&pool)
@@ -2829,9 +2830,18 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     let d2 = claimed.iter().find(|d| d.event_id == ev_2).unwrap().clone();
 
     let before_reads = counts(&pool).await;
+    let deliveries_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_delivery")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let receipts_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_receipt")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
 
-    // 1. Valid live lease derives subject and kind from stored event inside caller tx under deployed `app` grants.
-    let verified = run_authorized_read(&app, &d1.lease(), "projects")
+    // 1. Valid live lease derives subject and kind from stored event inside caller tx under deployed `app` grants
+    //    when the reader plugin (`whatsapp`) publishes the stored event kind.
+    let verified = run_authorized_read(&app, &d1.lease(), "whatsapp")
         .await
         .unwrap();
     assert_eq!(
@@ -2845,11 +2855,32 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
         }
     );
 
+    // 1b. A reader plugin that does not publish the stored event kind (`projects` enabled) is refused with no effects.
+    assert_eq!(
+        run_authorized_read(&app, &d1.lease(), "projects").await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before_reads);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_delivery")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        deliveries_before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_receipt")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        receipts_before
+    );
+
     // 2. Subject substitution on caller-controlled ClaimedDelivery fields is ignored; stored event wins.
     let mut caller_substituted = d1.clone();
     caller_substituted.subject = Uuid::now_v7();
     caller_substituted.kind = "task.updated".into();
-    let verified_after_sub = run_authorized_read(&app, &caller_substituted.lease(), "projects")
+    let verified_after_sub = run_authorized_read(&app, &caller_substituted.lease(), "whatsapp")
         .await
         .unwrap();
     assert_eq!(verified_after_sub.subject, subject_1);
@@ -2859,19 +2890,19 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     let mut swapped_event = d1.clone();
     swapped_event.event_id = ev_2;
     assert_eq!(
-        run_authorized_read(&app, &swapped_event.lease(), "projects").await,
+        run_authorized_read(&app, &swapped_event.lease(), "whatsapp").await,
         Err(ActionError::Denied)
     );
     let mut swapped_sub = d1.clone();
     swapped_sub.subscriber = "my_work".into();
     assert_eq!(
-        run_authorized_read(&app, &swapped_sub.lease(), "projects").await,
+        run_authorized_read(&app, &swapped_sub.lease(), "whatsapp").await,
         Err(ActionError::Denied)
     );
     let mut swapped_plugin = d1.clone();
     swapped_plugin.plugin = "projects".into();
     assert_eq!(
-        run_authorized_read(&app, &swapped_plugin.lease(), "projects").await,
+        run_authorized_read(&app, &swapped_plugin.lease(), "whatsapp").await,
         Err(ActionError::Denied)
     );
 
@@ -2879,19 +2910,19 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     let mut mismatched_token = d1.clone();
     mismatched_token.lease_token = Uuid::now_v7();
     assert_eq!(
-        run_authorized_read(&app, &mismatched_token.lease(), "projects").await,
+        run_authorized_read(&app, &mismatched_token.lease(), "whatsapp").await,
         Err(ActionError::Conflict)
     );
     let mut nil_token = d1.clone();
     nil_token.lease_token = Uuid::nil();
     assert_eq!(
-        run_authorized_read(&app, &nil_token.lease(), "projects").await,
+        run_authorized_read(&app, &nil_token.lease(), "whatsapp").await,
         Err(ActionError::Invalid)
     );
     let mut missing_delivery = d1.clone();
     missing_delivery.id = Uuid::now_v7();
     assert_eq!(
-        run_authorized_read(&app, &missing_delivery.lease(), "projects").await,
+        run_authorized_read(&app, &missing_delivery.lease(), "whatsapp").await,
         Err(ActionError::NotFound)
     );
 
@@ -2899,13 +2930,13 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     let mut foreign_company = d1.clone();
     foreign_company.company_id = FOREIGN_COMPANY;
     assert_eq!(
-        run_authorized_read(&app, &foreign_company.lease(), "projects").await,
+        run_authorized_read(&app, &foreign_company.lease(), "whatsapp").await,
         Err(ActionError::Denied)
     );
     let mut unknown_company = d1.clone();
     unknown_company.company_id = Uuid::now_v7();
     assert_eq!(
-        run_authorized_read(&app, &unknown_company.lease(), "projects").await,
+        run_authorized_read(&app, &unknown_company.lease(), "whatsapp").await,
         Err(ActionError::Denied)
     );
 
@@ -2938,7 +2969,7 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     }
     .lease();
     assert_eq!(
-        run_authorized_read(&app, &cross_lease, "projects").await,
+        run_authorized_read(&app, &cross_lease, "whatsapp").await,
         Err(ActionError::Denied)
     );
 
@@ -2956,15 +2987,22 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
         );
     }
 
-    for (sub, plugin_name, kind, payload) in [
-        ("core_obs", "core", "whatsapp.message_received", json!({})),
+    for (sub, plugin_name, kind, payload, reader) in [
+        (
+            "core_obs",
+            "core",
+            "whatsapp.message_received",
+            json!({}),
+            "whatsapp",
+        ),
         (
             "my_work",
             "my_work",
             "task.updated",
             json!({"version": 1, "company_id": company, "revision": 1}),
+            "projects",
         ),
-        ("leads", "leads", "lead.created", json!({})),
+        ("leads", "leads", "lead.created", json!({}), "leads"),
     ] {
         let ev_bad = insert_event(&pool, ACTOR, kind, Uuid::now_v7(), payload).await;
         let del_bad = Uuid::now_v7();
@@ -2998,32 +3036,32 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
         }
         .lease();
         assert_eq!(
-            run_authorized_read(&app, &bad_lease, "projects").await,
+            run_authorized_read(&app, &bad_lease, reader).await,
             Err(ActionError::Denied)
         );
     }
 
-    // 7. Disabled subscriber plugin or disabled reader plugin returns PluginDisabled.
+    // 7. Disabled subscriber plugin (`leads`) or disabled publisher/reader plugin (`whatsapp`) returns PluginDisabled.
     sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
         .execute(&pool)
         .await
         .unwrap();
     assert_eq!(
-        run_authorized_read(&app, &d1.lease(), "projects").await,
+        run_authorized_read(&app, &d1.lease(), "whatsapp").await,
         Err(ActionError::PluginDisabled)
     );
     sqlx::raw_sql(
         "UPDATE plugin_state SET enabled=true WHERE plugin='leads';
-         UPDATE plugin_state SET enabled=false WHERE plugin='projects';",
+         UPDATE plugin_state SET enabled=false WHERE plugin='whatsapp';",
     )
     .execute(&pool)
     .await
     .unwrap();
     assert_eq!(
-        run_authorized_read(&app, &d1.lease(), "projects").await,
+        run_authorized_read(&app, &d1.lease(), "whatsapp").await,
         Err(ActionError::PluginDisabled)
     );
-    sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='projects'")
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='whatsapp'")
         .execute(&pool)
         .await
         .unwrap();
@@ -3031,11 +3069,11 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     // 8. Expired, delivered, and quarantined leases are refused with Conflict.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        run_authorized_read(&app, &d1.lease(), "projects").await,
+        run_authorized_read(&app, &d1.lease(), "whatsapp").await,
         Err(ActionError::Conflict)
     );
     assert_eq!(
-        run_authorized_read(&app, &d2.lease(), "projects").await,
+        run_authorized_read(&app, &d2.lease(), "whatsapp").await,
         Err(ActionError::Conflict)
     );
 
@@ -3068,7 +3106,7 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
         .clone();
 
     assert_eq!(
-        run_authorized_read(&app, &r1.lease(), "projects")
+        run_authorized_read(&app, &r1.lease(), "whatsapp")
             .await
             .unwrap()
             .subject,
@@ -3097,7 +3135,7 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     .await
     .unwrap();
     assert_eq!(
-        run_authorized_read(&app, &r1.lease(), "projects").await,
+        run_authorized_read(&app, &r1.lease(), "whatsapp").await,
         Err(ActionError::Conflict)
     );
 
@@ -3113,7 +3151,7 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
     .await
     .unwrap();
     assert_eq!(
-        run_authorized_read(&app, &r2.lease(), "projects").await,
+        run_authorized_read(&app, &r2.lease(), "whatsapp").await,
         Err(ActionError::Conflict)
     );
 }

@@ -896,8 +896,8 @@ pub struct LeasedEventReference {
 
 /// Verify a live consumer lease in the caller's transaction against the stored
 /// delivery and event, company, current subscriber registration, subscription
-/// kind, and plugin switches, deriving `subject` and `kind` solely from the
-/// stored event.
+/// kind, reader publication of the stored kind, and plugin switches, deriving
+/// `subject` and `kind` solely from the stored event.
 pub async fn authorize_consumer_read(
     lease: &ConsumerLease,
     reader_plugin: &str,
@@ -908,9 +908,7 @@ pub async fn authorize_consumer_read(
         return Err(ActionError::Invalid);
     }
     let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
-    if !registry.contains_key(reader_plugin) {
-        return Err(ActionError::Denied);
-    }
+    let reader_manifest = registry.get(reader_plugin).ok_or(ActionError::Denied)?;
 
     sqlx::query!("SELECT 1 AS locked FROM pg_advisory_xact_lock_shared(1)")
         .fetch_one(&mut **tx)
@@ -954,10 +952,16 @@ pub async fn authorize_consumer_read(
     let raw_payload = row.payload.ok_or(ActionError::Conflict)?;
 
     verify_registered_subscription(&row.subscriber, &row.plugin, &row.kind)?;
-    require_plugin_enabled(&row.plugin, tx).await?;
-    if reader_plugin != row.plugin {
-        require_plugin_enabled(reader_plugin, tx).await?;
+    if !reader_manifest
+        .events
+        .publishes
+        .iter()
+        .any(|k| k == &row.kind)
+    {
+        return Err(ActionError::Denied);
     }
+    require_plugin_enabled(&row.plugin, tx).await?;
+    require_plugin_enabled(reader_plugin, tx).await?;
 
     if row.subject.is_nil() || !is_valid_event_kind(&row.kind) {
         return Err(ActionError::Invalid);
