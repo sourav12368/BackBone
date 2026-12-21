@@ -1,15 +1,16 @@
 use super::super::deliveries::{
-    self, AckInput, AckOutcome, BASE_RETRY_BACKOFF_MS, ClaimInput, DeferDisabledInput,
-    DeferDisabledOutcome, ERROR_ATTEMPTS_EXHAUSTED, ERROR_LEASE_EXPIRED_EXHAUSTED,
-    ERROR_POISON_EVENT, EventDeliveryAck, EventDeliveryClaim, EventDeliveryDeferDisabled,
-    EventDeliveryQuarantine, EventDeliveryRelease, EventDeliveryRenew, EventDeliveryReplay,
-    EventDeliveryRetry, EventFanOut, EventReceiptRecord, FanOutInput, FanOutOutcome,
-    MAX_CLAIM_LIMIT, MAX_DELIVERY_ATTEMPTS, MAX_FAN_OUT_LIMIT, MAX_LEASE_TTL_MS,
-    MAX_RETRY_BACKOFF_MS, MIN_LEASE_TTL_MS, QuarantineInput, QuarantineOutcome, ReceiptRecordInput,
-    ReceiptState, ReleaseInput, ReleaseOutcome, RenewInput, ReplayInput, ReplayOutcome, RetryInput,
-    RetryOutcome, Subscriber, claim_receipt_in_tx, claim_synthetic,
-    fan_out_checked_against_registry, fan_out_synthetic, registered_subscribers, retry_backoff_ms,
-    save_receipt_in_tx, subscribers_from_registry_for_test,
+    self, AckInput, AckOutcome, BASE_RETRY_BACKOFF_MS, ClaimInput, ClaimedDelivery,
+    DeferDisabledInput, DeferDisabledOutcome, ERROR_ATTEMPTS_EXHAUSTED,
+    ERROR_LEASE_EXPIRED_EXHAUSTED, ERROR_POISON_EVENT, EventDeliveryAck, EventDeliveryClaim,
+    EventDeliveryDeferDisabled, EventDeliveryQuarantine, EventDeliveryRelease, EventDeliveryRenew,
+    EventDeliveryReplay, EventDeliveryRetry, EventFanOut, EventReceiptRecord, FanOutInput,
+    FanOutOutcome, LeasedEventReference, MAX_CLAIM_LIMIT, MAX_DELIVERY_ATTEMPTS, MAX_FAN_OUT_LIMIT,
+    MAX_LEASE_TTL_MS, MAX_RETRY_BACKOFF_MS, MIN_LEASE_TTL_MS, QuarantineInput, QuarantineOutcome,
+    ReceiptRecordInput, ReceiptState, ReleaseInput, ReleaseOutcome, RenewInput, ReplayInput,
+    ReplayOutcome, RetryInput, RetryOutcome, Subscriber, authorize_consumer_read,
+    claim_receipt_in_tx, claim_synthetic, fan_out_checked_against_registry, fan_out_synthetic,
+    registered_subscribers, retry_backoff_ms, save_receipt_in_tx,
+    subscribers_from_registry_for_test,
 };
 use super::super::{
     Access, Action, ActionError, ActionEvent, Authority, AuthorityKind, Ctx, Event, Scope, Tx,
@@ -2740,4 +2741,425 @@ async fn defer_disabled_refunds_attempt_without_quarantine_and_refuses_enabled_o
     .await
     .unwrap();
     assert_eq!(row, ("pending".into(), 7, None, true));
+}
+
+async fn run_authorized_read(
+    pool: &PgPool,
+    lease: &deliveries::ConsumerLease,
+    reader_plugin: &str,
+) -> Result<LeasedEventReference, ActionError> {
+    let mut tx = pool.begin().await.unwrap();
+    let res = authorize_consumer_read(lease, reader_plugin, &mut tx).await;
+    if res.is_ok() {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    res
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn authorized_consumer_read_verifies_lease_stored_event_registration_switches_and_grants(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    seed_foreign_company(&pool).await;
+    let company = company_id(&pool).await;
+
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','whatsapp',true),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','projects',true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let subject_1 = Uuid::now_v7();
+    let subject_2 = Uuid::now_v7();
+    let ev_1 = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        subject_1,
+        json!({}),
+    )
+    .await;
+    let ev_2 = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        subject_2,
+        json!({}),
+    )
+    .await;
+    let ev_foreign = insert_event(
+        &pool,
+        FOREIGN_PERSON,
+        "whatsapp.message_received",
+        Uuid::now_v7(),
+        json!({}),
+    )
+    .await;
+
+    let app = as_app(&pool).await;
+    deliveries::fan_out(
+        &app,
+        FanOutInput {
+            company_id: company,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let claimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.len(), 2);
+    let d1 = claimed.iter().find(|d| d.event_id == ev_1).unwrap().clone();
+    let d2 = claimed.iter().find(|d| d.event_id == ev_2).unwrap().clone();
+
+    let before_reads = counts(&pool).await;
+    let deliveries_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_delivery")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let receipts_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_receipt")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // 1. Valid live lease derives subject and kind from stored event inside caller tx under deployed `app` grants
+    //    when the reader plugin (`whatsapp`) publishes the stored event kind.
+    let verified = run_authorized_read(&app, &d1.lease(), "whatsapp")
+        .await
+        .unwrap();
+    assert_eq!(
+        verified,
+        LeasedEventReference {
+            company_id: company,
+            delivery_id: d1.id,
+            event_id: ev_1,
+            kind: "whatsapp.message_received".into(),
+            subject: subject_1,
+        }
+    );
+
+    // 1b. A reader plugin that does not publish the stored event kind (`projects` enabled) is refused with no effects.
+    assert_eq!(
+        run_authorized_read(&app, &d1.lease(), "projects").await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before_reads);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_delivery")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        deliveries_before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_receipt")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        receipts_before
+    );
+
+    // 2. Subject substitution on caller-controlled ClaimedDelivery fields is ignored; stored event wins.
+    let mut caller_substituted = d1.clone();
+    caller_substituted.subject = Uuid::now_v7();
+    caller_substituted.kind = "task.updated".into();
+    let verified_after_sub = run_authorized_read(&app, &caller_substituted.lease(), "whatsapp")
+        .await
+        .unwrap();
+    assert_eq!(verified_after_sub.subject, subject_1);
+    assert_eq!(verified_after_sub.kind, "whatsapp.message_received");
+
+    // 3. Event ID / subscriber / plugin substitution on the lease handle is refused.
+    let mut swapped_event = d1.clone();
+    swapped_event.event_id = ev_2;
+    assert_eq!(
+        run_authorized_read(&app, &swapped_event.lease(), "whatsapp").await,
+        Err(ActionError::Denied)
+    );
+    let mut swapped_sub = d1.clone();
+    swapped_sub.subscriber = "my_work".into();
+    assert_eq!(
+        run_authorized_read(&app, &swapped_sub.lease(), "whatsapp").await,
+        Err(ActionError::Denied)
+    );
+    let mut swapped_plugin = d1.clone();
+    swapped_plugin.plugin = "projects".into();
+    assert_eq!(
+        run_authorized_read(&app, &swapped_plugin.lease(), "whatsapp").await,
+        Err(ActionError::Denied)
+    );
+
+    // 4. Mismatched lease token, nil token, and missing delivery are refused.
+    let mut mismatched_token = d1.clone();
+    mismatched_token.lease_token = Uuid::now_v7();
+    assert_eq!(
+        run_authorized_read(&app, &mismatched_token.lease(), "whatsapp").await,
+        Err(ActionError::Conflict)
+    );
+    let mut nil_token = d1.clone();
+    nil_token.lease_token = Uuid::nil();
+    assert_eq!(
+        run_authorized_read(&app, &nil_token.lease(), "whatsapp").await,
+        Err(ActionError::Invalid)
+    );
+    let mut missing_delivery = d1.clone();
+    missing_delivery.id = Uuid::now_v7();
+    assert_eq!(
+        run_authorized_read(&app, &missing_delivery.lease(), "whatsapp").await,
+        Err(ActionError::NotFound)
+    );
+
+    // 5. Foreign company, unknown company, and cross-company event are refused.
+    let mut foreign_company = d1.clone();
+    foreign_company.company_id = FOREIGN_COMPANY;
+    assert_eq!(
+        run_authorized_read(&app, &foreign_company.lease(), "whatsapp").await,
+        Err(ActionError::Denied)
+    );
+    let mut unknown_company = d1.clone();
+    unknown_company.company_id = Uuid::now_v7();
+    assert_eq!(
+        run_authorized_read(&app, &unknown_company.lease(), "whatsapp").await,
+        Err(ActionError::Denied)
+    );
+
+    let cross_delivery = Uuid::now_v7();
+    let cross_token = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event_delivery
+            (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
+         VALUES ($1,$2,$3,$4,'leads','leads',$5,clock_timestamp()+interval '60 seconds',1)",
+    )
+    .bind(cross_delivery)
+    .bind(ACTOR)
+    .bind(company)
+    .bind(ev_foreign)
+    .bind(cross_token)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cross_lease = ClaimedDelivery {
+        id: cross_delivery,
+        company_id: company,
+        event_id: ev_foreign,
+        kind: "whatsapp.message_received".into(),
+        subject: Uuid::now_v7(),
+        subscriber: "leads".into(),
+        plugin: "leads".into(),
+        attempts: 1,
+        lease_token: cross_token,
+        lease_expires_at: String::new(),
+    }
+    .lease();
+    assert_eq!(
+        run_authorized_read(&app, &cross_lease, "whatsapp").await,
+        Err(ActionError::Denied)
+    );
+
+    // 6. Invalid, unregistered (`core` or unknown), and unsubscribed/published event kinds are refused (no bypass).
+    for bad_reader in ["", "Bad_Plugin"] {
+        assert_eq!(
+            run_authorized_read(&app, &d1.lease(), bad_reader).await,
+            Err(ActionError::Invalid)
+        );
+    }
+    for unregistered_reader in ["core", "unknown_plugin"] {
+        assert_eq!(
+            run_authorized_read(&app, &d1.lease(), unregistered_reader).await,
+            Err(ActionError::Denied)
+        );
+    }
+
+    for (sub, plugin_name, kind, payload, reader) in [
+        (
+            "core_obs",
+            "core",
+            "whatsapp.message_received",
+            json!({}),
+            "whatsapp",
+        ),
+        (
+            "my_work",
+            "my_work",
+            "task.updated",
+            json!({"version": 1, "company_id": company, "revision": 1}),
+            "projects",
+        ),
+        ("leads", "leads", "lead.created", json!({}), "leads"),
+    ] {
+        let ev_bad = insert_event(&pool, ACTOR, kind, Uuid::now_v7(), payload).await;
+        let del_bad = Uuid::now_v7();
+        let tok_bad = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO event_delivery
+                (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 seconds',1)",
+        )
+        .bind(del_bad)
+        .bind(ACTOR)
+        .bind(company)
+        .bind(ev_bad)
+        .bind(sub)
+        .bind(plugin_name)
+        .bind(tok_bad)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let bad_lease = ClaimedDelivery {
+            id: del_bad,
+            company_id: company,
+            event_id: ev_bad,
+            kind: kind.into(),
+            subject: Uuid::now_v7(),
+            subscriber: sub.into(),
+            plugin: plugin_name.into(),
+            attempts: 1,
+            lease_token: tok_bad,
+            lease_expires_at: String::new(),
+        }
+        .lease();
+        assert_eq!(
+            run_authorized_read(&app, &bad_lease, reader).await,
+            Err(ActionError::Denied)
+        );
+    }
+
+    // 7. Disabled subscriber plugin (`leads`) or disabled publisher/reader plugin (`whatsapp`) returns PluginDisabled.
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_authorized_read(&app, &d1.lease(), "whatsapp").await,
+        Err(ActionError::PluginDisabled)
+    );
+    sqlx::raw_sql(
+        "UPDATE plugin_state SET enabled=true WHERE plugin='leads';
+         UPDATE plugin_state SET enabled=false WHERE plugin='whatsapp';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run_authorized_read(&app, &d1.lease(), "whatsapp").await,
+        Err(ActionError::PluginDisabled)
+    );
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='whatsapp'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 8. Expired, delivered, and quarantined leases are refused with Conflict.
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = ANY($1)",
+    )
+    .bind(&[d1.id, d2.id][..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run_authorized_read(&app, &d1.lease(), "whatsapp").await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        run_authorized_read(&app, &d2.lease(), "whatsapp").await,
+        Err(ActionError::Conflict)
+    );
+
+    // Zero events or audits were created by any of the read checks above.
+    let after_reads = counts(&pool).await;
+    assert_eq!(after_reads.3, before_reads.3);
+
+    // Reclaim, verify delivered and quarantined states are refused.
+    let reclaimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reclaimed.len(), 2);
+    let r1 = reclaimed
+        .iter()
+        .find(|d| d.event_id == ev_1)
+        .unwrap()
+        .clone();
+    let r2 = reclaimed
+        .iter()
+        .find(|d| d.event_id == ev_2)
+        .unwrap()
+        .clone();
+
+    assert_eq!(
+        run_authorized_read(&app, &r1.lease(), "whatsapp")
+            .await
+            .unwrap()
+            .subject,
+        subject_1
+    );
+
+    deliveries::record_receipt(
+        &app,
+        &r1.lease(),
+        ReceiptRecordInput {
+            action: "leads.handle_whatsapp".into(),
+            subject: subject_1,
+            result: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    deliveries::ack(
+        &app,
+        AckInput {
+            company_id: company,
+            delivery_id: r1.id,
+            lease_token: r1.lease_token,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_authorized_read(&app, &r1.lease(), "whatsapp").await,
+        Err(ActionError::Conflict)
+    );
+
+    deliveries::quarantine(
+        &app,
+        QuarantineInput {
+            company_id: company,
+            delivery_id: r2.id,
+            lease_token: r2.lease_token,
+            error_code: ERROR_POISON_EVENT.into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_authorized_read(&app, &r2.lease(), "whatsapp").await,
+        Err(ActionError::Conflict)
+    );
 }

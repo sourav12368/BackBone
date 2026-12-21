@@ -276,6 +276,16 @@ pub fn registered_subscribers() -> Result<Vec<Subscriber>, ActionError> {
     subscribers_from_registry(registry)
 }
 
+async fn verify_company_exists(company_id: Uuid, tx: &mut Tx<'_>) -> Result<(), ActionError> {
+    let exists = sqlx::query_scalar!("SELECT id FROM company WHERE id = $1", company_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if exists.is_none() {
+        return Err(ActionError::Denied);
+    }
+    Ok(())
+}
+
 async fn authorize_worker(
     access: &Access,
     company_id: Uuid,
@@ -284,12 +294,7 @@ async fn authorize_worker(
     if access.actor != EVENT_WORKER {
         return Err(ActionError::Denied);
     }
-    let exists = sqlx::query_scalar!("SELECT id FROM company WHERE id = $1", company_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-    if exists.is_none() {
-        return Err(ActionError::Denied);
-    }
+    verify_company_exists(company_id, tx).await?;
     Ok(Scope::Own)
 }
 
@@ -851,6 +856,127 @@ impl ClaimedDelivery {
     }
 }
 
+fn verify_registered_subscription(
+    subscriber: &str,
+    plugin_id: &str,
+    kind: &str,
+) -> Result<(), ActionError> {
+    let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
+    let manifest = registry.get(plugin_id).ok_or(ActionError::Denied)?;
+    if subscriber != manifest.id
+        || !manifest.events.listens.iter().any(|k| k == kind)
+        || manifest.events.publishes.iter().any(|k| k == kind)
+    {
+        return Err(ActionError::Denied);
+    }
+    Ok(())
+}
+
+async fn require_plugin_enabled(plugin: &str, tx: &mut Tx<'_>) -> Result<(), ActionError> {
+    let enabled = sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = $1", plugin)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(false);
+    if !enabled {
+        return Err(ActionError::PluginDisabled);
+    }
+    Ok(())
+}
+
+/// Non-sensitive verified event references derived from a live consumer lease
+/// inside the caller transaction (ADR 0031, ADR 0032).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeasedEventReference {
+    pub company_id: Uuid,
+    pub delivery_id: Uuid,
+    pub event_id: Uuid,
+    pub kind: String,
+    pub subject: Uuid,
+}
+
+/// Verify a live consumer lease in the caller's transaction against the stored
+/// delivery and event, company, current subscriber registration, subscription
+/// kind, reader publication of the stored kind, and plugin switches, deriving
+/// `subject` and `kind` solely from the stored event.
+pub async fn authorize_consumer_read(
+    lease: &ConsumerLease,
+    reader_plugin: &str,
+    tx: &mut Tx<'_>,
+) -> Result<LeasedEventReference, ActionError> {
+    lease.validate()?;
+    if !is_valid_segment(reader_plugin) {
+        return Err(ActionError::Invalid);
+    }
+    let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
+    let reader_manifest = registry.get(reader_plugin).ok_or(ActionError::Denied)?;
+
+    sqlx::query!("SELECT 1 AS locked FROM pg_advisory_xact_lock_shared(1)")
+        .fetch_one(&mut **tx)
+        .await?;
+    verify_company_exists(lease.company_id(), tx).await?;
+
+    let row = sqlx::query!(
+        r#"
+        SELECT d.company_id, d.event_id, d.subscriber, d.plugin, d.status, d.lease_token,
+               (d.lease_expires_at IS NOT NULL AND d.lease_expires_at > clock_timestamp()) AS active_lease,
+               e.company_id AS event_company_id,
+               e.kind,
+               e.subject,
+               event_delivery_payload(d.id, $2) AS payload
+        FROM event_delivery d
+        JOIN event e ON e.id = d.event_id
+        WHERE d.id = $1
+        FOR SHARE OF d
+        "#,
+        lease.delivery_id(),
+        lease.lease_token()
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+
+    if row.company_id != lease.company_id()
+        || row.event_company_id != Some(row.company_id)
+        || row.event_id != lease.event_id()
+        || row.subscriber != lease.subscriber()
+        || row.plugin != lease.plugin()
+    {
+        return Err(ActionError::Denied);
+    }
+    if row.status != "pending"
+        || row.lease_token != Some(lease.lease_token())
+        || row.active_lease != Some(true)
+    {
+        return Err(ActionError::Conflict);
+    }
+    let raw_payload = row.payload.ok_or(ActionError::Conflict)?;
+
+    verify_registered_subscription(&row.subscriber, &row.plugin, &row.kind)?;
+    if !reader_manifest
+        .events
+        .publishes
+        .iter()
+        .any(|k| k == &row.kind)
+    {
+        return Err(ActionError::Denied);
+    }
+    require_plugin_enabled(&row.plugin, tx).await?;
+    require_plugin_enabled(reader_plugin, tx).await?;
+
+    if row.subject.is_nil() || !is_valid_event_kind(&row.kind) {
+        return Err(ActionError::Invalid);
+    }
+    EventPayload::decode_for_company(&row.kind, row.subject, row.company_id, &raw_payload)?;
+
+    Ok(LeasedEventReference {
+        company_id: row.company_id,
+        delivery_id: lease.delivery_id(),
+        event_id: row.event_id,
+        kind: row.kind,
+        subject: row.subject,
+    })
+}
+
 pub(super) async fn authorize_consumer_dispatch(
     action_name: &str,
     lease: &ConsumerLease,
@@ -861,13 +987,7 @@ pub(super) async fn authorize_consumer_dispatch(
     if action_plugin != "core" && action_plugin != lease.plugin() {
         return Err(ActionError::Denied);
     }
-    let company_exists =
-        sqlx::query_scalar!("SELECT id FROM company WHERE id = $1", lease.company_id())
-            .fetch_optional(&mut **tx)
-            .await?;
-    if company_exists.is_none() {
-        return Err(ActionError::Denied);
-    }
+    verify_company_exists(lease.company_id(), tx).await?;
 
     let row = sqlx::query!(
         r#"
@@ -906,26 +1026,8 @@ pub(super) async fn authorize_consumer_dispatch(
         return Ok(());
     }
 
-    let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
-    let manifest = registry.get(&row.plugin).ok_or(ActionError::Denied)?;
-    if row.subscriber != manifest.id
-        || !manifest.events.listens.iter().any(|k| k == &row.kind)
-        || manifest.events.publishes.iter().any(|k| k == &row.kind)
-    {
-        return Err(ActionError::Denied);
-    }
-
-    let enabled = sqlx::query_scalar!(
-        "SELECT enabled FROM plugin_state WHERE plugin = $1",
-        row.plugin
-    )
-    .fetch_optional(&mut **tx)
-    .await?
-    .unwrap_or(false);
-    if !enabled {
-        return Err(ActionError::PluginDisabled);
-    }
-    Ok(())
+    verify_registered_subscription(&row.subscriber, &row.plugin, &row.kind)?;
+    require_plugin_enabled(&row.plugin, tx).await
 }
 
 /// List company IDs visible to the background worker using least-privilege grants.
