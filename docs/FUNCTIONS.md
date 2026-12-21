@@ -84,6 +84,7 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `my_work.team_list` | `my_work.team` (Team/All) | Done, due and overdue counts per person | — |
 | `my_work.duty_save` | `my_work.duties` | Creates or edits a daily, weekly or monthly duty. The assignee must be inside the caller's scope | `duty.changed` |
 | `my_work.task_complete` | owner of task | Marks done | `task.completed` |
+| `my_work.task_reconcile` | `my_work.view` (All) and `projects.view` (All) | Server-only: applies one trusted current task snapshot to `my_work_task_projection` atomically using `decide_reconciliation` and monotonic revision checks; clears assignment and due date on completion; refuses deserialized, stale, or duplicate inputs | `task.reconciled` (version 1 typed payload: `company_id`, `revision`) |
 
 ## projects
 
