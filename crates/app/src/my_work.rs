@@ -1,17 +1,21 @@
-//! App-level composition for personal My Work tasks and reconciliation reads (ADR 0031).
+//! App-level composition for personal and team My Work tasks and reconciliation reads (ADR 0031).
 //!
 //! Intersects bounded `my_work` candidate pagination with live `projects`
-//! visibility checks and maps bounded `projects` reconciliation pages to
-//! `my_work` [`TaskSnapshot`] values without adding plugin-to-plugin
-//! dependencies, direct SQL queries, database writes, or screen activation.
+//! visibility checks (and `Access::managed_staff` for team reads) and maps
+//! bounded `projects` reconciliation pages to `my_work` [`TaskSnapshot`] values
+//! without adding plugin-to-plugin dependencies, direct SQL queries, database
+//! writes, or screen activation.
 
-use backbone_core::actions::{ActionError, Ctx, Scope, Validate, authorize_read};
+use backbone_core::actions::{
+    ActionError, Ctx, MAX_MANAGED_STAFF_IDS, Scope, Validate, authorize_read,
+};
 use backbone_plugin_my_work::{
     occurrences::LocalDate,
     projection::TaskSnapshot,
     queries::{
         DEFAULT_CANDIDATE_LIMIT, MAX_CANDIDATE_LIMIT, PersonalCandidateCursor,
-        PersonalCandidatePage, PersonalCandidateQuery, group_due_windows, personal_candidates,
+        PersonalCandidatePage, PersonalCandidateQuery, TeamCandidateCursor, TeamCandidatePage,
+        TeamCandidateQuery, group_due_windows, personal_candidates, team_candidates,
     },
     windows::{DateWindows, DueKey},
 };
@@ -23,7 +27,10 @@ use backbone_plugin_projects::{
         visible_task_references,
     },
 };
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 use uuid::Uuid;
 
 /// Default number of personal task candidates inspected per page.
@@ -32,6 +39,12 @@ pub const DEFAULT_PERSONAL_TASK_LIMIT: usize = DEFAULT_CANDIDATE_LIMIT;
 /// Maximum number of personal task candidates inspected per page.
 pub const MAX_PERSONAL_TASK_LIMIT: usize = MAX_CANDIDATE_LIMIT;
 
+/// Default number of team task candidates inspected per page.
+pub const DEFAULT_TEAM_TASK_LIMIT: usize = DEFAULT_CANDIDATE_LIMIT;
+
+/// Maximum number of team task candidates inspected per page.
+pub const MAX_TEAM_TASK_LIMIT: usize = MAX_CANDIDATE_LIMIT;
+
 /// Default number of task snapshots returned per reconciliation page.
 pub const DEFAULT_RECONCILIATION_LIMIT: usize = DEFAULT_TASK_REFERENCE_LIMIT;
 
@@ -39,6 +52,8 @@ pub const DEFAULT_RECONCILIATION_LIMIT: usize = DEFAULT_TASK_REFERENCE_LIMIT;
 pub const MAX_RECONCILIATION_LIMIT: usize = MAX_TASK_REFERENCE_LIMIT;
 
 const _: () = assert!(MAX_PERSONAL_TASK_LIMIT <= MAX_VISIBLE_TASK_IDS);
+const _: () = assert!(MAX_TEAM_TASK_LIMIT <= MAX_VISIBLE_TASK_IDS);
+const _: () = assert!(MAX_TEAM_TASK_LIMIT <= MAX_MANAGED_STAFF_IDS);
 
 fn validate_limit(limit: Option<usize>, max: usize) -> Result<(), ActionError> {
     if let Some(limit) = limit
@@ -118,6 +133,77 @@ pub struct PersonalTaskGroupPage {
     pub next_after: Option<PersonalTaskCursor>,
 }
 
+/// Opaque pagination cursor for [`team_tasks`] and [`team_task_groups`].
+///
+/// Keeps the underlying candidate keyset cursor private so internal projection
+/// positions and hidden task identifiers are never exposed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TeamTaskCursor {
+    inner: TeamCandidateCursor,
+}
+
+impl fmt::Debug for TeamTaskCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TeamTaskCursor").finish_non_exhaustive()
+    }
+}
+
+/// Bounded paginated query for visible unfinished tasks assigned to managed staff.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TeamTaskQuery {
+    /// Exclusive cursor from a previous page's `next_after`.
+    pub after: Option<TeamTaskCursor>,
+    /// Maximum candidates to inspect (`1..=MAX_TEAM_TASK_LIMIT`), defaulting
+    /// to [`DEFAULT_TEAM_TASK_LIMIT`].
+    pub limit: Option<usize>,
+}
+
+impl Validate for TeamTaskQuery {
+    fn validate(&self) -> Result<(), ActionError> {
+        validate_limit(self.limit, MAX_TEAM_TASK_LIMIT)
+    }
+}
+
+/// One bounded page of currently visible, unfinished team task references
+/// assigned to staff actively managed by the caller.
+///
+/// Empty `items` with `next_after = Some(...)` preserves pagination across
+/// filtered-out or hidden intermediate candidate pages without leaking raw
+/// candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamTaskPage {
+    pub items: Vec<TaskReference>,
+    pub next_after: Option<TeamTaskCursor>,
+}
+
+/// Already visibility-checked, current-revision, unfinished team task
+/// references grouped into the four active My Work due windows.
+///
+/// Within each bucket, tasks follow [`DateWindows::compare`] (earliest due date
+/// first, then task ID). Tasks due beyond the current company week and month
+/// are omitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamTaskGroups {
+    pub overdue: Vec<TaskReference>,
+    pub today: Vec<TaskReference>,
+    pub this_week: Vec<TaskReference>,
+    pub this_month: Vec<TaskReference>,
+}
+
+/// One bounded page of grouped visible, unfinished team task references
+/// alongside the authorised company-local [`DateWindows`] from the same
+/// candidate query.
+///
+/// Empty groups with `next_after = Some(...)` preserve pagination across hidden,
+/// stale, completed, reassigned, unmanaged, or later-due intermediate pages
+/// without leaking raw candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamTaskGroupPage {
+    pub groups: TeamTaskGroups,
+    pub windows: DateWindows,
+    pub next_after: Option<TeamTaskCursor>,
+}
+
 /// Opaque pagination cursor for [`reconciliation_tasks`].
 ///
 /// Keeps the underlying Projects keyset cursor private so callers cannot forge
@@ -163,22 +249,47 @@ pub struct ReconciliationPage {
     pub next_after: Option<ReconciliationCursor>,
 }
 
+#[derive(Clone, Copy)]
+enum CallerScopeRule {
+    Any,
+    TeamOrAllMyWork,
+    AllBoth,
+}
+
 async fn authenticate_caller(
     ctx: &Ctx<'_>,
-    required_scope: Option<Scope>,
+    rule: CallerScopeRule,
 ) -> Result<(Uuid, Uuid), ActionError> {
+    let my_work_capability = match rule {
+        CallerScopeRule::TeamOrAllMyWork => "my_work.team",
+        CallerScopeRule::Any | CallerScopeRule::AllBoth => "my_work.view",
+    };
     let mut tx = ctx.pool.begin().await?;
-    let my_work = authorize_read(ctx, backbone_plugin_my_work::ID, "my_work.view", &mut tx).await?;
+    let my_work = authorize_read(
+        ctx,
+        backbone_plugin_my_work::ID,
+        my_work_capability,
+        &mut tx,
+    )
+    .await?;
     let company_id = my_work.company_id(&mut tx).await?;
     let projects =
         authorize_read(ctx, backbone_plugin_projects::ID, "projects.view", &mut tx).await?;
     if projects.actor != my_work.actor {
         return Err(ActionError::Denied);
     }
-    if let Some(required) = required_scope
-        && (my_work.scope != required || projects.scope != required)
-    {
-        return Err(ActionError::Denied);
+    match rule {
+        CallerScopeRule::Any => {}
+        CallerScopeRule::TeamOrAllMyWork => {
+            if my_work.scope == Scope::Own {
+                return Err(ActionError::Denied);
+            }
+        }
+        CallerScopeRule::AllBoth => {
+            if my_work.scope != Scope::All || projects.scope != Scope::All {
+                return Err(ActionError::Denied);
+            }
+        }
     }
     tx.commit().await?;
     Ok((my_work.actor, company_id))
@@ -195,7 +306,7 @@ async fn resolve_personal_tasks(
 ) -> Result<ResolvedPersonalTasks, ActionError> {
     query.validate()?;
 
-    let (caller_id, company_id) = authenticate_caller(ctx, None).await?;
+    let (caller_id, company_id) = authenticate_caller(ctx, CallerScopeRule::Any).await?;
 
     let candidates = personal_candidates(
         ctx,
@@ -230,10 +341,88 @@ async fn resolve_personal_tasks(
     Ok(ResolvedPersonalTasks { candidates, items })
 }
 
-fn group_visible_personal_tasks(
+struct ResolvedTeamTasks {
+    candidates: TeamCandidatePage,
+    items: Vec<TaskReference>,
+}
+
+async fn resolve_team_tasks(
+    ctx: &Ctx<'_>,
+    query: TeamTaskQuery,
+) -> Result<ResolvedTeamTasks, ActionError> {
+    query.validate()?;
+
+    let (caller_id, company_id) =
+        authenticate_caller(ctx, CallerScopeRule::TeamOrAllMyWork).await?;
+
+    let candidates = team_candidates(
+        ctx,
+        TeamCandidateQuery {
+            after: query.after.map(|cursor| cursor.inner),
+            limit: query.limit,
+        },
+    )
+    .await?;
+
+    let task_ids: Vec<Uuid> = candidates.items.iter().map(|item| item.task_id).collect();
+    let visible = visible_task_references(ctx, VisibleTaskReferenceQuery { task_ids }).await?;
+    let visible_by_id: HashMap<Uuid, TaskReference> =
+        visible.into_iter().map(|task| (task.id, task)).collect();
+
+    let mut preliminary = Vec::with_capacity(candidates.items.len());
+    let mut seen_assignees = HashSet::with_capacity(candidates.items.len());
+    let mut live_assignees = Vec::with_capacity(candidates.items.len());
+    for candidate in &candidates.items {
+        let Some(reference) = visible_by_id.get(&candidate.task_id) else {
+            continue;
+        };
+        if reference.company_id != company_id
+            || reference.assignee == caller_id
+            || reference.revision != candidate.revision
+            || reference.status == Column::Done
+        {
+            continue;
+        }
+        if seen_assignees.insert(reference.assignee) {
+            live_assignees.push(reference.assignee);
+        }
+        preliminary.push(reference.clone());
+    }
+
+    let mut tx = ctx.pool.begin().await?;
+    let my_work = authorize_read(ctx, backbone_plugin_my_work::ID, "my_work.team", &mut tx).await?;
+    if my_work.scope == Scope::Own
+        || my_work.actor != caller_id
+        || my_work.company_id(&mut tx).await? != company_id
+    {
+        return Err(ActionError::Denied);
+    }
+    let managed: HashSet<Uuid> = my_work
+        .managed_staff(&live_assignees, &mut tx)
+        .await?
+        .into_iter()
+        .collect();
+    tx.commit().await?;
+
+    let items = preliminary
+        .into_iter()
+        .filter(|reference| managed.contains(&reference.assignee))
+        .collect();
+
+    Ok(ResolvedTeamTasks { candidates, items })
+}
+
+struct GroupedTaskReferences {
+    overdue: Vec<TaskReference>,
+    today: Vec<TaskReference>,
+    this_week: Vec<TaskReference>,
+    this_month: Vec<TaskReference>,
+}
+
+fn group_visible_task_buckets(
     windows: DateWindows,
     items: Vec<TaskReference>,
-) -> Result<PersonalTaskGroups, ActionError> {
+) -> Result<GroupedTaskReferences, ActionError> {
     let mut by_id = HashMap::with_capacity(items.len());
     let mut keys = Vec::with_capacity(items.len());
     for reference in items {
@@ -257,11 +446,37 @@ fn group_visible_personal_tasks(
             .collect::<Result<Vec<_>, ActionError>>()
     };
 
-    Ok(PersonalTaskGroups {
+    Ok(GroupedTaskReferences {
         overdue: take_bucket(grouped.overdue, &mut by_id)?,
         today: take_bucket(grouped.today, &mut by_id)?,
         this_week: take_bucket(grouped.this_week, &mut by_id)?,
         this_month: take_bucket(grouped.this_month, &mut by_id)?,
+    })
+}
+
+fn group_visible_personal_tasks(
+    windows: DateWindows,
+    items: Vec<TaskReference>,
+) -> Result<PersonalTaskGroups, ActionError> {
+    let grouped = group_visible_task_buckets(windows, items)?;
+    Ok(PersonalTaskGroups {
+        overdue: grouped.overdue,
+        today: grouped.today,
+        this_week: grouped.this_week,
+        this_month: grouped.this_month,
+    })
+}
+
+fn group_visible_team_tasks(
+    windows: DateWindows,
+    items: Vec<TaskReference>,
+) -> Result<TeamTaskGroups, ActionError> {
+    let grouped = group_visible_task_buckets(windows, items)?;
+    Ok(TeamTaskGroups {
+        overdue: grouped.overdue,
+        today: grouped.today,
+        this_week: grouped.this_week,
+        this_month: grouped.this_month,
     })
 }
 
@@ -302,6 +517,41 @@ pub async fn personal_task_groups(
     })
 }
 
+/// Return currently visible, unfinished task references assigned to staff
+/// actively managed by the authenticated caller whose live revision matches the
+/// projection candidate.
+pub async fn team_tasks(ctx: &Ctx<'_>, query: TeamTaskQuery) -> Result<TeamTaskPage, ActionError> {
+    let resolved = resolve_team_tasks(ctx, query).await?;
+
+    Ok(TeamTaskPage {
+        items: resolved.items,
+        next_after: resolved
+            .candidates
+            .next_after
+            .map(|inner| TeamTaskCursor { inner }),
+    })
+}
+
+/// Return currently visible, unfinished team task references for managed staff
+/// grouped into `overdue`, `today`, `this_week`, and `this_month` using the
+/// authorised company-local [`DateWindows`] from the same `team_candidates` page.
+pub async fn team_task_groups(
+    ctx: &Ctx<'_>,
+    query: TeamTaskQuery,
+) -> Result<TeamTaskGroupPage, ActionError> {
+    let resolved = resolve_team_tasks(ctx, query).await?;
+    let groups = group_visible_team_tasks(resolved.candidates.windows, resolved.items)?;
+
+    Ok(TeamTaskGroupPage {
+        groups,
+        windows: resolved.candidates.windows,
+        next_after: resolved
+            .candidates
+            .next_after
+            .map(|inner| TeamTaskCursor { inner }),
+    })
+}
+
 fn snapshot_from_reference(
     company_id: Uuid,
     reference: TaskReference,
@@ -333,7 +583,7 @@ pub async fn reconciliation_tasks(
 ) -> Result<ReconciliationPage, ActionError> {
     query.validate()?;
 
-    let (_caller_id, company_id) = authenticate_caller(ctx, Some(Scope::All)).await?;
+    let (_caller_id, company_id) = authenticate_caller(ctx, CallerScopeRule::AllBoth).await?;
 
     let page = task_references(
         ctx,

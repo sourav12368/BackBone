@@ -2886,3 +2886,1355 @@ async fn personal_task_groups_preserves_opaque_pagination_across_empty_and_hidde
         Err(ActionError::Denied)
     );
 }
+
+const CAROL: Uuid = Uuid::from_u128(0x14);
+const PEER_MGR: Uuid = Uuid::from_u128(0x15);
+const PEER_STAFF: Uuid = Uuid::from_u128(0x16);
+const FOREIGN_STAFF: Uuid = Uuid::from_u128(0x22);
+
+static PEER_MGR_HASH: [u8; 32] = [0x15; 32];
+
+async fn insert_company_a_person(pool: &PgPool, id: Uuid, name: &str, email: &str) {
+    sqlx::query(
+        "INSERT INTO person (id, company_id, created_by, name, email, status)
+         VALUES ($1, $2, $3, $4, $5, 'active')",
+    )
+    .bind(id)
+    .bind(COMPANY_A)
+    .bind(ALICE)
+    .bind(name)
+    .bind(email)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+         VALUES (gen_random_uuid(), $1, $1, decode(repeat(right($1::text, 2), 32), 'hex'), now() + interval '1 hour')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn insert_team(pool: &PgPool, team_id: Uuid, manager_id: Uuid, name: &str, members: &[Uuid]) {
+    sqlx::query(
+        "INSERT INTO team (id, created_by, name, manager_id)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(team_id)
+    .bind(ALICE)
+    .bind(name)
+    .bind(manager_id)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    for member in members {
+        sqlx::query(
+            "INSERT INTO team_member (id, created_by, team_id, person_id)
+             VALUES (gen_random_uuid(), $1, $2, $3)",
+        )
+        .bind(ALICE)
+        .bind(team_id)
+        .bind(member)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn team_tasks_returns_only_managed_staff_live_visible_tasks_and_drops_reassigned_peers_hidden_stale_done_under_app_grants(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    insert_company_a_person(&pool, CAROL, "Carol", "carol@example.invalid").await;
+    insert_company_a_person(&pool, PEER_MGR, "PeerMgr", "peermgr@example.invalid").await;
+    insert_company_a_person(&pool, PEER_STAFF, "PeerStaff", "peerstaff@example.invalid").await;
+
+    // Alice manages Team 1 (Alice, Bob, Carol). Alice is also a member (not manager)
+    // of Team 2 managed by PEER_MGR (with PEER_STAFF).
+    let team_peer = Uuid::from_u128(0xb2);
+    sqlx::query("INSERT INTO team_member (id, created_by, team_id, person_id) VALUES (gen_random_uuid(), $1, $2, $3)")
+        .bind(ALICE)
+        .bind(Uuid::from_u128(0xb1))
+        .bind(CAROL)
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_team(
+        &pool,
+        team_peer,
+        PEER_MGR,
+        "PeerCrew",
+        &[ALICE, PEER_MGR, PEER_STAFF],
+    )
+    .await;
+
+    grant(&pool, ALICE, "my_work.team", "all").await;
+    grant(&pool, ALICE, "projects.view", "all").await;
+    grant(&pool, ALICE, "projects.edit", "all").await;
+    // Peer Bob and non-managing peer in Team 2 cannot bypass manager checks even with `all` scope.
+    grant(&pool, BOB, "my_work.team", "all").await;
+    grant(&pool, BOB, "projects.view", "all").await;
+    grant(&pool, PEER_MGR, "my_work.team", "all").await;
+    grant(&pool, PEER_MGR, "projects.view", "all").await;
+
+    let shared_project = project_uuid(90);
+    let bob_only_project = project_uuid(91);
+    create_project(
+        &pool,
+        shared_project,
+        COMPANY_A,
+        ALICE,
+        "Secret Shared Alpha",
+        &[ALICE, BOB, CAROL, PEER_STAFF, OUTSIDER],
+    )
+    .await;
+    create_project(
+        &pool,
+        bob_only_project,
+        COMPANY_A,
+        BOB,
+        "Secret Bob Only",
+        &[BOB],
+    )
+    .await;
+
+    let t_bob_open = task_uuid(901);
+    let t_bob_only_proj = task_uuid(902);
+    let t_reassigned_action = task_uuid(903);
+    let t_reassigned_outsider_syn = task_uuid(904);
+    let t_reassigned_peer_syn = task_uuid(905);
+    let t_reassigned_self_syn = task_uuid(906);
+    let t_reassigned_carol_action = task_uuid(907);
+    let t_stale_rev = task_uuid(908);
+    let t_ahead_rev = task_uuid(909);
+    let t_done_action = task_uuid(910);
+    let t_done_matching = task_uuid(911);
+    let t_peer_staff = task_uuid(912);
+    let t_alice_self = task_uuid(913);
+    let t_outsider = task_uuid(914);
+    let t_tombstone = task_uuid(915);
+    let t_missing_live = task_uuid(916);
+
+    for (id, project_id, owner, assignee, due_on, status, rev) in [
+        (
+            t_bob_open,
+            shared_project,
+            ALICE,
+            BOB,
+            "2027-03-01",
+            "doing",
+            1,
+        ),
+        (
+            t_bob_only_proj,
+            bob_only_project,
+            BOB,
+            BOB,
+            "2027-03-02",
+            "todo",
+            1,
+        ),
+        (
+            t_reassigned_action,
+            shared_project,
+            ALICE,
+            BOB,
+            "2027-03-03",
+            "todo",
+            1,
+        ),
+        (
+            t_reassigned_outsider_syn,
+            shared_project,
+            ALICE,
+            OUTSIDER,
+            "2027-03-04",
+            "todo",
+            1,
+        ),
+        (
+            t_reassigned_peer_syn,
+            shared_project,
+            ALICE,
+            PEER_STAFF,
+            "2027-03-05",
+            "todo",
+            1,
+        ),
+        (
+            t_reassigned_self_syn,
+            shared_project,
+            ALICE,
+            ALICE,
+            "2027-03-06",
+            "todo",
+            1,
+        ),
+        (
+            t_reassigned_carol_action,
+            shared_project,
+            ALICE,
+            BOB,
+            "2027-03-07",
+            "todo",
+            1,
+        ),
+        (
+            t_stale_rev,
+            shared_project,
+            ALICE,
+            BOB,
+            "2027-03-08",
+            "todo",
+            1,
+        ),
+        (
+            t_ahead_rev,
+            shared_project,
+            ALICE,
+            BOB,
+            "2027-03-09",
+            "todo",
+            2,
+        ),
+        (
+            t_done_action,
+            shared_project,
+            ALICE,
+            BOB,
+            "2027-03-10",
+            "todo",
+            1,
+        ),
+        (
+            t_done_matching,
+            shared_project,
+            ALICE,
+            BOB,
+            "2027-03-11",
+            "done",
+            1,
+        ),
+        (
+            t_peer_staff,
+            shared_project,
+            ALICE,
+            PEER_STAFF,
+            "2027-03-12",
+            "todo",
+            1,
+        ),
+        (
+            t_alice_self,
+            shared_project,
+            ALICE,
+            ALICE,
+            "2027-03-13",
+            "todo",
+            1,
+        ),
+        (
+            t_outsider,
+            shared_project,
+            ALICE,
+            OUTSIDER,
+            "2027-03-14",
+            "todo",
+            1,
+        ),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id,
+                created_by: owner,
+                assignee_id: assignee,
+                title: "Secret Team Task",
+                due_on,
+                status,
+                revision: rev,
+            },
+        )
+        .await;
+    }
+
+    for (id, rev, proj_assignee, due_on) in [
+        (t_bob_open, 1, BOB, "2027-03-01"),
+        (t_bob_only_proj, 1, BOB, "2027-03-02"),
+        (t_reassigned_action, 1, BOB, "2027-03-03"),
+        (t_reassigned_outsider_syn, 1, BOB, "2027-03-04"),
+        (t_reassigned_peer_syn, 1, BOB, "2027-03-05"),
+        (t_reassigned_self_syn, 1, BOB, "2027-03-06"),
+        (t_reassigned_carol_action, 1, BOB, "2027-03-07"),
+        (t_stale_rev, 1, BOB, "2027-03-08"),
+        (t_ahead_rev, 3, BOB, "2027-03-09"),
+        (t_done_action, 1, BOB, "2027-03-10"),
+        (t_done_matching, 1, BOB, "2027-03-11"),
+        (t_peer_staff, 1, PEER_STAFF, "2027-03-12"),
+        (t_alice_self, 1, ALICE, "2027-03-13"),
+        (t_outsider, 1, OUTSIDER, "2027-03-14"),
+        (t_missing_live, 1, BOB, "2027-03-15"),
+    ] {
+        insert_projection_active(&pool, COMPANY_A, id, rev, proj_assignee, Some(due_on)).await;
+    }
+    sqlx::query(
+        "INSERT INTO my_work_task_projection
+         (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)
+         VALUES (gen_random_uuid(), $1, $2, $3, 4, NULL, NULL, now())",
+    )
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(t_tombstone)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Mutate live tasks via Projects actions without updating projection yet.
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_reassigned_action),
+            project: shared_project,
+            title: "Secret Reassigned To Outsider".into(),
+            assignee: OUTSIDER,
+            due_on: "2027-03-03".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_reassigned_carol_action),
+            project: shared_project,
+            title: "Secret Reassigned To Carol".into(),
+            assignee: CAROL,
+            due_on: "2027-03-07".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_stale_rev),
+            project: shared_project,
+            title: "Secret Updated Stale".into(),
+            assignee: BOB,
+            due_on: "2027-03-08".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &ALICE_HASH),
+        MoveInput {
+            task: t_done_action,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+    let app_bob = ctx(&app, &BOB_HASH);
+    let app_peer_mgr = ctx(&app, &PEER_MGR_HASH);
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let projection_before: i64 = sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Alice (actual manager of Team 1) sees only t_bob_open and t_bob_only_proj.
+    let alice_page = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_page,
+        TeamTaskPage {
+            items: vec![
+                TaskReference {
+                    id: t_bob_open,
+                    company_id: COMPANY_A,
+                    revision: 1,
+                    assignee: BOB,
+                    due_on: "2027-03-01".into(),
+                    status: Column::Doing,
+                },
+                TaskReference {
+                    id: t_bob_only_proj,
+                    company_id: COMPANY_A,
+                    revision: 1,
+                    assignee: BOB,
+                    due_on: "2027-03-02".into(),
+                    status: Column::Todo,
+                },
+            ],
+            next_after: None,
+        }
+    );
+    assert!(!format!("{alice_page:?}").contains("Secret"));
+
+    // Peer Bob (not manager of Team 1, even with `all` grants) sees zero tasks.
+    let bob_page = team_tasks(&app_bob, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert!(bob_page.items.is_empty());
+
+    // PEER_MGR manages Team 2 (`ALICE`, `PEER_STAFF`) only: sees their tasks, never Bob's or Outsider's.
+    let peer_mgr_page = team_tasks(&app_peer_mgr, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        peer_mgr_page.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_peer_staff, t_alice_self]
+    );
+
+    // Read-only composition emits no audit rows, events, projection writes, or listener activation.
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_after: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let projection_after: i64 = sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before);
+    assert_eq!(event_after, event_before);
+    assert_eq!(projection_after, projection_before);
+    assert!(
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens
+            .is_empty()
+    );
+
+    // Scoped `projects.view = own` + `my_work.team = team` hides t_bob_only_proj (Alice not member).
+    sqlx::query("DELETE FROM person_grant WHERE person_id = $1 AND capability IN ('my_work.team', 'projects.view')")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    grant(&pool, ALICE, "my_work.team", "team").await;
+    grant(&pool, ALICE, "projects.view", "own").await;
+    let own_proj_page = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        own_proj_page.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_bob_open]
+    );
+
+    // `projects.view = team` + `my_work.team = team` includes t_bob_only_proj (shared team),
+    // yet never leaks PEER_STAFF's task from Team 2.
+    sqlx::query("DELETE FROM person_grant WHERE person_id = $1 AND capability = 'projects.view'")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    grant(&pool, ALICE, "projects.view", "team").await;
+    let team_proj_page = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        team_proj_page
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_bob_open, t_bob_only_proj]
+    );
+
+    // Once stale/reassigned-to-Carol projections catch up, they appear too.
+    sqlx::query(
+        "UPDATE my_work_task_projection SET revision = 2, assignee_id = $1 WHERE task_id = $2",
+    )
+    .bind(CAROL)
+    .bind(t_reassigned_carol_action)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE my_work_task_projection SET revision = 2 WHERE task_id = $1")
+        .bind(t_stale_rev)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let caught_up = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        caught_up.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![
+            t_bob_open,
+            t_bob_only_proj,
+            t_reassigned_carol_action,
+            t_stale_rev
+        ]
+    );
+
+    // Inactive/erased staff and archived team drop managed staff tasks immediately.
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(CAROL)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let without_inactive = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        without_inactive
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_bob_open, t_bob_only_proj, t_stale_rev]
+    );
+    sqlx::query("UPDATE team SET archived = true WHERE id = $1")
+        .bind(Uuid::from_u128(0xb1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after_archive = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert!(after_archive.items.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn team_task_groups_orders_one_day_overdue_at_top_and_uses_company_timezone_and_week_start_under_app_grants(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    insert_company_a_person(&pool, PEER_MGR, "PeerMgr", "peermgr@example.invalid").await;
+    insert_company_a_person(&pool, PEER_STAFF, "PeerStaff", "peerstaff@example.invalid").await;
+    insert_team(
+        &pool,
+        Uuid::from_u128(0xb2),
+        PEER_MGR,
+        "PeerCrew",
+        &[ALICE, PEER_MGR, PEER_STAFF],
+    )
+    .await;
+
+    grant(&pool, ALICE, "my_work.team", "team").await;
+    grant(&pool, ALICE, "projects.view", "all").await;
+    grant(&pool, ALICE, "projects.edit", "all").await;
+
+    let today_str = pg_tz_today(&pool, "Atlantic/Azores").await;
+    let today = LocalDate::parse(&today_str).unwrap();
+    let start_of_today_week = today.weekday();
+    sqlx::query("UPDATE company SET timezone = 'Atlantic/Azores', week_start = $1 WHERE id = $2")
+        .bind(i32::from(start_of_today_week))
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let windows = DateWindows::parse(&today_str, start_of_today_week).unwrap();
+    let month_end_str = windows.month_ends_on().to_string();
+    let older_overdue_str = pg_date_offset(&pool, &today_str, -3).await;
+    let yesterday_str = pg_date_offset(&pool, &today_str, -1).await;
+    let week_mid_str = pg_date_offset(&pool, &today_str, 1).await;
+    let week_end_str = windows.week_ends_on().unwrap().to_string();
+    let week_plus_one_str = pg_date_offset(&pool, &week_end_str, 1).await;
+    let next_month_str = pg_date_offset(&pool, &month_end_str, 1).await;
+    let has_post_week_month_days = windows.week_ends_on().unwrap() < windows.month_ends_on();
+
+    let shared_project = project_uuid(92);
+    create_project(
+        &pool,
+        shared_project,
+        COMPANY_A,
+        ALICE,
+        "Azores Shared",
+        &[ALICE, BOB, PEER_STAFF, OUTSIDER],
+    )
+    .await;
+
+    let t_older_overdue = task_uuid(921);
+    let t_yesterday = task_uuid(922);
+    let t_today_low = task_uuid(923);
+    let t_today_high = task_uuid(924);
+    let t_week_mid = task_uuid(925);
+    let t_week_end = task_uuid(926);
+    let t_month_after_week = task_uuid(927);
+    let t_later = task_uuid(928);
+    let t_reassigned_syn = task_uuid(929);
+    let t_stale_rev = task_uuid(930);
+    let t_done = task_uuid(931);
+    let t_peer = task_uuid(932);
+    let t_self = task_uuid(933);
+
+    let mut seeds = vec![
+        (t_older_overdue, BOB, older_overdue_str.as_str(), "todo", 1),
+        (t_yesterday, BOB, yesterday_str.as_str(), "doing", 1),
+        (t_today_high, BOB, today_str.as_str(), "todo", 1),
+        (t_today_low, BOB, today_str.as_str(), "doing", 1),
+        (t_week_mid, BOB, week_mid_str.as_str(), "todo", 1),
+        (t_week_end, BOB, week_end_str.as_str(), "todo", 1),
+        (t_later, BOB, next_month_str.as_str(), "todo", 1),
+        (
+            t_reassigned_syn,
+            OUTSIDER,
+            yesterday_str.as_str(),
+            "todo",
+            1,
+        ),
+        (t_stale_rev, BOB, yesterday_str.as_str(), "todo", 1),
+        (t_done, BOB, yesterday_str.as_str(), "todo", 1),
+        (t_peer, PEER_STAFF, yesterday_str.as_str(), "todo", 1),
+        (t_self, ALICE, yesterday_str.as_str(), "todo", 1),
+    ];
+    if has_post_week_month_days {
+        seeds.push((
+            t_month_after_week,
+            BOB,
+            week_plus_one_str.as_str(),
+            "todo",
+            1,
+        ));
+    }
+    for (id, assignee_id, due_on, status, revision) in seeds {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id: shared_project,
+                created_by: ALICE,
+                assignee_id,
+                title: "Secret Team TZ",
+                due_on,
+                status,
+                revision,
+            },
+        )
+        .await;
+    }
+
+    for (id, proj_assignee, due_on) in [
+        (t_older_overdue, BOB, older_overdue_str.as_str()),
+        (t_yesterday, BOB, yesterday_str.as_str()),
+        (t_today_high, BOB, today_str.as_str()),
+        (t_today_low, BOB, today_str.as_str()),
+        (t_week_mid, BOB, week_mid_str.as_str()),
+        (t_week_end, BOB, week_end_str.as_str()),
+        (t_later, BOB, next_month_str.as_str()),
+        (t_reassigned_syn, BOB, yesterday_str.as_str()),
+        (t_stale_rev, BOB, yesterday_str.as_str()),
+        (t_done, BOB, yesterday_str.as_str()),
+        (t_peer, PEER_STAFF, yesterday_str.as_str()),
+        (t_self, ALICE, yesterday_str.as_str()),
+    ] {
+        insert_projection_active(&pool, COMPANY_A, id, 1, proj_assignee, Some(due_on)).await;
+    }
+    if has_post_week_month_days {
+        insert_projection_active(
+            &pool,
+            COMPANY_A,
+            t_month_after_week,
+            1,
+            BOB,
+            Some(&week_plus_one_str),
+        )
+        .await;
+    }
+
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_stale_rev),
+            project: shared_project,
+            title: "Secret Updated".into(),
+            assignee: BOB,
+            due_on: yesterday_str.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &ALICE_HASH),
+        MoveInput {
+            task: t_done,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+
+    let _app = as_app(&pool).await;
+    let pool_with_other_session_tz = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(&mut *conn).await?;
+                sqlx::query("SET TIME ZONE 'Pacific/Kiritimati'")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let app_alice = ctx(&pool_with_other_session_tz, &ALICE_HASH);
+
+    // Flat team_tasks places overdue tasks (including one-day overdue `t_yesterday`) at the top.
+    let flat = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        flat.items[..2].iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t_older_overdue, t_yesterday]
+    );
+
+    // Grouped team_task_groups uses company-local windows and excludes later, reassigned, stale, done, peer, self.
+    let grouped = team_task_groups(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(grouped.windows, windows);
+    assert_eq!(grouped.next_after, None);
+    assert_eq!(
+        grouped
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_older_overdue, t_yesterday]
+    );
+    assert_eq!(
+        grouped
+            .groups
+            .today
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_today_low, t_today_high]
+    );
+    assert_eq!(
+        grouped
+            .groups
+            .this_week
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_week_mid, t_week_end]
+    );
+    if has_post_week_month_days {
+        assert_eq!(
+            grouped
+                .groups
+                .this_month
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![t_month_after_week]
+        );
+    } else {
+        assert!(grouped.groups.this_month.is_empty());
+    }
+    assert!(!format!("{grouped:?}").contains("Secret"));
+
+    // Changing company week_start shifts week items into this_month when remaining in month.
+    let end_of_week_start = (start_of_today_week % 7) + 1;
+    sqlx::query("UPDATE company SET week_start = $1 WHERE id = $2")
+        .bind(i32::from(end_of_week_start))
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let shifted = team_task_groups(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert!(shifted.groups.this_week.is_empty());
+    if today < windows.month_ends_on() {
+        assert!(shifted.groups.this_month.iter().any(|t| t.id == t_week_mid));
+    }
+
+    // Catching up stale projection places it into overdue.
+    sqlx::query("UPDATE my_work_task_projection SET revision = 2 WHERE task_id = $1")
+        .bind(t_stale_rev)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let caught_up = team_task_groups(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        caught_up
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_older_overdue, t_yesterday, t_stale_rev]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn team_tasks_and_groups_preserve_opaque_pagination_across_empty_pages_and_enforce_grants_and_company_isolation(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.team", "team").await;
+    grant(&pool, ALICE, "projects.view", "own").await;
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+    let app_outsider = ctx(&app, &OUTSIDER_HASH);
+
+    for invalid_limit in [Some(0), Some(MAX_TEAM_TASK_LIMIT + 1)] {
+        assert_eq!(
+            team_tasks(
+                &app_alice,
+                TeamTaskQuery {
+                    after: None,
+                    limit: invalid_limit,
+                },
+            )
+            .await,
+            Err(ActionError::Invalid)
+        );
+        assert_eq!(
+            team_task_groups(
+                &app_alice,
+                TeamTaskQuery {
+                    after: None,
+                    limit: invalid_limit,
+                },
+            )
+            .await,
+            Err(ActionError::Invalid)
+        );
+    }
+
+    let empty_flat = team_tasks(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert!(empty_flat.items.is_empty());
+    assert_eq!(empty_flat.next_after, None);
+    let empty_grouped = team_task_groups(&app_alice, TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(empty_grouped.groups, TeamTaskGroups::default());
+    assert_eq!(empty_grouped.next_after, None);
+
+    let today_str = pg_tz_today(&pool, "UTC").await;
+    let today = LocalDate::parse(&today_str).unwrap();
+    sqlx::query("UPDATE company SET timezone = 'UTC', week_start = $1 WHERE id = $2")
+        .bind(i32::from(today.weekday()))
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let yesterday_str = pg_date_offset(&pool, &today_str, -1).await;
+    let hidden_day_1 = pg_date_offset(&pool, &today_str, 1).await;
+    let hidden_day_2 = pg_date_offset(&pool, &today_str, 2).await;
+    let week_day_3 = pg_date_offset(&pool, &today_str, 3).await;
+    let later_day_1 = pg_date_offset(&pool, &today_str, 400).await;
+    let later_day_2 = pg_date_offset(&pool, &today_str, 401).await;
+    let tail_done_day = pg_date_offset(&pool, &today_str, 402).await;
+
+    let visible_project = project_uuid(93);
+    let hidden_project = project_uuid(94);
+    create_project(
+        &pool,
+        visible_project,
+        COMPANY_A,
+        ALICE,
+        "Visible Team Project",
+        &[ALICE, BOB, OUTSIDER],
+    )
+    .await;
+    create_project(
+        &pool,
+        hidden_project,
+        COMPANY_A,
+        OUTSIDER,
+        "Hidden Team Project",
+        &[OUTSIDER, BOB],
+    )
+    .await;
+
+    let t1_yesterday = task_uuid(941);
+    let t2_today = task_uuid(942);
+    let t3_hidden = task_uuid(943);
+    let t4_reassigned_syn = task_uuid(944);
+    let t5_week = task_uuid(945);
+    let t6_stale = task_uuid(946);
+    let t7_later_1 = task_uuid(947);
+    let t8_later_2 = task_uuid(948);
+    let t9_tail_done = task_uuid(949);
+
+    for (id, project_id, created_by, live_assignee, due_on, status, live_rev, proj_rev) in [
+        (
+            t1_yesterday,
+            visible_project,
+            ALICE,
+            BOB,
+            &yesterday_str,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t2_today,
+            visible_project,
+            ALICE,
+            BOB,
+            &today_str,
+            "doing",
+            1,
+            1,
+        ),
+        (
+            t3_hidden,
+            hidden_project,
+            OUTSIDER,
+            BOB,
+            &hidden_day_1,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t4_reassigned_syn,
+            visible_project,
+            ALICE,
+            OUTSIDER,
+            &hidden_day_2,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t5_week,
+            visible_project,
+            ALICE,
+            BOB,
+            &week_day_3,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t6_stale,
+            visible_project,
+            ALICE,
+            BOB,
+            &week_day_3,
+            "todo",
+            2,
+            1,
+        ),
+        (
+            t7_later_1,
+            visible_project,
+            ALICE,
+            BOB,
+            &later_day_1,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t8_later_2,
+            visible_project,
+            ALICE,
+            BOB,
+            &later_day_2,
+            "todo",
+            1,
+            1,
+        ),
+        (
+            t9_tail_done,
+            visible_project,
+            ALICE,
+            BOB,
+            &tail_done_day,
+            "done",
+            1,
+            1,
+        ),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id,
+                created_by,
+                assignee_id: live_assignee,
+                title: "Secret Team Paginated",
+                due_on,
+                status,
+                revision: live_rev,
+            },
+        )
+        .await;
+        insert_projection_active(&pool, COMPANY_A, id, proj_rev, BOB, Some(due_on)).await;
+    }
+
+    // Seed a second company with its own manager + managed staff and a corrupt cross-company projection row.
+    sqlx::raw_sql(
+        r#"
+        DROP INDEX company_single_install;
+        INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+        VALUES ('00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Two', 'UTC', 'GBP', 1, 'GB');
+        INSERT INTO person (id, company_id, created_by, name, email, status) VALUES
+          ('00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'ForeignMgr', 'foreign@example.invalid', 'active'),
+          ('00000000-0000-0000-0000-000000000022', '00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'ForeignStaff', 'foreignstaff@example.invalid', 'active');
+        INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+        VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-000000000021', decode(repeat('21', 32), 'hex'), now() + interval '1 hour');
+        INSERT INTO team (id, created_by, name, manager_id)
+        VALUES ('00000000-0000-0000-0000-0000000000b9', '00000000-0000-0000-0000-000000000021', 'ForeignCrew', '00000000-0000-0000-0000-000000000021');
+        INSERT INTO team_member (id, created_by, team_id, person_id) VALUES
+          (gen_random_uuid(), '00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-0000000000b9', '00000000-0000-0000-0000-000000000021'),
+          (gen_random_uuid(), '00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-0000000000b9', '00000000-0000-0000-0000-000000000022');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant(&pool, FOREIGN, "my_work.team", "all").await;
+    grant(&pool, FOREIGN, "projects.view", "all").await;
+
+    let foreign_project = project_uuid(95);
+    create_project(
+        &pool,
+        foreign_project,
+        COMPANY_B,
+        FOREIGN,
+        "Foreign Team Project",
+        &[FOREIGN, FOREIGN_STAFF],
+    )
+    .await;
+    let t_foreign = task_uuid(950);
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_foreign,
+            project_id: foreign_project,
+            created_by: FOREIGN,
+            assignee_id: FOREIGN_STAFF,
+            title: "Secret Foreign Task",
+            due_on: &yesterday_str,
+            status: "todo",
+            revision: 1,
+        },
+    )
+    .await;
+    insert_projection_active(
+        &pool,
+        COMPANY_B,
+        t_foreign,
+        1,
+        FOREIGN_STAFF,
+        Some(&yesterday_str),
+    )
+    .await;
+    // Corrupt Company A projection pointing at Company B's task stays excluded.
+    insert_projection_active(&pool, COMPANY_A, t_foreign, 1, BOB, Some(&later_day_2)).await;
+
+    let page1 = team_task_groups(
+        &app_alice,
+        TeamTaskQuery {
+            after: None,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page1
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t1_yesterday]
+    );
+    assert_eq!(
+        page1.groups.today.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t2_today]
+    );
+    let cursor1 = page1.next_after.expect("page 1 has cursor");
+    assert!(!format!("{cursor1:?}").contains(&t2_today.to_string()));
+    assert!(!format!("{cursor1:?}").contains(&today_str));
+
+    // Page 2 inspects hidden + synthetic-reassigned candidates: empty groups yet preserves cursor.
+    let page2 = team_task_groups(
+        &app_alice,
+        TeamTaskQuery {
+            after: Some(cursor1),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page2.groups, TeamTaskGroups::default());
+    let cursor2 = page2
+        .next_after
+        .expect("empty intermediate page keeps cursor");
+    assert!(!format!("{cursor2:?}").contains(&t4_reassigned_syn.to_string()));
+    assert!(!format!("{cursor2:?}").contains(&hidden_day_2));
+
+    let flat_page2 = team_tasks(
+        &app_alice,
+        TeamTaskQuery {
+            after: Some(cursor1),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(flat_page2.items.is_empty());
+    assert_eq!(flat_page2.next_after, Some(cursor2));
+
+    // Page 3 recovers t5_week (dropping t6_stale) after the empty intermediate page.
+    let page3 = team_task_groups(
+        &app_alice,
+        TeamTaskQuery {
+            after: Some(cursor2),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page3
+            .groups
+            .this_week
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t5_week]
+    );
+    let cursor3 = page3.next_after.expect("page 3 keeps cursor");
+    assert!(!format!("{cursor3:?}").contains(&t6_stale.to_string()));
+
+    // Page 4 has only `Later` visible candidates: empty groups yet preserves cursor.
+    let page4 = team_task_groups(
+        &app_alice,
+        TeamTaskQuery {
+            after: Some(cursor3),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page4.groups, TeamTaskGroups::default());
+    let cursor4 = page4
+        .next_after
+        .expect("later-only intermediate page keeps cursor");
+    assert!(!format!("{cursor4:?}").contains(&t8_later_2.to_string()));
+
+    // Page 5 sees foreign corrupt row + trailing done and ends cleanly with `next_after = None`.
+    let page5 = team_task_groups(
+        &app_alice,
+        TeamTaskQuery {
+            after: Some(cursor4),
+            limit: Some(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page5.groups, TeamTaskGroups::default());
+    assert_eq!(page5.next_after, None);
+
+    // Foreign company manager sees only their own managed staff task.
+    let foreign_page = team_task_groups(&ctx(&app, &FOREIGN_HASH), TeamTaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign_page
+            .groups
+            .overdue
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![t_foreign]
+    );
+
+    // Disabled plugins refuse with PluginDisabled.
+    for plugin in ["projects", "my_work"] {
+        sqlx::query("UPDATE plugin_state SET enabled = false WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            team_tasks(&app_alice, TeamTaskQuery::default()).await,
+            Err(ActionError::PluginDisabled)
+        );
+        assert_eq!(
+            team_task_groups(&app_alice, TeamTaskQuery::default()).await,
+            Err(ActionError::PluginDisabled)
+        );
+        sqlx::query("UPDATE plugin_state SET enabled = true WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // `my_work.team = own` is refused.
+    sqlx::query("UPDATE person_grant SET scope = 'own' WHERE person_id = $1 AND capability = 'my_work.team'")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        team_tasks(&app_alice, TeamTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        team_task_groups(&app_alice, TeamTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person_grant SET scope = 'team' WHERE person_id = $1 AND capability = 'my_work.team'")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Revoking projects.view or my_work.team mid-pagination denies immediately.
+    sqlx::query("DELETE FROM person_grant WHERE person_id = $1 AND capability = 'projects.view'")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        team_task_groups(
+            &app_alice,
+            TeamTaskQuery {
+                after: Some(cursor1),
+                limit: Some(2),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, ALICE, "projects.view", "own").await;
+
+    sqlx::query("DELETE FROM person_grant WHERE person_id = $1 AND capability = 'my_work.team'")
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        team_tasks(&app_alice, TeamTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, ALICE, "my_work.team", "team").await;
+
+    // Role deny overrides on my_work.team, my_work.view, and projects.view deny even with grants.
+    let role_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO role (id, created_by, name) VALUES ($1, $2, 'Manager')")
+        .bind(role_id)
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id) VALUES (gen_random_uuid(), $1, $2, $3)",
+    )
+    .bind(ALICE)
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for cap in ["my_work.team", "my_work.view", "projects.view"] {
+        sqlx::query(
+            "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+             VALUES (gen_random_uuid(), $1, $2, $3, 'owner_switch')",
+        )
+        .bind(ALICE)
+        .bind(role_id)
+        .bind(cap)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            team_tasks(&app_alice, TeamTaskQuery::default()).await,
+            Err(ActionError::Denied)
+        );
+        assert_eq!(
+            team_task_groups(&app_alice, TeamTaskQuery::default()).await,
+            Err(ActionError::Denied)
+        );
+        sqlx::query("DELETE FROM role_deny WHERE role_id = $1")
+            .bind(role_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Losing manager role mid-pagination omits former subordinate's tasks cleanly.
+    sqlx::query("UPDATE team SET manager_id = $1 WHERE id = $2")
+        .bind(BOB)
+        .bind(Uuid::from_u128(0xb1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after_demotion = team_task_groups(
+        &app_alice,
+        TeamTaskQuery {
+            after: Some(cursor2),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_demotion.groups, TeamTaskGroups::default());
+
+    // Ungranted caller, unknown session, inactive caller, and erased caller are denied.
+    assert_eq!(
+        team_tasks(&app_outsider, TeamTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    let unknown_hash = [0x99; 32];
+    assert_eq!(
+        team_tasks(&ctx(&app, &unknown_hash), TeamTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, OUTSIDER, "my_work.team", "team").await;
+    grant(&pool, OUTSIDER, "projects.view", "own").await;
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        team_task_groups(&app_outsider, TeamTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person SET anonymized_at = now() WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        team_task_groups(&app_outsider, TeamTaskQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+}
