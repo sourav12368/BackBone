@@ -116,6 +116,7 @@ pub struct CompanyDates {
 pub struct Access {
     pub actor: Uuid,
     pub scope: Scope,
+    session_authorized: bool,
     consumer: Option<deliveries::ConsumerLease>,
 }
 
@@ -186,12 +187,7 @@ async fn lock(exclusive: bool, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     Ok(())
 }
 
-async fn access(
-    plugin: &str,
-    capability: &str,
-    ctx: &Ctx<'_>,
-    tx: &mut Tx<'_>,
-) -> Result<Access, ActionError> {
+async fn require_plugin_enabled(plugin: &str, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     if plugin != "core"
         && !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = $1", plugin)
             .fetch_optional(&mut **tx)
@@ -200,6 +196,25 @@ async fn access(
     {
         return Err(ActionError::PluginDisabled);
     }
+    Ok(())
+}
+
+fn parse_scope(scope: &str) -> Result<Scope, ActionError> {
+    match scope {
+        "all" => Ok(Scope::All),
+        "team" => Ok(Scope::Team),
+        "own" => Ok(Scope::Own),
+        _ => Err(ActionError::Denied),
+    }
+}
+
+async fn access(
+    plugin: &str,
+    capability: &str,
+    ctx: &Ctx<'_>,
+    tx: &mut Tx<'_>,
+) -> Result<Access, ActionError> {
+    require_plugin_enabled(plugin, tx).await?;
 
     let row = sqlx::query!(
         r#"
@@ -227,15 +242,11 @@ async fn access(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(ActionError::Denied)?;
-    let scope = match row.scope.as_str() {
-        "all" => Scope::All,
-        "team" => Scope::Team,
-        "own" => Scope::Own,
-        _ => return Err(ActionError::Denied),
-    };
+    let scope = parse_scope(row.scope.as_str())?;
     Ok(Access {
         actor: row.id,
         scope,
+        session_authorized: true,
         consumer: None,
     })
 }
@@ -378,6 +389,56 @@ impl Access {
         .await?)
     }
 
+    /// Verify inside the caller's transaction that an already session-authorised
+    /// [`Access`] holds live `projects.view` (`All` scope) for that same actor,
+    /// with the `projects` plugin enabled and an active, non-erased company binding.
+    ///
+    /// Returns the verified company ID without mutating or escalating [`Access`].
+    pub async fn verify_projects_view_all(&self, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+        if !self.session_authorized || self.consumer.is_some() || self.actor.is_nil() {
+            return Err(ActionError::Denied);
+        }
+        require_plugin_enabled("projects", tx).await?;
+        let row = sqlx::query!(
+            r#"
+            SELECT p.company_id,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                    WHERE pr.person_id = p.id AND r.superadmin
+                ) THEN 'all'
+                WHEN EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = p.id
+                      AND c.scope = 'off'
+                      AND c.capability = 'projects.view'
+                ) THEN 'off'
+                ELSE COALESCE((
+                    SELECT c.scope FROM person_capability c
+                    WHERE c.person_id = p.id AND c.capability = 'projects.view'
+                    ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END
+                    LIMIT 1
+                ), 'off') END AS "scope!"
+            FROM person p
+            JOIN company co ON co.id = p.company_id
+            WHERE p.id = $1
+              AND p.status = 'active'
+              AND p.anonymized_at IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM session s
+                  WHERE s.person_id = p.id AND s.expires_at > clock_timestamp()
+              )
+            "#,
+            self.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        if parse_scope(row.scope.as_str())? != Scope::All {
+            return Err(ActionError::Denied);
+        }
+        Ok(row.company_id)
+    }
+
     pub async fn covers(&self, owner: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
         if self.actor == owner || self.scope == Scope::All {
             return Ok(true);
@@ -470,11 +531,13 @@ async fn dispatch<A: Action>(
         (Authority::ResetSystem, AuthorityKind::ResetSystem) => Access {
             actor: reset::SYSTEM,
             scope: Scope::Own,
+            session_authorized: false,
             consumer: None,
         },
         (Authority::EventWorker, AuthorityKind::EventWorker) => Access {
             actor: deliveries::EVENT_WORKER,
             scope: Scope::Own,
+            session_authorized: false,
             consumer: None,
         },
         (Authority::EventConsumer(lease), AuthorityKind::EventConsumer) => {
@@ -482,17 +545,20 @@ async fn dispatch<A: Action>(
             Access {
                 actor: deliveries::EVENT_WORKER,
                 scope: Scope::Own,
+                session_authorized: false,
                 consumer: Some(lease.clone()),
             }
         }
         (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
             scope: Scope::Own,
+            session_authorized: false,
             consumer: None,
         },
         (Authority::Session(ctx), AuthorityKind::SelfSession) => Access {
             actor: self_actor(ctx, &mut tx).await?,
             scope: Scope::Own,
+            session_authorized: false,
             consumer: None,
         },
         (Authority::Session(ctx), AuthorityKind::Session) => {
@@ -502,11 +568,13 @@ async fn dispatch<A: Action>(
         (Authority::Install(actor), AuthorityKind::Install) => Access {
             actor,
             scope: Scope::All,
+            session_authorized: false,
             consumer: None,
         },
         (Authority::Credentials(actor), AuthorityKind::Credentials) => Access {
             actor,
             scope: Scope::Own,
+            session_authorized: false,
             consumer: None,
         },
         (Authority::Revoke(hash), AuthorityKind::Revoke) => {
@@ -515,6 +583,7 @@ async fn dispatch<A: Action>(
             Access {
                 actor,
                 scope: Scope::Own,
+                session_authorized: false,
                 consumer: None,
             }
         }

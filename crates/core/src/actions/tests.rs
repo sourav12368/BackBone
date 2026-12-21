@@ -7,6 +7,7 @@ mod deliveries;
 mod dpia_register;
 mod events;
 mod managed_staff;
+mod projects_view_all;
 
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
