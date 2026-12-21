@@ -101,6 +101,9 @@ pub enum Scope {
     All,
 }
 
+/// Maximum number of staff IDs checked in a single [`Access::managed_staff`] call.
+pub const MAX_MANAGED_STAFF_IDS: usize = 200;
+
 /// Current company-local calendar date and configured ISO week start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompanyDates {
@@ -287,6 +290,92 @@ impl Access {
             today: row.today,
             week_start,
         })
+    }
+
+    /// Resolve which of the supplied staff IDs are active, non-erased members of
+    /// active teams actually managed by the authenticated actor in the same
+    /// company.
+    ///
+    /// Enforces live `my_work` plugin state and `my_work.team` authorization
+    /// (`team` or `all` scope) inside the caller's transaction, with no
+    /// shared-team fallback, no `all`-scope bypass, no self-inclusion, and no
+    /// client-supplied manager ID. Returns deduplicated verified IDs only.
+    pub async fn managed_staff(
+        &self,
+        staff_ids: &[Uuid],
+        tx: &mut Tx<'_>,
+    ) -> Result<Vec<Uuid>, ActionError> {
+        if staff_ids.len() > MAX_MANAGED_STAFF_IDS || staff_ids.iter().any(Uuid::is_nil) {
+            return Err(ActionError::Invalid);
+        }
+        if self.consumer.is_some() || self.actor.is_nil() {
+            return Err(ActionError::Denied);
+        }
+        if !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = 'my_work'")
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or(false)
+        {
+            return Err(ActionError::PluginDisabled);
+        }
+        if self.scope == Scope::Own {
+            return Err(ActionError::Denied);
+        }
+        let auth = sqlx::query!(
+            r#"
+            SELECT p.company_id,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                    WHERE pr.person_id = p.id AND r.superadmin
+                ) THEN 'all'
+                WHEN EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = p.id AND c.scope = 'off'
+                      AND (c.capability = 'my_work.team' OR c.capability = 'my_work.view')
+                ) THEN 'off'
+                ELSE COALESCE((
+                    SELECT c.scope FROM person_capability c
+                    WHERE c.person_id = p.id AND c.capability = 'my_work.team'
+                    ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END
+                    LIMIT 1
+                ), 'off') END AS "scope!"
+            FROM person p
+            WHERE p.id = $1
+              AND p.status = 'active'
+              AND p.anonymized_at IS NULL
+            "#,
+            self.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        if !matches!(auth.scope.as_str(), "team" | "all") {
+            return Err(ActionError::Denied);
+        }
+        if staff_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar!(
+            r#"
+            SELECT DISTINCT p.id
+            FROM team t
+            JOIN team_member tm ON tm.team_id = t.id
+            JOIN person p ON p.id = tm.person_id
+            WHERE NOT t.archived
+              AND t.manager_id = $1
+              AND p.id = ANY($2::uuid[])
+              AND p.id <> $1
+              AND p.company_id = $3
+              AND p.status = 'active'
+              AND p.anonymized_at IS NULL
+            ORDER BY p.id ASC
+            "#,
+            self.actor,
+            staff_ids,
+            auth.company_id
+        )
+        .fetch_all(&mut **tx)
+        .await?)
     }
 
     pub async fn covers(&self, owner: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
