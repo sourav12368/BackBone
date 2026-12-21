@@ -227,6 +227,7 @@ dependencies = [
  "backbone-worker",
  "sqlx",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
