@@ -164,9 +164,9 @@ BEGIN
     END IF;
     IF to_regclass('public.projects_task') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON projects_task FROM app';
-        EXECUTE 'GRANT SELECT (id, created_by, project_id, assignee_id, title, due_on, status, created_at, updated_at) ON projects_task TO app';
+        EXECUTE 'GRANT SELECT (id, created_by, project_id, assignee_id, title, due_on, status, revision, created_at, updated_at) ON projects_task TO app';
         EXECUTE 'GRANT INSERT (id, created_by, project_id, assignee_id, title, due_on) ON projects_task TO app';
-        EXECUTE 'GRANT UPDATE (assignee_id, title, due_on, status, updated_at) ON projects_task TO app';
+        EXECUTE 'GRANT UPDATE (assignee_id, title, due_on, status, revision, updated_at) ON projects_task TO app';
     END IF;
     IF to_regclass('public.projects_checklist_item') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON projects_checklist_item FROM app';

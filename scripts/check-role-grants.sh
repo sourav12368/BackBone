@@ -204,13 +204,23 @@ verify_projects_grants() {
     local task_id="00000000-0000-4000-8000-000000000033"
     run_app_sql "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on)
                  VALUES ('$task_id', '$person_id', '$project_id', '$person_id', 'Book the venue', '2027-01-15');" >/dev/null
-    run_app_sql "UPDATE projects_task SET status = 'doing', title = 'Book two venues', updated_at = now() WHERE id = '$task_id';" >/dev/null
-    test "$(run_app_sql "SELECT status FROM projects_task WHERE id = '$task_id' FOR UPDATE;")" = "doing"
+    run_app_sql "UPDATE projects_task SET status = 'doing', title = 'Book two venues', revision = revision + 1, updated_at = now() WHERE id = '$task_id';" >/dev/null
+    test "$(run_app_sql "SELECT status, revision FROM projects_task WHERE id = '$task_id' FOR UPDATE;")" = "doing|2"
     expect_app_denied "task DELETE" "DELETE FROM projects_task WHERE id = '$task_id';"
     expect_app_denied "task TRUNCATE" "TRUNCATE projects_task;"
     expect_app_denied "task UPDATE project" "UPDATE projects_task SET project_id = project_id WHERE id = '$task_id';"
     expect_app_denied "task INSERT status" \
         "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on, status) VALUES (gen_random_uuid(), '$person_id', '$project_id', '$person_id', 'x', '2027-01-15', 'done');"
+    expect_app_denied "task INSERT revision" \
+        "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on, revision) VALUES (gen_random_uuid(), '$person_id', '$project_id', '$person_id', 'x', '2027-01-15', 99);"
+    local task_privs
+    task_privs=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        SELECT
+            has_column_privilege('app', 'projects_task', 'revision', 'SELECT'),
+            has_column_privilege('app', 'projects_task', 'revision', 'UPDATE'),
+            has_column_privilege('app', 'projects_task', 'revision', 'INSERT');
+    ")
+    test "$task_privs" = "t|t|f"
     test "$(run_app_sql "SELECT count(*) FROM projects_task t JOIN person me ON me.id = '$person_id' JOIN company c ON c.id = me.company_id JOIN projects_project p ON p.id = t.project_id AND p.company_id = c.id WHERE t.due_on < (now() AT TIME ZONE c.timezone)::date + 3650;")" = "1"
     local item_id="00000000-0000-4000-8000-000000000034"
     run_app_sql "INSERT INTO projects_checklist_item (id, created_by, task_id, title)

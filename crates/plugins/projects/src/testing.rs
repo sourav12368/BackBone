@@ -57,10 +57,8 @@ pub static OWNER_HASH: [u8; 32] = [0x11; 32];
 pub static MATE_HASH: [u8; 32] = [0x12; 32];
 pub static OUTSIDER_HASH: [u8; 32] = [0x13; 32];
 
-/// Apply `deploy/init-app.sh` plus the pending `projects_task.revision` column grants
-/// (which live in the shared `deploy/init-app.sh` script outside this lane) and return a
-/// pool whose every connection runs as `SET ROLE app`.
-pub async fn as_app_with_task_revision_grants(pool: &PgPool) -> PgPool {
+/// Apply `deploy/init-app.sh` verbatim and return a pool whose every connection runs as `SET ROLE app`.
+pub async fn as_app(pool: &PgPool) -> PgPool {
     let script = include_str!("../../../../deploy/init-app.sh");
     let body = script
         .split("<<'SQL'\n")
@@ -81,10 +79,6 @@ pub async fn as_app_with_task_revision_grants(pool: &PgPool) -> PgPool {
     .await
     .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql("GRANT SELECT (revision), UPDATE (revision) ON projects_task TO app;")
         .execute(pool)
         .await
         .unwrap();

@@ -570,7 +570,7 @@ async fn legacy_empty_task_events_stay_readable_alongside_versioned_events(pool:
 async fn task_save_and_move_succeed_under_app_grants_and_refuse_direct_tampering(pool: PgPool) {
     fixture(&pool, "team").await;
     let p = crew_project(&pool).await;
-    let app = as_app_with_task_revision_grants(&pool).await;
+    let app = as_app(&pool).await;
     let app_ctx = ctx(&app, &OWNER_HASH);
 
     let id = run::<TaskSave>(
@@ -673,4 +673,35 @@ async fn task_save_and_move_succeed_under_app_grants_and_refuse_direct_tampering
             "expected app role denial for: {forbidden}"
         );
     }
+
+    // Re-applying deploy/init-app.sh after broader privileges (upgrade path) revokes
+    // excess grants while keeping SELECT/UPDATE on revision and denying INSERT on revision.
+    sqlx::raw_sql("GRANT ALL ON projects_task TO app;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let upgraded_app = as_app(&pool).await;
+    let privs: (bool, bool, bool) = sqlx::query_as(
+        "SELECT
+            has_column_privilege('app', 'projects_task', 'revision', 'SELECT'),
+            has_column_privilege('app', 'projects_task', 'revision', 'UPDATE'),
+            has_column_privilege('app', 'projects_task', 'revision', 'INSERT')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(privs, (true, true, false));
+    assert!(
+        sqlx::query(
+            "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on,revision)
+             VALUES ($1,$2,$3,$4,'Forged after upgrade','2027-01-15',99)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(OWNER)
+        .bind(p)
+        .bind(MATE)
+        .execute(&upgraded_app)
+        .await
+        .is_err()
+    );
 }
