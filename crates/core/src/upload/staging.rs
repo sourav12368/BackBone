@@ -17,8 +17,8 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
 use super::sys::{
-    EntryKind, ObjectIdentity, VerifiedDir, enforce_owner_only_file_mode, generate_opaque_key,
-    validate_opaque_key, verify_owner_only_regular_file,
+    EntryKind, ObjectIdentity, VerifiedDir, enforce_owner_only_file_mode, entry_matches_held_fd,
+    generate_opaque_key, validate_opaque_key, verify_owner_only_regular_file,
 };
 use super::{DeclaredType, UploadError, UploadKind, UploadValidator, drive_reader};
 
@@ -290,7 +290,7 @@ impl StagingFileSink {
         self.created = true;
         self.file = Some(file);
 
-        if let Err(err) = self.enforce_and_verify_file(None) {
+        if let Err(err) = self.enforce_and_verify_initial() {
             self.sticky_error = Some(err);
             self.cleanup();
             return Err(io::Error::new(
@@ -301,24 +301,37 @@ impl StagingFileSink {
         Ok(())
     }
 
-    fn enforce_and_verify_file(
-        &self,
-        expected_bytes: Option<u64>,
-    ) -> Result<ObjectIdentity, UploadError> {
+    fn enforce_and_verify_initial(&self) -> Result<ObjectIdentity, UploadError> {
         let file = self
             .file
             .as_ref()
             .ok_or(UploadError::Io(ErrorKind::NotFound))?;
+        if !entry_matches_held_fd(file, &self.dir, self.key.as_str()) {
+            return Err(UploadError::IdentityMismatch);
+        }
         enforce_owner_only_file_mode(file)?;
-        verify_owner_only_regular_file(file, &self.dir, self.key.as_str(), expected_bytes)
+        verify_owner_only_regular_file(file, &self.dir, self.key.as_str(), None)
+    }
+
+    fn verify_committed_file(&self, expected_bytes: u64) -> Result<ObjectIdentity, UploadError> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or(UploadError::Io(ErrorKind::NotFound))?;
+        verify_owner_only_regular_file(file, &self.dir, self.key.as_str(), Some(expected_bytes))
     }
 
     fn cleanup(&mut self) {
-        drop(self.file.take());
+        let file = self.file.take();
         if self.created && !self.committed {
             self.created = false;
-            let _ = self.dir.unlink_entry(self.key.as_str());
+            if let Some(ref file) = file
+                && entry_matches_held_fd(file, &self.dir, self.key.as_str())
+            {
+                let _ = self.dir.unlink_entry(self.key.as_str());
+            }
         }
+        drop(file);
     }
 
     fn commit(mut self, expected_bytes: u64) -> Result<(StagingKey, ObjectIdentity), UploadError> {
@@ -338,7 +351,7 @@ impl StagingFileSink {
             self.cleanup();
             return Err(UploadError::Io(err.kind()));
         }
-        let identity = match self.enforce_and_verify_file(Some(expected_bytes)) {
+        let identity = match self.verify_committed_file(expected_bytes) {
             Ok(identity) => identity,
             Err(err) => {
                 self.cleanup();
@@ -992,6 +1005,118 @@ mod tests {
         assert_eq!(
             ActionError::from(UploadError::InvalidKey),
             ActionError::Invalid
+        );
+    }
+
+    #[test]
+    fn cleanup_and_failed_finish_preserve_substituted_entries_without_altering_permissions() {
+        let dir = TempDir::new_private();
+        let staging = PrivateStagingDir::open(dir.path()).unwrap();
+
+        // 1. Substituted regular file before drop is preserved intact with original mode.
+        let drop_key = StagingKey::generate();
+        let drop_path = dir.path().join(drop_key.as_str());
+        {
+            let mut writer = staging
+                .begin_staging_with_key(drop_key.clone(), MAX_UPLOAD_BYTES, DeclaredType::default())
+                .unwrap();
+            writer.push(b"%PDF-1.7\n").unwrap();
+
+            let replacement = dir.path().join("replacement-drop");
+            fs::write(&replacement, b"unrelated-replacement-drop").unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::rename(&replacement, &drop_path).unwrap();
+        }
+        assert_eq!(fs::read(&drop_path).unwrap(), b"unrelated-replacement-drop");
+        assert_eq!(
+            fs::symlink_metadata(&drop_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+        fs::remove_file(&drop_path).unwrap();
+
+        // 2. Substituted symlink before drop is preserved intact.
+        let outside = TempDir::new_private();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, b"keep-me").unwrap();
+        let sym_key = StagingKey::generate();
+        let sym_path = dir.path().join(sym_key.as_str());
+        {
+            let mut writer = staging
+                .begin_staging_with_key(sym_key.clone(), MAX_UPLOAD_BYTES, DeclaredType::default())
+                .unwrap();
+            writer.push(b"%PDF-1.7\n").unwrap();
+
+            fs::remove_file(&sym_path).unwrap();
+            symlink(&victim, &sym_path).unwrap();
+        }
+        assert!(
+            fs::symlink_metadata(&sym_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        fs::remove_file(&sym_path).unwrap();
+
+        // 3. Substituted file before finish() fails with IdentityMismatch and leaves the
+        //    replacement file intact with its permissions untouched.
+        let finish_key = StagingKey::generate();
+        let finish_path = dir.path().join(finish_key.as_str());
+        let mut finish_writer = staging
+            .begin_staging_with_key(
+                finish_key.clone(),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        finish_writer.push(b"%PDF-1.7\n").unwrap();
+
+        let replacement_finish = dir.path().join("replacement-finish");
+        fs::write(&replacement_finish, b"123456789").unwrap();
+        fs::set_permissions(&replacement_finish, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&replacement_finish, &finish_path).unwrap();
+
+        assert_eq!(
+            finish_writer.finish().unwrap_err(),
+            UploadError::IdentityMismatch
+        );
+        assert_eq!(fs::read(&finish_path).unwrap(), b"123456789");
+        assert_eq!(
+            fs::symlink_metadata(&finish_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+        fs::remove_file(&finish_path).unwrap();
+
+        // 4. Substituted file before failed push cleanup (TooLarge) is preserved intact.
+        let push_key = StagingKey::generate();
+        let push_path = dir.path().join(push_key.as_str());
+        let mut push_writer = staging
+            .begin_staging_with_key(push_key.clone(), 10, DeclaredType::default())
+            .unwrap();
+        push_writer.push(b"%PDF-1.7").unwrap();
+
+        let replacement_push = dir.path().join("replacement-push");
+        fs::write(&replacement_push, b"unrelated-push-entry").unwrap();
+        fs::set_permissions(&replacement_push, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&replacement_push, &push_path).unwrap();
+
+        assert_eq!(push_writer.push(b"123"), Err(UploadError::TooLarge));
+        assert_eq!(fs::read(&push_path).unwrap(), b"unrelated-push-entry");
+        assert_eq!(
+            fs::symlink_metadata(&push_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
         );
     }
 }

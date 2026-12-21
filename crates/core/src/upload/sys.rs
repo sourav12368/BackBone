@@ -141,6 +141,29 @@ impl VerifiedDir {
         &self.fd
     }
 
+    /// Verify that the directory FD and its canonical path still refer to the
+    /// exact same non-symlink directory `(dev, ino)` (even if permissions changed).
+    pub fn verify_same_dir_location(&self) -> Result<(), UploadError> {
+        let fd_stat = fstat_fd(&self.fd)?;
+        if !is_dir_mode(fd_stat.mode)
+            || fd_stat.nlink == 0
+            || fd_stat.dev != self.dev
+            || fd_stat.ino != self.ino
+        {
+            return Err(UploadError::UntrustedDirectory);
+        }
+
+        let path_stat = lstat_path(&self.root)?;
+        if path_stat.kind != EntryKind::Directory
+            || path_stat.dev != self.dev
+            || path_stat.ino != self.ino
+        {
+            return Err(UploadError::UntrustedDirectory);
+        }
+
+        Ok(())
+    }
+
     /// Re-verify that the directory FD and its canonical path are still an
     /// intact, unlinked-free, owner-only `0o700` directory with unchanged `(dev, ino)`.
     pub fn verify(&self) -> Result<DirStat, UploadError> {
@@ -202,6 +225,26 @@ impl VerifiedDir {
     pub fn sync_dir(&self) -> Result<(), UploadError> {
         fsync_fd(&self.fd)
     }
+}
+
+pub(super) fn entry_matches_held_fd(
+    fd: &impl std::os::fd::AsFd,
+    dir: &VerifiedDir,
+    key: &str,
+) -> bool {
+    if dir.verify_same_dir_location().is_err() {
+        return false;
+    }
+    let Ok(Some(entry)) = dir.stat_entry_nofollow(key) else {
+        return false;
+    };
+    if entry.kind != EntryKind::Regular {
+        return false;
+    }
+    let Ok(file_stat) = fstat_fd(fd) else {
+        return false;
+    };
+    file_stat.dev == entry.dev && file_stat.ino == entry.ino
 }
 
 pub(super) fn verify_owner_only_regular_file(
@@ -290,6 +333,19 @@ pub(super) fn current_euid() -> u32 {
 #[cfg(not(unix))]
 pub(super) fn current_euid() -> u32 {
     0
+}
+
+#[cfg(unix)]
+fn is_dir_mode(mode: u32) -> bool {
+    use rustix::fs::FileType;
+    #[allow(clippy::cast_possible_truncation)]
+    let file_type = FileType::from_raw_mode(mode as _);
+    file_type == FileType::Directory
+}
+
+#[cfg(not(unix))]
+fn is_dir_mode(_mode: u32) -> bool {
+    false
 }
 
 #[cfg(unix)]
