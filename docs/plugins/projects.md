@@ -74,6 +74,13 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Takes `task_ids` (`0..=200` non-nil UUIDs; exceeding `200` or passing a nil UUID is refused as invalid).
 - Silently omits tasks that are missing, belong to another company, or fall outside the caller's current scope (no hidden ID oracle). Returns only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status` (including `done` tasks), ordered by `projects_task.id ASC`, never titles or names.
 
+## `projects::queries::leased_task_reference`
+
+- A pure read-only consumer lookup for resolving a current task from a verified Projects event lease (ADRs 0031 and 0032), with no events and no audit entry.
+- Authorizes the caller-supplied `ConsumerLease` in the same transaction via `core::actions::deliveries::authorize_consumer_read` for reader plugin `projects` and accepts only the registered `my_work` subscriber with event kinds `task.created`, `task.updated`, and `task.moved`.
+- Never accepts a caller-supplied task ID or company ID; derives `id` and `company_id` solely from the verified stored event subject and company.
+- Returns `Ok(Some(TaskReference))` (including `done` tasks, or `Ok(None)` when the task no longer exists in that company) with only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status`, never titles or names. While `my_work` has no activated `listens` entries in `plugin.toml`, `authorize_consumer_read` rejects `my_work` task deliveries as `ActionError::Denied`.
+
 ## `projects::attachments` (`authorize_task_upload`, `authorize_task_download`, `authorize_task_unlink`)
 
 - Pure read-only authorization checks (no file storage, routes, metadata, events, or audit entries) executed inside the caller's transaction before upload byte intake/publish, download, and unlink (ADR 0034).
