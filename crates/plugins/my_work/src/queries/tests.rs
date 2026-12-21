@@ -162,7 +162,13 @@ async fn pages_active_personal_candidates_in_due_order_with_defaults_and_bounds(
     fixture(&pool).await;
     grant_view(&pool, ALICE, "own").await;
 
-    // Empty projection returns an empty page and no cursor.
+    // Empty projection returns an empty page, no cursor, and the company's DateWindows.
+    let expected_today: String =
+        sqlx::query_scalar("SELECT to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let expected_windows = DateWindows::parse(&expected_today, 1).unwrap();
     let empty = personal_candidates(&ctx(&pool, &ALICE_HASH), PersonalCandidateQuery::default())
         .await
         .unwrap();
@@ -171,6 +177,7 @@ async fn pages_active_personal_candidates_in_due_order_with_defaults_and_bounds(
         PersonalCandidatePage {
             items: Vec::new(),
             next_after: None,
+            windows: expected_windows,
         }
     );
 
@@ -752,13 +759,92 @@ async fn enforces_live_session_role_revocation_between_pages_plugin_state_and_li
         Err(ActionError::Invalid)
     );
 
-    // Unknown query fields and invalid cursor dates are rejected at deserialization.
+    // Valid typed query control succeeds, while unknown query fields (including
+    // client-supplied time or company) and invalid cursor dates are rejected with
+    // the offending field named in the error.
     use serde::Deserialize;
+    use serde::de::IntoDeserializer;
     use serde::de::value::MapDeserializer;
-    let unknown_field = MapDeserializer::<_, serde::de::value::Error>::new(
-        [("limit", 10_usize), ("extra", 1_usize)].into_iter(),
+
+    #[derive(Clone)]
+    enum QueryVal {
+        OptUsize(Option<usize>),
+        Text(&'static str),
+    }
+
+    impl<'de> IntoDeserializer<'de, serde::de::value::Error> for QueryVal {
+        type Deserializer = Self;
+
+        fn into_deserializer(self) -> Self::Deserializer {
+            self
+        }
+    }
+
+    impl<'de> serde::Deserializer<'de> for QueryVal {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::OptUsize(Some(v)) => visitor.visit_some(v.into_deserializer()),
+                Self::OptUsize(None) => visitor.visit_none(),
+                Self::Text(s) => visitor.visit_str(s),
+            }
+        }
+
+        fn deserialize_option<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_any(visitor)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+            map struct enum identifier ignored_any
+        }
+    }
+
+    let valid_query = MapDeserializer::<_, serde::de::value::Error>::new(
+        [("limit", QueryVal::OptUsize(Some(10)))].into_iter(),
     );
-    assert!(PersonalCandidateQuery::deserialize(unknown_field).is_err());
+    assert_eq!(
+        PersonalCandidateQuery::deserialize(valid_query).unwrap(),
+        PersonalCandidateQuery {
+            after: None,
+            limit: Some(10),
+        }
+    );
+    for rejected_field in ["extra", "today", "timezone", "week_start", "company_id"] {
+        let unknown_only = MapDeserializer::<_, serde::de::value::Error>::new(
+            [(rejected_field, "override")].into_iter(),
+        );
+        let err_only = PersonalCandidateQuery::deserialize(unknown_only).unwrap_err();
+        assert!(
+            err_only
+                .to_string()
+                .contains(&format!("unknown field `{rejected_field}`")),
+            "{rejected_field}: {err_only}"
+        );
+
+        let with_valid_limit = MapDeserializer::<_, serde::de::value::Error>::new(
+            [
+                ("limit", QueryVal::OptUsize(Some(10))),
+                (rejected_field, QueryVal::Text("override")),
+            ]
+            .into_iter(),
+        );
+        let err_with_limit = PersonalCandidateQuery::deserialize(with_valid_limit).unwrap_err();
+        assert!(
+            err_with_limit
+                .to_string()
+                .contains(&format!("unknown field `{rejected_field}`")),
+            "{rejected_field}: {err_with_limit}"
+        );
+    }
 
     let bad_date = MapDeserializer::<_, serde::de::value::Error>::new(
         [
@@ -871,5 +957,411 @@ async fn isolates_company_and_assignee_and_runs_under_deployed_app_grants(pool: 
     assert_eq!(
         personal_candidates(&app_bob, PersonalCandidateQuery::default()).await,
         Err(ActionError::Denied)
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn derives_company_local_windows_across_two_timezones_week_starts_and_revoked_grants(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    seed_foreign_company(&pool).await;
+
+    // Configure two distinct UK/EU company timezones and ISO week starts.
+    sqlx::query("UPDATE company SET timezone = 'Atlantic/Azores', week_start = 7 WHERE id = $1")
+        .bind(COMPANY_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE company SET timezone = 'Asia/Nicosia', week_start = 3 WHERE id = $1")
+        .bind(COMPANY_B)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Grant Alice via role and Foreign via direct person_grant.
+    let role_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO role (id, created_by, name, superadmin) VALUES ($1, $2, 'Worker', false)",
+    )
+    .bind(role_id)
+    .bind(ALICE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id, created_by, role_id, capability, scope)
+         VALUES ($1, $2, $3, 'my_work.view', 'own')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ALICE)
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant_view(&pool, FOREIGN, "own").await;
+
+    let app = as_app(&pool).await;
+    // Also verify a conflicting Postgres session timezone (UTC+14) never leaks into windows.
+    let app_kiritimati = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(&mut *conn).await?;
+                sqlx::query("SET TIME ZONE 'Pacific/Kiritimati'")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let app_alice = ctx(&app_kiritimati, &ALICE_HASH);
+    let app_foreign = ctx(&app, &FOREIGN_HASH);
+
+    let expected_a_today_str: String = sqlx::query_scalar(
+        "SELECT to_char((now() AT TIME ZONE 'Atlantic/Azores')::date, 'YYYY-MM-DD')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let expected_b_today_str: String = sqlx::query_scalar(
+        "SELECT to_char((now() AT TIME ZONE 'Asia/Nicosia')::date, 'YYYY-MM-DD')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let expected_a_windows = DateWindows::parse(&expected_a_today_str, 7).unwrap();
+    let expected_b_windows = DateWindows::parse(&expected_b_today_str, 3).unwrap();
+
+    let t_a = task_id(501);
+    let t_b = task_id(502);
+    insert_active(&pool, COMPANY_A, t_a, 1, ALICE, Some(&expected_a_today_str)).await;
+    insert_active(
+        &pool,
+        COMPANY_B,
+        t_b,
+        1,
+        FOREIGN,
+        Some(&expected_b_today_str),
+    )
+    .await;
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let page_a = personal_candidates(&app_alice, PersonalCandidateQuery::default())
+        .await
+        .unwrap();
+    let page_b = personal_candidates(&app_foreign, PersonalCandidateQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(page_a.windows, expected_a_windows);
+    assert_eq!(page_b.windows, expected_b_windows);
+    assert_eq!(page_a.windows.week_start(), 7);
+    assert_eq!(page_b.windows.week_start(), 3);
+    assert_eq!(
+        page_a.items,
+        vec![PersonalCandidate {
+            task_id: t_a,
+            revision: 1,
+        }]
+    );
+    assert_eq!(
+        page_b.items,
+        vec![PersonalCandidate {
+            task_id: t_b,
+            revision: 1,
+        }]
+    );
+
+    // Grouping via page_a.group_due_windows classifies company A's today as Today,
+    // and yesterday (one day before company A's today) as Overdue.
+    let azores_today = page_a.windows.today();
+    let azores_yesterday = LocalDate::parse(
+        &sqlx::query_scalar::<_, String>(
+            "SELECT to_char(((now() AT TIME ZONE 'Atlantic/Azores')::date - 1), 'YYYY-MM-DD')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let grouped_a = page_a.group_due_windows([
+        DueKey {
+            due_on: Some(azores_today),
+            completed: false,
+            tie: t_a,
+        },
+        DueKey {
+            due_on: Some(azores_yesterday),
+            completed: false,
+            tie: t_b,
+        },
+    ]);
+    assert_eq!(
+        grouped_a,
+        DueWindowGroups {
+            overdue: vec![DueKey {
+                due_on: Some(azores_yesterday),
+                completed: false,
+                tie: t_b,
+            }],
+            today: vec![DueKey {
+                due_on: Some(azores_today),
+                completed: false,
+                tie: t_a,
+            }],
+            this_week: Vec::new(),
+            this_month: Vec::new(),
+        }
+    );
+
+    // Grouping via page_b.group_due_windows uses company B's own windows.
+    let nicosia_today = page_b.windows.today();
+    let grouped_b = page_b.group_due_windows([DueKey {
+        due_on: Some(nicosia_today),
+        completed: false,
+        tie: t_b,
+    }]);
+    assert_eq!(
+        grouped_b.today,
+        vec![DueKey {
+            due_on: Some(nicosia_today),
+            completed: false,
+            tie: t_b,
+        }]
+    );
+
+    // Across two timezone dates (2026-12-21 vs 2026-12-22), the same due date
+    // 2026-12-21 is Today in the earlier timezone and Overdue in the later one.
+    let tz_early = DateWindows::parse("2026-12-21", 7).unwrap();
+    let tz_late = DateWindows::parse("2026-12-22", 3).unwrap();
+    let shared_item = DueKey {
+        due_on: Some(LocalDate::parse("2026-12-21").unwrap()),
+        completed: false,
+        tie: t_a,
+    };
+    assert_eq!(
+        group_due_windows(tz_early, [shared_item]).today,
+        vec![shared_item]
+    );
+    assert_eq!(
+        group_due_windows(tz_late, [shared_item]).overdue,
+        vec![shared_item]
+    );
+
+    // Role deny revokes Alice's access (refuses both candidates and windows).
+    sqlx::query(
+        "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+         VALUES ($1, $2, $3, 'my_work.view', 'owner_switch')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        personal_candidates(&app_alice, PersonalCandidateQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Direct person_grant revocation refuses Foreign's access under deployed `app` role.
+    sqlx::query("DELETE FROM person_grant WHERE person_id = $1 AND capability = 'my_work.view'")
+        .bind(FOREIGN)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        personal_candidates(&app_foreign, PersonalCandidateQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_after: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before);
+    assert_eq!(event_after, event_before);
+}
+
+#[test]
+fn groups_visibility_checked_due_dates_into_active_windows_across_iso_week_and_calendar_boundaries()
+{
+    fn d(text: &str) -> LocalDate {
+        LocalDate::parse(text).unwrap()
+    }
+    fn item(due: Option<&str>, completed: bool, n: u128) -> DueKey<Uuid> {
+        DueKey {
+            due_on: due.map(d),
+            completed,
+            tie: task_id(n),
+        }
+    }
+
+    // Empty input produces empty groups.
+    let mon_windows = DateWindows::parse("2026-12-21", 1).unwrap();
+    assert_eq!(
+        group_due_windows::<Uuid>(mon_windows, []),
+        DueWindowGroups::default()
+    );
+
+    // Monday start (1) on Monday 2026-12-21:
+    // week = 2026-12-21..=2026-12-27, month remainder = 2026-12-28..=2026-12-31.
+    let input = [
+        item(Some("2026-12-31"), false, 90),
+        item(Some("2026-12-28"), false, 80),
+        item(Some("2026-12-27"), false, 70),
+        item(Some("2026-12-22"), false, 61),
+        item(Some("2026-12-22"), false, 60),
+        item(Some("2026-12-21"), false, 51),
+        item(Some("2026-12-21"), false, 50),
+        item(Some("2026-12-20"), false, 41),
+        item(Some("2026-12-20"), false, 40),
+        item(Some("2026-12-15"), false, 30),
+        // Excluded from all four active buckets:
+        item(Some("2027-01-01"), false, 100),
+        item(None, false, 101),
+        item(Some("2026-12-19"), true, 102),
+        item(Some("2026-12-21"), true, 103),
+    ];
+    let grouped = group_due_windows(mon_windows, input);
+    assert_eq!(
+        grouped,
+        DueWindowGroups {
+            overdue: vec![
+                item(Some("2026-12-15"), false, 30),
+                item(Some("2026-12-20"), false, 40),
+                item(Some("2026-12-20"), false, 41),
+            ],
+            today: vec![
+                item(Some("2026-12-21"), false, 50),
+                item(Some("2026-12-21"), false, 51),
+            ],
+            this_week: vec![
+                item(Some("2026-12-22"), false, 60),
+                item(Some("2026-12-22"), false, 61),
+                item(Some("2026-12-27"), false, 70),
+            ],
+            this_month: vec![
+                item(Some("2026-12-28"), false, 80),
+                item(Some("2026-12-31"), false, 90),
+            ],
+        }
+    );
+
+    // Sunday start (7) on Monday 2026-12-21: week is 2026-12-20..=2026-12-26.
+    // Sunday 2026-12-20 is < today so overdue; Sunday 2026-12-27 starts next week -> ThisMonth.
+    let sun_windows = DateWindows::parse("2026-12-21", 7).unwrap();
+    let sun_grouped = group_due_windows(
+        sun_windows,
+        [
+            item(Some("2026-12-20"), false, 1),
+            item(Some("2026-12-21"), false, 2),
+            item(Some("2026-12-26"), false, 3),
+            item(Some("2026-12-27"), false, 4),
+        ],
+    );
+    assert_eq!(
+        sun_grouped,
+        DueWindowGroups {
+            overdue: vec![item(Some("2026-12-20"), false, 1)],
+            today: vec![item(Some("2026-12-21"), false, 2)],
+            this_week: vec![item(Some("2026-12-26"), false, 3)],
+            this_month: vec![item(Some("2026-12-27"), false, 4)],
+        }
+    );
+
+    // Wednesday start (3) on Monday 2026-12-21: week is 2026-12-16..=2026-12-22.
+    let wed_windows = DateWindows::parse("2026-12-21", 3).unwrap();
+    let wed_grouped = group_due_windows(
+        wed_windows,
+        [
+            item(Some("2026-12-22"), false, 1),
+            item(Some("2026-12-23"), false, 2),
+        ],
+    );
+    assert_eq!(
+        wed_grouped,
+        DueWindowGroups {
+            overdue: Vec::new(),
+            today: Vec::new(),
+            this_week: vec![item(Some("2026-12-22"), false, 1)],
+            this_month: vec![item(Some("2026-12-23"), false, 2)],
+        }
+    );
+
+    // Year-end crossing: on 2026-12-30 (Wed, week_start = 1), week spans to 2027-01-03.
+    let year_end_windows = DateWindows::parse("2026-12-30", 1).unwrap();
+    let year_end_grouped = group_due_windows(
+        year_end_windows,
+        [
+            item(Some("2026-12-29"), false, 1),
+            item(Some("2026-12-30"), false, 2),
+            item(Some("2026-12-31"), false, 3),
+            item(Some("2027-01-03"), false, 4),
+            item(Some("2027-01-04"), false, 5),
+        ],
+    );
+    assert_eq!(
+        year_end_grouped,
+        DueWindowGroups {
+            overdue: vec![item(Some("2026-12-29"), false, 1)],
+            today: vec![item(Some("2026-12-30"), false, 2)],
+            this_week: vec![
+                item(Some("2026-12-31"), false, 3),
+                item(Some("2027-01-03"), false, 4),
+            ],
+            this_month: Vec::new(),
+        }
+    );
+
+    // Leap-year February boundary (2024-02-01, week_start = 1) vs non-leap (2027-02-01).
+    let leap_feb = DateWindows::parse("2024-02-01", 1).unwrap();
+    let leap_grouped = group_due_windows(
+        leap_feb,
+        [
+            item(Some("2024-02-29"), false, 1),
+            item(Some("2024-03-01"), false, 2),
+        ],
+    );
+    assert_eq!(
+        leap_grouped.this_month,
+        vec![item(Some("2024-02-29"), false, 1)]
+    );
+
+    let non_leap_feb = DateWindows::parse("2027-02-01", 1).unwrap();
+    let non_leap_grouped = group_due_windows(
+        non_leap_feb,
+        [
+            item(Some("2027-02-28"), false, 1),
+            item(Some("2027-03-01"), false, 2),
+        ],
+    );
+    assert_eq!(
+        non_leap_grouped.this_month,
+        vec![item(Some("2027-02-28"), false, 1)]
     );
 }

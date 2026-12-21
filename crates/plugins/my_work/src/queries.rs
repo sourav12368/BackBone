@@ -7,6 +7,7 @@
 //! checks against `projects`; never exposed directly to HTTP or screens.
 
 use crate::occurrences::LocalDate;
+use crate::windows::{DateWindows, DueKey, DueWindow};
 use backbone_core::actions::{ActionError, Ctx, Validate, authorize_read};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -81,21 +82,91 @@ pub struct PersonalCandidate {
     pub revision: i64,
 }
 
-/// One bounded page of personal projection candidates and the cursor for the next page.
+/// One bounded page of personal projection candidates, the cursor for the next page,
+/// and the caller's authorised company-local calendar windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonalCandidatePage {
     pub items: Vec<PersonalCandidate>,
     pub next_after: Option<PersonalCandidateCursor>,
+    pub windows: DateWindows,
+}
+
+/// Already visibility-checked due items grouped into the four active My Work
+/// windows (`Overdue`, `Today`, `ThisWeek`, `ThisMonth`).
+///
+/// Within each bucket, items are sorted deterministically via [`DateWindows::compare`]
+/// (earliest due date first, then `tie`). Items classified as `Later`, `NoDate`,
+/// or `Completed` are omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueWindowGroups<T> {
+    pub overdue: Vec<DueKey<T>>,
+    pub today: Vec<DueKey<T>>,
+    pub this_week: Vec<DueKey<T>>,
+    pub this_month: Vec<DueKey<T>>,
+}
+
+impl<T> Default for DueWindowGroups<T> {
+    fn default() -> Self {
+        Self {
+            overdue: Vec::new(),
+            today: Vec::new(),
+            this_week: Vec::new(),
+            this_month: Vec::new(),
+        }
+    }
+}
+
+/// Groups already visibility-checked due items into `Overdue`, `Today`,
+/// `ThisWeek`, and `ThisMonth` using server-derived [`DateWindows`].
+///
+/// Sorts each non-empty bucket deterministically with [`DateWindows::compare`]
+/// and ignores `Later`, `NoDate`, and `Completed` items.
+pub fn group_due_windows<T: Ord>(
+    windows: DateWindows,
+    items: impl IntoIterator<Item = DueKey<T>>,
+) -> DueWindowGroups<T> {
+    let mut groups = DueWindowGroups::default();
+    for item in items {
+        match windows.classify(item.due_on, item.completed) {
+            DueWindow::Overdue => groups.overdue.push(item),
+            DueWindow::Today => groups.today.push(item),
+            DueWindow::ThisWeek => groups.this_week.push(item),
+            DueWindow::ThisMonth => groups.this_month.push(item),
+            DueWindow::Later | DueWindow::NoDate | DueWindow::Completed => {}
+        }
+    }
+    for bucket in [
+        &mut groups.overdue,
+        &mut groups.today,
+        &mut groups.this_week,
+        &mut groups.this_month,
+    ] {
+        bucket.sort_by(|a, b| windows.compare(a, b));
+    }
+    groups
+}
+
+impl PersonalCandidatePage {
+    /// Groups already visibility-checked due items using this page's authorised
+    /// company-local [`DateWindows`].
+    pub fn group_due_windows<T: Ord>(
+        &self,
+        items: impl IntoIterator<Item = DueKey<T>>,
+    ) -> DueWindowGroups<T> {
+        group_due_windows(self.windows, items)
+    }
 }
 
 /// Page active personal task projection candidates for the live caller (ADR 0031).
 ///
 /// Requires a live session with `my_work.view` and re-checks plugin state,
 /// session validity, role denials, active non-erased company membership, and
-/// caller binding (`company_id` and `assignee_id`) on every page. Omits
-/// tombstones, orders deterministically by `(due_on ASC NULLS LAST, task_id ASC)`,
-/// applies the keyset cursor directly with no existence oracle, and returns only
-/// task IDs and revisions.
+/// caller binding (`company_id` and `assignee_id`) on every page. Derives
+/// company-local [`DateWindows`] from `Access::company_dates` inside the same
+/// authorised transaction, omits tombstones, orders deterministically by
+/// `(due_on ASC NULLS LAST, task_id ASC)`, applies the keyset cursor directly
+/// with no existence oracle, and returns only task IDs, revisions, and
+/// server-derived calendar windows.
 pub async fn personal_candidates(
     ctx: &Ctx<'_>,
     query: PersonalCandidateQuery,
@@ -107,6 +178,8 @@ pub async fn personal_candidates(
     let mut tx = ctx.pool.begin().await?;
     let access = authorize_read(ctx, crate::ID, "my_work.view", &mut tx).await?;
     let company_id = access.company_id(&mut tx).await?;
+    let company_dates = access.company_dates(&mut tx).await?;
+    let windows = DateWindows::parse(&company_dates.today, company_dates.week_start)?;
 
     let has_cursor = query.after.is_some();
     let cursor_due_on = query
@@ -168,7 +241,11 @@ pub async fn personal_candidates(
         });
     }
 
-    Ok(PersonalCandidatePage { items, next_after })
+    Ok(PersonalCandidatePage {
+        items,
+        next_after,
+        windows,
+    })
 }
 
 #[cfg(test)]

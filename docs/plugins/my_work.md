@@ -26,4 +26,10 @@ Table `my_work_duty` (migration `migrations/my_work/0001_duties.sql`): a recurri
 
 - Internal bounded candidate read over `my_work_task_projection` (ADR 0031), with no events, no audit entry, and no direct HTTP or screen exposure.
 - Requires a live authorised session with `my_work.view` (`role_deny` overrides, expired sessions, and inactive or erased callers are denied; a disabled `my_work` plugin returns `PluginDisabled`). Re-checks plugin state, session, company binding, and `assignee_id = caller` on every page.
+- Derives company-local `DateWindows` via `Access::company_dates` inside the same authorised transaction using the company's timezone and ISO `week_start` (`1..=7`), ignoring any client-supplied time or company, and returns it on `PersonalCandidatePage.windows`.
 - Omits removal markers (`removed_at IS NULL`), orders deterministically by `(due_on ASC NULLS LAST, task_id ASC)` with an opaque keyset cursor (`after`) and bounded `limit` (`1..=200`, defaulting to `100`), applies any cursor without a hidden ID oracle, and returns only `task_id` and `revision` for the app to pass to `projects::queries::visible_task_references`.
+
+## `my_work::queries::group_due_windows`
+
+- Groups already visibility-checked `DueKey<T>` items into `DueWindowGroups` (`overdue`, `today`, `this_week`, `this_month`) using server-derived `DateWindows` (`PersonalCandidatePage::group_due_windows` or `group_due_windows`), sorting each bucket deterministically via `DateWindows::compare` and omitting `Later`, `NoDate`, and `Completed` items.
+- Operates strictly on visibility-checked inputs supplied by the app layer; never reads or exposes raw `my_work_task_projection` due dates directly and never activates screens.
