@@ -960,3 +960,748 @@ async fn enforces_revocation_disabled_plugins_and_company_isolation(pool: PgPool
         Err(ActionError::Denied)
     );
 }
+
+#[sqlx::test(migrations = false)]
+async fn reconciliation_maps_current_rows_including_completed_tasks_and_revisions_without_writes_under_app_grants(
+    pool: PgPool,
+) {
+    use backbone_plugin_my_work::{
+        occurrences::LocalDate,
+        projection::{
+            CurrentTaskState, ProjectedTask, ProjectionUpdate, RemovedTask, TaskSnapshot,
+            decide_reconciliation,
+        },
+    };
+
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.view", "own").await;
+    grant(&pool, ALICE, "projects.view", "all").await;
+    grant(&pool, ALICE, "projects.edit", "all").await;
+
+    let project_alice = project_uuid(30);
+    let project_outsider = project_uuid(31);
+    create_project(
+        &pool,
+        project_alice,
+        COMPANY_A,
+        ALICE,
+        "Secret Project Alpha",
+        &[ALICE, BOB],
+    )
+    .await;
+    create_project(
+        &pool,
+        project_outsider,
+        COMPANY_A,
+        OUTSIDER,
+        "Secret Project Beta",
+        &[OUTSIDER],
+    )
+    .await;
+
+    let t_todo = task_uuid(301);
+    let t_edited = task_uuid(302);
+    let t_completed_via_move = task_uuid(303);
+    let t_done_other_project = task_uuid(304);
+
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_todo,
+            project_id: project_alice,
+            created_by: ALICE,
+            assignee_id: ALICE,
+            title: "Secret Todo Task",
+            due_on: "2027-06-01",
+            status: "todo",
+            revision: 1,
+        },
+    )
+    .await;
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_edited,
+            project_id: project_alice,
+            created_by: ALICE,
+            assignee_id: ALICE,
+            title: "Secret Original Task",
+            due_on: "2027-06-02",
+            status: "todo",
+            revision: 1,
+        },
+    )
+    .await;
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_completed_via_move,
+            project_id: project_alice,
+            created_by: ALICE,
+            assignee_id: BOB,
+            title: "Secret Moved To Done",
+            due_on: "2027-06-03",
+            status: "todo",
+            revision: 1,
+        },
+    )
+    .await;
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_done_other_project,
+            project_id: project_outsider,
+            created_by: OUTSIDER,
+            assignee_id: OUTSIDER,
+            title: "Secret Outsider Done",
+            due_on: "2027-06-04",
+            status: "done",
+            revision: 4,
+        },
+    )
+    .await;
+
+    // Advance revisions through real Projects actions, including completion.
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_edited),
+            project: project_alice,
+            title: "Secret Edited Task".into(),
+            assignee: BOB,
+            due_on: "2027-06-05".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &ALICE_HASH),
+        MoveInput {
+            task: t_completed_via_move,
+            to: Column::Doing,
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &ALICE_HASH),
+        MoveInput {
+            task: t_completed_via_move,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+
+    // Invalid limits are rejected cleanly.
+    assert_eq!(
+        ReconciliationQuery {
+            after: None,
+            limit: Some(0),
+        }
+        .validate(),
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        reconciliation_tasks(
+            &app_alice,
+            ReconciliationQuery {
+                after: None,
+                limit: Some(MAX_RECONCILIATION_LIMIT + 1),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let projection_before: i64 = sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let page = reconciliation_tasks(&app_alice, ReconciliationQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(page.next_after, None);
+    assert_eq!(
+        page.items,
+        vec![
+            TaskSnapshot {
+                company_id: COMPANY_A,
+                task_id: t_todo,
+                assignee_id: ALICE,
+                due_on: Some(LocalDate::parse("2027-06-01").unwrap()),
+                completed: false,
+                revision: 1,
+            },
+            TaskSnapshot {
+                company_id: COMPANY_A,
+                task_id: t_edited,
+                assignee_id: BOB,
+                due_on: Some(LocalDate::parse("2027-06-05").unwrap()),
+                completed: false,
+                revision: 2,
+            },
+            TaskSnapshot {
+                company_id: COMPANY_A,
+                task_id: t_completed_via_move,
+                assignee_id: BOB,
+                due_on: Some(LocalDate::parse("2027-06-03").unwrap()),
+                completed: true,
+                revision: 3,
+            },
+            TaskSnapshot {
+                company_id: COMPANY_A,
+                task_id: t_done_other_project,
+                assignee_id: OUTSIDER,
+                due_on: Some(LocalDate::parse("2027-06-04").unwrap()),
+                completed: true,
+                revision: 4,
+            },
+        ]
+    );
+
+    // Every mapped TaskSnapshot feeds directly into My Work's pure reconciliation decision.
+    let decisions: Vec<_> = page
+        .items
+        .iter()
+        .map(|snap| {
+            decide_reconciliation(
+                COMPANY_A,
+                snap.task_id,
+                CurrentTaskState::Present(*snap),
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        vec![
+            ProjectionUpdate::Upsert(ProjectedTask {
+                company_id: COMPANY_A,
+                task_id: t_todo,
+                assignee_id: ALICE,
+                due_on: Some(LocalDate::parse("2027-06-01").unwrap()),
+                revision: 1,
+            }),
+            ProjectionUpdate::Upsert(ProjectedTask {
+                company_id: COMPANY_A,
+                task_id: t_edited,
+                assignee_id: BOB,
+                due_on: Some(LocalDate::parse("2027-06-05").unwrap()),
+                revision: 2,
+            }),
+            ProjectionUpdate::Remove(RemovedTask {
+                company_id: COMPANY_A,
+                task_id: t_completed_via_move,
+                revision: 3,
+            }),
+            ProjectionUpdate::Remove(RemovedTask {
+                company_id: COMPANY_A,
+                task_id: t_done_other_project,
+                revision: 4,
+            }),
+        ]
+    );
+
+    // Output never carries titles or project names, and My Work event listeners stay unactivated.
+    let rendered = format!("{page:?}");
+    assert!(!rendered.contains("Secret"));
+    assert!(
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens
+            .is_empty()
+    );
+
+    // Pure read performs zero database writes.
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_after: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let projection_after: i64 = sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before);
+    assert_eq!(event_after, event_before);
+    assert_eq!(projection_after, projection_before);
+}
+
+#[sqlx::test(migrations = false)]
+async fn reconciliation_pages_stably_and_enforces_opaque_cursor_and_company_isolation(
+    pool: PgPool,
+) {
+    use backbone_plugin_my_work::occurrences::LocalDate;
+    use backbone_plugin_my_work::projection::TaskSnapshot;
+
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.view", "own").await;
+    grant(&pool, ALICE, "projects.view", "all").await;
+
+    sqlx::raw_sql(
+        r#"
+        DROP INDEX company_single_install;
+        INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+        VALUES ('00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Two', 'UTC', 'GBP', 1, 'GB');
+        INSERT INTO person (id, company_id, created_by, name, email, status)
+        VALUES ('00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Foreign', 'foreign@example.invalid', 'active');
+        INSERT INTO session (id, created_by, person_id, token_hash, expires_at)
+        VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-000000000021', decode(repeat('21', 32), 'hex'), now() + interval '1 hour');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant(&pool, FOREIGN, "my_work.view", "all").await;
+    grant(&pool, FOREIGN, "projects.view", "all").await;
+
+    let app = as_app(&pool).await;
+    let app_alice = ctx(&app, &ALICE_HASH);
+    let app_foreign = ctx(&app, &FOREIGN_HASH);
+
+    // Empty company returns an empty page with no cursor.
+    let empty = reconciliation_tasks(&app_alice, ReconciliationQuery::default())
+        .await
+        .unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_after, None);
+
+    let project_a = project_uuid(40);
+    let project_b = project_uuid(41);
+    create_project(&pool, project_a, COMPANY_A, ALICE, "A", &[ALICE, BOB]).await;
+    create_project(&pool, project_b, COMPANY_B, FOREIGN, "B", &[FOREIGN]).await;
+
+    let t1 = task_uuid(401);
+    let t2 = task_uuid(402);
+    let t3 = task_uuid(403);
+    let t4 = task_uuid(404);
+    let t5 = task_uuid(405);
+    let t6 = task_uuid(406);
+    let t_b1 = task_uuid(451);
+
+    // Insert out of task_id order with mixed statuses and revisions.
+    for (id, assignee, due, status, rev) in [
+        (t3, BOB, "2027-07-03", "doing", 2),
+        (t1, ALICE, "2027-07-01", "todo", 1),
+        (t5, ALICE, "2027-07-05", "done", 3),
+        (t2, BOB, "2027-07-02", "done", 1),
+        (t4, OUTSIDER, "2027-07-04", "todo", 1),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id: project_a,
+                created_by: ALICE,
+                assignee_id: assignee,
+                title: "Secret Company A",
+                due_on: due,
+                status,
+                revision: rev,
+            },
+        )
+        .await;
+    }
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_b1,
+            project_id: project_b,
+            created_by: FOREIGN,
+            assignee_id: FOREIGN,
+            title: "Secret Company B",
+            due_on: "2027-07-01",
+            status: "todo",
+            revision: 7,
+        },
+    )
+    .await;
+
+    let page1 = reconciliation_tasks(
+        &app_alice,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page1.items.iter().map(|t| t.task_id).collect::<Vec<_>>(),
+        vec![t1, t2]
+    );
+    let cursor1 = page1.next_after.expect("page 1 has cursor");
+
+    // Opaque cursor hides the underlying task ID in Debug formatting.
+    let debug_cursor1 = format!("{cursor1:?}");
+    assert!(!debug_cursor1.contains(&t2.to_string()));
+
+    // Cross-company cursor is rejected rather than leaking or resuming across companies.
+    assert_eq!(
+        reconciliation_tasks(
+            &app_foreign,
+            ReconciliationQuery {
+                after: Some(cursor1),
+                limit: Some(2),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+
+    // Company B only ever sees its own task.
+    let foreign_page = reconciliation_tasks(&app_foreign, ReconciliationQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign_page.items,
+        vec![TaskSnapshot {
+            company_id: COMPANY_B,
+            task_id: t_b1,
+            assignee_id: FOREIGN,
+            due_on: Some(LocalDate::parse("2027-07-01").unwrap()),
+            completed: false,
+            revision: 7,
+        }]
+    );
+    assert_eq!(foreign_page.next_after, None);
+
+    // Insert t6 mid-traversal after the cursor boundary and mutate t1 before the cursor.
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t6,
+            project_id: project_a,
+            created_by: ALICE,
+            assignee_id: ALICE,
+            title: "Secret Company A Six",
+            due_on: "2027-07-06",
+            status: "todo",
+            revision: 1,
+        },
+    )
+    .await;
+    sqlx::query("UPDATE projects_task SET revision = 9 WHERE id = $1")
+        .bind(t1)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let page2 = reconciliation_tasks(
+        &app_alice,
+        ReconciliationQuery {
+            after: Some(cursor1),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page2.items.iter().map(|t| t.task_id).collect::<Vec<_>>(),
+        vec![t3, t4]
+    );
+    let cursor2 = page2.next_after.expect("page 2 has cursor");
+
+    let page3 = reconciliation_tasks(
+        &app_alice,
+        ReconciliationQuery {
+            after: Some(cursor2),
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page3.items.iter().map(|t| t.task_id).collect::<Vec<_>>(),
+        vec![t5, t6]
+    );
+    assert_eq!(page3.next_after, None);
+
+    // Deleting the cursor anchor task refuses the stale cursor cleanly.
+    sqlx::query("DELETE FROM projects_task WHERE id = $1")
+        .bind(t2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconciliation_tasks(
+            &app_alice,
+            ReconciliationQuery {
+                after: Some(cursor1),
+                limit: Some(2),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn reconciliation_enforces_authority_scope_and_role_revocation_between_pages(pool: PgPool) {
+    fixture(&pool).await;
+
+    let project_a = project_uuid(50);
+    create_project(&pool, project_a, COMPANY_A, ALICE, "Role Test", &[ALICE]).await;
+    for (id, due) in [
+        (task_uuid(501), "2027-08-01"),
+        (task_uuid(502), "2027-08-02"),
+        (task_uuid(503), "2027-08-03"),
+    ] {
+        insert_live_task(
+            &pool,
+            LiveTask {
+                id,
+                project_id: project_a,
+                created_by: ALICE,
+                assignee_id: ALICE,
+                title: "Secret Role Task",
+                due_on: due,
+                status: "todo",
+                revision: 1,
+            },
+        )
+        .await;
+    }
+
+    // Grant Bob both My Work and all-scope Projects access through a role.
+    let role_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO role (id, created_by, name) VALUES ($1, $2, 'Reconciler')")
+        .bind(role_id)
+        .bind(ALICE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id, created_by, role_id, capability, scope) VALUES
+         (gen_random_uuid(), $1, $2, 'my_work.view', 'own'),
+         (gen_random_uuid(), $1, $2, 'projects.view', 'all')",
+    )
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES (gen_random_uuid(), $1, $2, $3)",
+    )
+    .bind(ALICE)
+    .bind(BOB)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let app_bob = ctx(&app, &BOB_HASH);
+    let app_outsider = ctx(&app, &OUTSIDER_HASH);
+
+    // Page 1 succeeds with the role active.
+    let page1 = reconciliation_tasks(
+        &app_bob,
+        ReconciliationQuery {
+            after: None,
+            limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page1.items.len(), 1);
+    let cursor1 = page1.next_after.unwrap();
+
+    // Revoking the role between pages immediately denies page 2.
+    sqlx::query("DELETE FROM person_role WHERE person_id = $1 AND role_id = $2")
+        .bind(BOB)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconciliation_tasks(
+            &app_bob,
+            ReconciliationQuery {
+                after: Some(cursor1),
+                limit: Some(1),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Restoring the role allows page 2, then adding a role_deny on my_work.view denies page 3.
+    sqlx::query(
+        "INSERT INTO person_role (id, created_by, person_id, role_id)
+         VALUES (gen_random_uuid(), $1, $2, $3)",
+    )
+    .bind(ALICE)
+    .bind(BOB)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let page2 = reconciliation_tasks(
+        &app_bob,
+        ReconciliationQuery {
+            after: Some(cursor1),
+            limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page2.items.len(), 1);
+    let cursor2 = page2.next_after.unwrap();
+
+    sqlx::query(
+        "INSERT INTO role_deny (id, created_by, role_id, capability, source)
+         VALUES (gen_random_uuid(), $1, $2, 'my_work.view', 'owner_switch')",
+    )
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        reconciliation_tasks(
+            &app_bob,
+            ReconciliationQuery {
+                after: Some(cursor2),
+                limit: Some(1),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Removing the role_deny and downgrading projects.view to team or own denies reconciliation.
+    sqlx::query("DELETE FROM role_deny WHERE role_id = $1")
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for scope in ["team", "own"] {
+        sqlx::query(
+            "UPDATE role_grant SET scope = $1 WHERE role_id = $2 AND capability = 'projects.view'",
+        )
+        .bind(scope)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reconciliation_tasks(
+                &app_bob,
+                ReconciliationQuery {
+                    after: Some(cursor2),
+                    limit: Some(1),
+                },
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+    }
+
+    // Restoring projects.view = all succeeds on page 3, and removing my_work.view denies.
+    sqlx::query(
+        "UPDATE role_grant SET scope = 'all' WHERE role_id = $1 AND capability = 'projects.view'",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let page3 = reconciliation_tasks(
+        &app_bob,
+        ReconciliationQuery {
+            after: Some(cursor2),
+            limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page3.items.len(), 1);
+    assert_eq!(page3.next_after, None);
+
+    sqlx::query("DELETE FROM role_grant WHERE role_id = $1 AND capability = 'my_work.view'")
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconciliation_tasks(&app_bob, ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query(
+        "INSERT INTO role_grant (id, created_by, role_id, capability, scope)
+         VALUES (gen_random_uuid(), $1, $2, 'my_work.view', 'own')",
+    )
+    .bind(ALICE)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Disabling either plugin refuses with PluginDisabled.
+    for plugin in ["my_work", "projects"] {
+        sqlx::query("UPDATE plugin_state SET enabled = false WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reconciliation_tasks(&app_bob, ReconciliationQuery::default()).await,
+            Err(ActionError::PluginDisabled)
+        );
+        sqlx::query("UPDATE plugin_state SET enabled = true WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Ungranted caller, unknown session, inactive caller, and erased caller are denied.
+    assert_eq!(
+        reconciliation_tasks(&app_outsider, ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    let unknown_hash = [0x99; 32];
+    assert_eq!(
+        reconciliation_tasks(&ctx(&app, &unknown_hash), ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, OUTSIDER, "my_work.view", "all").await;
+    grant(&pool, OUTSIDER, "projects.view", "all").await;
+    sqlx::query("UPDATE person SET status = 'inactive' WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconciliation_tasks(&app_outsider, ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE person SET anonymized_at = now() WHERE id = $1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconciliation_tasks(&app_outsider, ReconciliationQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+}
