@@ -781,12 +781,22 @@ async fn enforces_company_isolation_assignee_validity_and_server_only_deserializ
     );
     assert!(ReconcileInput::deserialize(raw).is_err());
 
-    // My Work event listener remains disabled (no activation).
+    // My Work declares task.reconciled in publishes and never subscribes to it (no activation).
+    let my_work_manifest = &backbone_core::plugin::registry().unwrap()[crate::ID];
     assert!(
-        backbone_core::plugin::registry().unwrap()[crate::ID]
+        my_work_manifest
+            .events
+            .publishes
+            .iter()
+            .any(|kind| kind == "task.reconciled")
+    );
+    assert!(my_work_manifest.events.listens.is_empty());
+    assert!(
+        !my_work_manifest
             .events
             .listens
-            .is_empty()
+            .iter()
+            .any(|kind| kind == "task.reconciled")
     );
 
     // Foreign snapshot company_id is refused even with All scope.
