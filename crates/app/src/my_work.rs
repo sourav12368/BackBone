@@ -6,12 +6,22 @@
 //! without adding plugin-to-plugin dependencies, direct SQL queries, database
 //! writes, or screen activation.
 
-use backbone_core::actions::{
-    ActionError, Ctx, MAX_MANAGED_STAFF_IDS, Scope, Validate, authorize_read,
+use backbone_core::{
+    actions::{
+        ActionError, Ctx, EventPayload, MAX_MANAGED_STAFF_IDS, Scope, TaskEventPayload, Validate,
+        authorize_read,
+        deliveries::{
+            ConsumerLease, LeasedEventReference, authorize_consumer_read, read_leased_payload,
+        },
+    },
+    db::PgPool,
 };
 use backbone_plugin_my_work::{
     occurrences::LocalDate,
-    projection::TaskSnapshot,
+    projection::{
+        CurrentTaskState, ProjectionState, ProjectionUpdate, RejectionReason, TaskInvalidation,
+        TaskSnapshot, decide_invalidation, decide_reconciliation,
+    },
     queries::{
         DEFAULT_CANDIDATE_LIMIT, MAX_CANDIDATE_LIMIT, PersonalCandidateCursor,
         PersonalCandidatePage, PersonalCandidateQuery, TeamCandidateCursor, TeamCandidatePage,
@@ -23,8 +33,8 @@ use backbone_plugin_projects::{
     actions::board::Column,
     queries::{
         DEFAULT_TASK_REFERENCE_LIMIT, MAX_TASK_REFERENCE_LIMIT, MAX_VISIBLE_TASK_IDS,
-        TaskReference, TaskReferenceQuery, VisibleTaskReferenceQuery, task_references,
-        visible_task_references,
+        TaskReference, TaskReferenceQuery, VisibleTaskReferenceQuery, leased_task_reference,
+        task_references, visible_task_references,
     },
 };
 use std::{
@@ -604,6 +614,184 @@ pub async fn reconciliation_tasks(
         items,
         next_after: page.next_after.map(|inner| ReconciliationCursor { inner }),
     })
+}
+
+fn is_supported_leased_task_kind(kind: &str) -> bool {
+    matches!(kind, "task.created" | "task.updated" | "task.moved")
+}
+
+/// Verified current task snapshot and core-bound event metadata resolved from a
+/// live My Work task invalidation lease (ADR 0031, ADR 0032).
+///
+/// Carries reference fields and validated event payload metadata only — never
+/// task titles, names, comments, or lease tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeasedTaskSnapshot {
+    company_id: Uuid,
+    delivery_id: Uuid,
+    event_id: Uuid,
+    kind: String,
+    task_id: Uuid,
+    payload: EventPayload,
+    current: CurrentTaskState,
+}
+
+impl LeasedTaskSnapshot {
+    pub fn company_id(&self) -> Uuid {
+        self.company_id
+    }
+
+    pub fn delivery_id(&self) -> Uuid {
+        self.delivery_id
+    }
+
+    pub fn event_id(&self) -> Uuid {
+        self.event_id
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn task_id(&self) -> Uuid {
+        self.task_id
+    }
+
+    pub fn payload(&self) -> EventPayload {
+        self.payload
+    }
+
+    pub fn current(&self) -> CurrentTaskState {
+        self.current
+    }
+
+    /// Validate and compute the pure My Work projection transition for this
+    /// resolved snapshot against `existing` projection state.
+    ///
+    /// Uses `decide_invalidation` for live versioned payloads and
+    /// `decide_reconciliation` for legacy empty `{}` payloads.
+    pub fn decide(
+        &self,
+        existing: Option<&ProjectionState>,
+    ) -> Result<ProjectionUpdate, RejectionReason> {
+        if self.company_id.is_nil() {
+            return Err(RejectionReason::CompanyMismatch);
+        }
+        if self.task_id.is_nil() {
+            return Err(RejectionReason::TaskMismatch);
+        }
+        match self.payload {
+            EventPayload::Task(TaskEventPayload::V1(reference)) => {
+                if reference.company_id() != self.company_id {
+                    return Err(RejectionReason::CompanyMismatch);
+                }
+                let invalidation = TaskInvalidation::from_reference(self.task_id, reference);
+                decide_invalidation(self.company_id, invalidation, self.current, existing)
+            }
+            EventPayload::Empty => {
+                decide_reconciliation(self.company_id, self.task_id, self.current, existing)
+            }
+        }
+    }
+}
+
+fn resolve_current_task_state(
+    event: &LeasedEventReference,
+    reference: Result<Option<TaskReference>, ActionError>,
+) -> Result<CurrentTaskState, ActionError> {
+    event.company_id.validate()?;
+    event.subject.validate()?;
+
+    // Propagate access, lease, plugin, or storage errors directly rather than
+    // turning a refused lookup into a deleted task.
+    match reference? {
+        None => Ok(CurrentTaskState::Deleted),
+        Some(reference) => {
+            if reference.company_id != event.company_id {
+                return Err(ActionError::Denied);
+            }
+            if reference.id != event.subject {
+                return Err(ActionError::Storage);
+            }
+            Ok(CurrentTaskState::Present(snapshot_from_reference(
+                event.company_id,
+                reference,
+            )?))
+        }
+    }
+}
+
+fn resolve_leased_task_snapshot_parts(
+    event: &LeasedEventReference,
+    payload: EventPayload,
+    reference: Result<Option<TaskReference>, ActionError>,
+) -> Result<LeasedTaskSnapshot, ActionError> {
+    event.company_id.validate()?;
+    event.delivery_id.validate()?;
+    event.event_id.validate()?;
+    event.subject.validate()?;
+    if !is_supported_leased_task_kind(&event.kind) {
+        return Err(ActionError::Denied);
+    }
+    if let EventPayload::Task(task_payload) = &payload
+        && task_payload.company_id() != event.company_id
+    {
+        return Err(ActionError::Denied);
+    }
+
+    let current = resolve_current_task_state(event, reference)?;
+    Ok(LeasedTaskSnapshot {
+        company_id: event.company_id,
+        delivery_id: event.delivery_id,
+        event_id: event.event_id,
+        kind: event.kind.clone(),
+        task_id: event.subject,
+        payload,
+        current,
+    })
+}
+
+/// Resolve a verified current task snapshot and projection-ready event payload
+/// for a live My Work task invalidation lease without writing to the database
+/// (ADR 0031, ADR 0032).
+///
+/// Binds strictly to the stored `company_id`, `subject`, and `kind` verified by
+/// `core::actions::deliveries::authorize_consumer_read`, decodes the stored
+/// payload via `EventPayload::decode_for_company`, and resolves the current
+/// task via `projects::queries::leased_task_reference` and
+/// `snapshot_from_reference`. Access, lease, plugin, or storage errors are
+/// returned directly and never turned into deletions.
+///
+/// Note: while `my_work`'s `plugin.toml` has no activated `listens` entries,
+/// `authorize_consumer_read` rejects `my_work` deliveries as `ActionError::Denied`;
+/// the live end-to-end success path requires later manifest registration.
+pub async fn leased_task_snapshot(
+    pool: &PgPool,
+    lease: &ConsumerLease,
+) -> Result<LeasedTaskSnapshot, ActionError> {
+    let mut tx = pool.begin().await?;
+    let event = authorize_consumer_read(lease, backbone_plugin_projects::ID, &mut tx).await?;
+    tx.commit().await?;
+
+    if lease.subscriber() != backbone_plugin_my_work::ID
+        || lease.plugin() != backbone_plugin_my_work::ID
+        || !is_supported_leased_task_kind(&event.kind)
+    {
+        return Err(ActionError::Denied);
+    }
+
+    let raw_payload = read_leased_payload(pool, lease)
+        .await?
+        .ok_or(ActionError::Conflict)?;
+    let payload = EventPayload::decode_for_company(
+        &event.kind,
+        event.subject,
+        event.company_id,
+        &raw_payload,
+    )?;
+
+    let reference = leased_task_reference(pool, lease).await;
+    resolve_leased_task_snapshot_parts(&event, payload, reference)
 }
 
 #[cfg(test)]
