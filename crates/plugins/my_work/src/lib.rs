@@ -5,6 +5,7 @@ use sqlx::PgPool;
 pub mod actions;
 pub mod occurrences;
 pub mod projection;
+pub mod queries;
 pub mod windows;
 
 pub const ID: &str = "my_work";

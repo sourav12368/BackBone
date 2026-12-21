@@ -21,3 +21,9 @@ Table `my_work_duty` (migration `migrations/my_work/0001_duties.sql`): a recurri
 - Each row represents either an active assignment (`removed_at IS NULL`, non-null `assignee_id`, optional `due_on`) or a removal marker (`removed_at IS NOT NULL`, `assignee_id IS NULL`, `due_on IS NULL`) so completed or deleted tasks retain their removal revision with no obsolete personal data.
 - Stores reference columns only: no task titles and no foreign keys or direct access to `projects_*` tables.
 - Least-privilege `app` grants in `deploy/init-app.sh` allow `SELECT` on `(company_id, task_id, revision, assignee_id, due_on, removed_at)`, `INSERT` on `(id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)`, and `UPDATE` on `(revision, assignee_id, due_on, removed_at, updated_at)`, with no `DELETE` or `TRUNCATE`. Production writes wait for the receipt action.
+
+## `my_work::queries::personal_candidates`
+
+- Internal bounded candidate read over `my_work_task_projection` (ADR 0031), with no events, no audit entry, and no direct HTTP or screen exposure.
+- Requires a live authorised session with `my_work.view` (`role_deny` overrides, expired sessions, and inactive or erased callers are denied; a disabled `my_work` plugin returns `PluginDisabled`). Re-checks plugin state, session, company binding, and `assignee_id = caller` on every page.
+- Omits removal markers (`removed_at IS NULL`), orders deterministically by `(due_on ASC NULLS LAST, task_id ASC)` with an opaque keyset cursor (`after`) and bounded `limit` (`1..=200`, defaulting to `100`), applies any cursor without a hidden ID oracle, and returns only `task_id` and `revision` for the app to pass to `projects::queries::visible_task_references`.
