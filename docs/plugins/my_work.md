@@ -14,3 +14,10 @@ Table `my_work_duty` (migration `migrations/my_work/0001_duties.sql`): a recurri
 - `occurrences::DutySchedule` and `occurrences::LocalDate` enumerate company-local `YYYY-MM-DD` dates inside the inclusive `[starts_on, min(through, ends_on)]` window using `Cadence::validate` and `backbone_core::dates::parse`.
 - `monthly` days greater than a month's length clamp to that month's last day (including 29 February in leap years and 28 February in non-leap and non-400 century years).
 - `DutySchedule::occurrences(after, through, limit)` returns up to `limit` dates (`1..=MAX_BATCH`) strictly after `after`, along with `next_after` and `has_more`, so catch-up resumes without duplicates or gaps. Worker authority, occurrence persistence and task creation stay in #142.
+
+## Task projection (`my_work_task_projection`)
+
+- Table `my_work_task_projection` (migration `migrations/my_work/0002_task_projection.sql`): expand-only projection storage for ADR 0031, keyed by `(company_id, task_id)` with positive `revision` (`>= 1`) and non-nil `task_id`.
+- Each row represents either an active assignment (`removed_at IS NULL`, non-null `assignee_id`, optional `due_on`) or a removal marker (`removed_at IS NOT NULL`, `assignee_id IS NULL`, `due_on IS NULL`) so completed or deleted tasks retain their removal revision with no obsolete personal data.
+- Stores reference columns only: no task titles and no foreign keys or direct access to `projects_*` tables.
+- Least-privilege `app` grants in `deploy/init-app.sh` allow `SELECT` on `(company_id, task_id, revision, assignee_id, due_on, removed_at)`, `INSERT` on `(id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)`, and `UPDATE` on `(revision, assignee_id, due_on, removed_at, updated_at)`, with no `DELETE` or `TRUNCATE`. Production writes wait for the receipt action.

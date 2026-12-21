@@ -257,6 +257,84 @@ verify_duty_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM my_work_duty;" >/dev/null
 }
 
+verify_task_projection_grants() {
+    local proj_id_1="00000000-0000-4000-8000-000000000041"
+    local proj_id_2="00000000-0000-4000-8000-000000000042"
+    local task_id_1="00000000-0000-4000-8000-000000000051"
+    local task_id_2="00000000-0000-4000-8000-000000000052"
+
+    # Active dated insert, update to removal marker, and direct tombstone insert.
+    run_app_sql "INSERT INTO my_work_task_projection (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)
+                 VALUES ('$proj_id_1', '$person_id', '$company_id', '$task_id_1', 1, '$person_id', '2027-01-15', NULL);" >/dev/null
+    run_app_sql "UPDATE my_work_task_projection
+                 SET revision = 2, assignee_id = NULL, due_on = NULL, removed_at = now(), updated_at = now()
+                 WHERE company_id = '$company_id' AND task_id = '$task_id_1';" >/dev/null
+    test "$(run_app_sql "SELECT revision, assignee_id IS NULL, due_on IS NULL, removed_at IS NOT NULL FROM my_work_task_projection WHERE company_id = '$company_id' AND task_id = '$task_id_1' FOR UPDATE;")" = "2|t|t|t"
+
+    run_app_sql "INSERT INTO my_work_task_projection (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)
+                 VALUES ('$proj_id_2', '$person_id', '$company_id', '$task_id_2', 3, NULL, NULL, now());" >/dev/null
+    run_app_sql "UPDATE my_work_task_projection
+                 SET revision = 4, assignee_id = '$person_id', due_on = NULL, removed_at = NULL, updated_at = now()
+                 WHERE company_id = '$company_id' AND task_id = '$task_id_2';" >/dev/null
+    test "$(run_app_sql "SELECT revision, assignee_id, due_on IS NULL, removed_at IS NULL FROM my_work_task_projection WHERE company_id = '$company_id' AND task_id = '$task_id_2';")" = "4|$person_id|t|t"
+
+    expect_app_denied "task projection DELETE" "DELETE FROM my_work_task_projection WHERE company_id = '$company_id' AND task_id = '$task_id_1';"
+    expect_app_denied "task projection TRUNCATE" "TRUNCATE my_work_task_projection;"
+    expect_app_denied "task projection SELECT id" "SELECT id FROM my_work_task_projection;"
+    expect_app_denied "task projection SELECT created_at" "SELECT created_at FROM my_work_task_projection;"
+    expect_app_denied "task projection SELECT updated_at" "SELECT updated_at FROM my_work_task_projection;"
+    expect_app_denied "task projection SELECT created_by" "SELECT created_by FROM my_work_task_projection;"
+    expect_app_denied "task projection INSERT created_at" \
+        "INSERT INTO my_work_task_projection (id, created_by, company_id, task_id, revision, assignee_id, created_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', gen_random_uuid(), 1, '$person_id', now());"
+    expect_app_denied "task projection INSERT updated_at" \
+        "INSERT INTO my_work_task_projection (id, created_by, company_id, task_id, revision, assignee_id, updated_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', gen_random_uuid(), 1, '$person_id', now());"
+    expect_app_denied "task projection UPDATE id" "UPDATE my_work_task_projection SET id = id WHERE company_id = '$company_id';"
+    expect_app_denied "task projection UPDATE created_at" "UPDATE my_work_task_projection SET created_at = now() WHERE company_id = '$company_id';"
+    expect_app_denied "task projection UPDATE created_by" "UPDATE my_work_task_projection SET created_by = created_by WHERE company_id = '$company_id';"
+    expect_app_denied "task projection UPDATE company_id" "UPDATE my_work_task_projection SET company_id = company_id WHERE company_id = '$company_id';"
+    expect_app_denied "task projection UPDATE task_id" "UPDATE my_work_task_projection SET task_id = task_id WHERE company_id = '$company_id';"
+
+    local proj_privs
+    proj_privs=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        SELECT
+            has_table_privilege('app', 'my_work_task_projection', 'DELETE'),
+            has_table_privilege('app', 'my_work_task_projection', 'TRUNCATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'id', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'created_at', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'updated_at', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'created_by', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'company_id', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'task_id', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'revision', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'assignee_id', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'due_on', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'removed_at', 'SELECT'),
+            has_column_privilege('app', 'my_work_task_projection', 'id', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'created_at', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'updated_at', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'created_by', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'company_id', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'task_id', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'revision', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'assignee_id', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'due_on', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'removed_at', 'INSERT'),
+            has_column_privilege('app', 'my_work_task_projection', 'id', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'created_at', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'updated_at', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'created_by', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'company_id', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'task_id', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'revision', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'assignee_id', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'due_on', 'UPDATE'),
+            has_column_privilege('app', 'my_work_task_projection', 'removed_at', 'UPDATE');
+    ")
+    test "$proj_privs" = "f|f|f|f|f|f|t|t|t|t|t|t|t|f|f|t|t|t|t|t|t|t|f|f|t|f|f|f|t|t|t|t"
+
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM my_work_task_projection;" >/dev/null
+}
+
 apply_plugin_migrations() {
     while IFS= read -r migration; do
         "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f "$migration" >/dev/null
@@ -270,21 +348,26 @@ verify_role_deny_grants
 apply_plugin_migrations projects
 run_init_app
 verify_projects_grants
-# The my_work migrations arrive with a later run (install order or an update).
-apply_plugin_migrations my_work
+# The my_work migrations arrive step by step (0001 duties then 0002 projection upgrade).
+"$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0001_duties.sql >/dev/null
 run_init_app
 verify_duty_grants
+"$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0002_task_projection.sql >/dev/null
+run_init_app
+verify_duty_grants
+verify_task_projection_grants
 
 # Repeated grants for upgrades must revoke broader privileges and stay idempotent
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
-GRANT ALL ON my_work_duty TO app;
+GRANT ALL ON my_work_duty, my_work_task_projection TO app;
 SQL
 run_init_app
 verify_role_deny_grants
 verify_duty_grants
+verify_task_projection_grants
 verify_projects_grants
 
-echo "Verified least-privilege role_deny, my_work duty and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection and projects grants on fresh install and upgrade."
