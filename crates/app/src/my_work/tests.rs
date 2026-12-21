@@ -4238,3 +4238,986 @@ async fn team_tasks_and_groups_preserve_opaque_pagination_across_empty_pages_and
         Err(ActionError::Denied)
     );
 }
+
+#[sqlx::test(migrations = false)]
+async fn leased_task_snapshot_refuses_invalid_expired_mismatched_foreign_and_unactivated_leases_under_app_role(
+    pool: PgPool,
+) {
+    use backbone_core::actions::deliveries::{self, ClaimInput, ClaimedDelivery, FanOutInput};
+    use backbone_core::actions::run;
+
+    fixture(&pool).await;
+    grant(&pool, ALICE, "projects.view", "all").await;
+    grant(&pool, ALICE, "projects.edit", "all").await;
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id, created_by, plugin, enabled) VALUES
+         (gen_random_uuid(), '00000000-0000-0000-0000-000000000011', 'leads', true),
+         (gen_random_uuid(), '00000000-0000-0000-0000-000000000011', 'whatsapp', true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let project = project_uuid(900);
+    create_project(
+        &pool,
+        project,
+        COMPANY_A,
+        ALICE,
+        "Secret Leased Project",
+        &[ALICE, BOB],
+    )
+    .await;
+    let t_live = run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: None,
+            project,
+            title: "Secret Leased Task".into(),
+            assignee: BOB,
+            due_on: "2027-05-01".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<TaskSave>(
+        &ctx(&pool, &ALICE_HASH),
+        TaskInput {
+            id: Some(t_live),
+            project,
+            title: "Secret Leased Task Updated".into(),
+            assignee: BOB,
+            due_on: "2027-05-02".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &ALICE_HASH),
+        MoveInput {
+            task: t_live,
+            to: Column::Doing,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Seed a legacy empty-payload task event and a foreign company task event.
+    let t_legacy = task_uuid(901);
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: t_legacy,
+            project_id: project,
+            created_by: ALICE,
+            assignee_id: BOB,
+            title: "Secret Legacy Leased Task",
+            due_on: "2027-05-03",
+            status: "todo",
+            revision: 1,
+        },
+    )
+    .await;
+    let ev_legacy = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1, $2, $3, 'task.created', $4, '{}'::jsonb)",
+    )
+    .bind(ev_legacy)
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(t_legacy)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::raw_sql(
+        r#"
+        DROP INDEX company_single_install;
+        INSERT INTO company (id, created_by, name, timezone, currency, week_start, country)
+        VALUES ('00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Two', 'UTC', 'GBP', 1, 'GB');
+        INSERT INTO person (id, company_id, created_by, name, email, status)
+        VALUES ('00000000-0000-0000-0000-000000000021', '00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000011', 'Foreign', 'foreign@example.invalid', 'active');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_project = project_uuid(902);
+    create_project(
+        &pool,
+        foreign_project,
+        COMPANY_B,
+        FOREIGN,
+        "Foreign Project",
+        &[FOREIGN],
+    )
+    .await;
+    let foreign_task = task_uuid(903);
+    insert_live_task(
+        &pool,
+        LiveTask {
+            id: foreign_task,
+            project_id: foreign_project,
+            created_by: FOREIGN,
+            assignee_id: FOREIGN,
+            title: "Secret Foreign Task",
+            due_on: "2027-05-04",
+            status: "todo",
+            revision: 1,
+        },
+    )
+    .await;
+    let ev_foreign = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1, $2, $3, 'task.updated', $4, $5::text::jsonb)",
+    )
+    .bind(ev_foreign)
+    .bind(FOREIGN)
+    .bind(COMPANY_B)
+    .bind(foreign_task)
+    .bind(format!(
+        r#"{{"version":1,"company_id":"{COMPANY_B}","revision":1}}"#
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Non-task event to obtain a genuine active registered `leads` lease.
+    let ev_whatsapp = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1, $2, $3, 'whatsapp.message_received', $4, '{}'::jsonb)",
+    )
+    .bind(ev_whatsapp)
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Malformed payloads stored in event table for refusal checks.
+    let ev_bad_title = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1, $2, $3, 'task.updated', $4, $5::text::jsonb)",
+    )
+    .bind(ev_bad_title)
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(t_live)
+    .bind(format!(
+        r#"{{"version":1,"company_id":"{COMPANY_A}","revision":1,"title":"Secret Title"}}"#
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ev_unknown_version = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1, $2, $3, 'task.updated', $4, $5::text::jsonb)",
+    )
+    .bind(ev_unknown_version)
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(t_live)
+    .bind(format!(
+        r#"{{"version":2,"company_id":"{COMPANY_A}","revision":1}}"#
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ev_bad_shape = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1, $2, $3, 'task.updated', $4, '[1]'::jsonb)",
+    )
+    .bind(ev_bad_shape)
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(t_live)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ev_created: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'task.created' AND subject = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(t_live)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ev_updated: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'task.updated' AND subject = $1 AND payload->>'version' = '1' AND NOT (payload ? 'title') ORDER BY id DESC LIMIT 1",
+    )
+    .bind(t_live)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ev_moved: Uuid = sqlx::query_scalar(
+        "SELECT id FROM event WHERE kind = 'task.moved' AND subject = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(t_live)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ev_project = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO event (id, created_by, company_id, kind, subject, payload)
+         VALUES ($1, $2, $3, 'project.created', $4, '{}'::jsonb)",
+    )
+    .bind(ev_project)
+    .bind(ALICE)
+    .bind(COMPANY_A)
+    .bind(project)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    deliveries::fan_out(
+        &app,
+        FanOutInput {
+            company_id: COMPANY_A,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    let leads_claimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: COMPANY_A,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(leads_claimed.len(), 1);
+    let leads_lease = leads_claimed[0].lease();
+
+    async fn insert_active_delivery(
+        pool: &PgPool,
+        company_id: Uuid,
+        event_id: Uuid,
+        subscriber: &str,
+        plugin: &str,
+        subject: Uuid,
+        kind: &str,
+    ) -> ClaimedDelivery {
+        let delivery_id = Uuid::now_v7();
+        let lease_token = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO event_delivery
+                (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '60 seconds', 1)",
+        )
+        .bind(delivery_id)
+        .bind(ALICE)
+        .bind(company_id)
+        .bind(event_id)
+        .bind(subscriber)
+        .bind(plugin)
+        .bind(lease_token)
+        .execute(pool)
+        .await
+        .unwrap();
+        ClaimedDelivery {
+            id: delivery_id,
+            company_id,
+            event_id,
+            kind: kind.into(),
+            subject,
+            subscriber: subscriber.into(),
+            plugin: plugin.into(),
+            attempts: 1,
+            lease_token,
+            lease_expires_at: String::new(),
+        }
+    }
+
+    let d_created = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_created,
+        "my_work",
+        "my_work",
+        t_live,
+        "task.created",
+    )
+    .await;
+    let d_updated = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_updated,
+        "my_work",
+        "my_work",
+        t_live,
+        "task.updated",
+    )
+    .await;
+    let d_moved = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_moved,
+        "my_work",
+        "my_work",
+        t_live,
+        "task.moved",
+    )
+    .await;
+    let d_legacy = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_legacy,
+        "my_work",
+        "my_work",
+        t_legacy,
+        "task.created",
+    )
+    .await;
+    let d_project = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_project,
+        "my_work",
+        "my_work",
+        project,
+        "project.created",
+    )
+    .await;
+    let d_whatsapp = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_whatsapp,
+        "my_work",
+        "my_work",
+        Uuid::now_v7(),
+        "whatsapp.message_received",
+    )
+    .await;
+    let d_cross_company = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_foreign,
+        "my_work",
+        "my_work",
+        foreign_task,
+        "task.updated",
+    )
+    .await;
+    let d_bad_title = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_bad_title,
+        "my_work",
+        "my_work",
+        t_live,
+        "task.updated",
+    )
+    .await;
+    let d_unknown_version = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_unknown_version,
+        "my_work",
+        "my_work",
+        t_live,
+        "task.updated",
+    )
+    .await;
+    let d_bad_shape = insert_active_delivery(
+        &pool,
+        COMPANY_A,
+        ev_bad_shape,
+        "my_work",
+        "my_work",
+        t_live,
+        "task.updated",
+    )
+    .await;
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let delivery_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_delivery")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let receipt_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_receipt")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let projection_before: i64 = sqlx::query_scalar("SELECT count(*) FROM my_work_task_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // 1. Malformed/nil lease fields and missing delivery are refused.
+    let mut nil_token = d_created.clone();
+    nil_token.lease_token = Uuid::nil();
+    assert_eq!(
+        leased_task_snapshot(&app, &nil_token.lease()).await,
+        Err(ActionError::Invalid)
+    );
+    let mut nil_company = d_created.clone();
+    nil_company.company_id = Uuid::nil();
+    assert_eq!(
+        leased_task_snapshot(&app, &nil_company.lease()).await,
+        Err(ActionError::Invalid)
+    );
+    let mut missing = d_created.clone();
+    missing.id = Uuid::now_v7();
+    assert_eq!(
+        leased_task_snapshot(&app, &missing.lease()).await,
+        Err(ActionError::NotFound)
+    );
+
+    // 2. Genuine non-my_work subscriber and unsupported kinds are refused.
+    assert_eq!(
+        leased_task_snapshot(&app, &leads_lease).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        leased_task_snapshot(&app, &d_project.lease()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        leased_task_snapshot(&app, &d_whatsapp.lease()).await,
+        Err(ActionError::Denied)
+    );
+
+    // 3. Mismatched lease token -> Conflict; tampered caller lease fields or foreign company -> Denied.
+    let mut bad_token = d_created.clone();
+    bad_token.lease_token = Uuid::now_v7();
+    assert_eq!(
+        leased_task_snapshot(&app, &bad_token.lease()).await,
+        Err(ActionError::Conflict)
+    );
+    let mut swapped_event = d_created.clone();
+    swapped_event.event_id = ev_updated;
+    assert_eq!(
+        leased_task_snapshot(&app, &swapped_event.lease()).await,
+        Err(ActionError::Denied)
+    );
+    let mut swapped_sub = d_created.clone();
+    swapped_sub.subscriber = "leads".into();
+    assert_eq!(
+        leased_task_snapshot(&app, &swapped_sub.lease()).await,
+        Err(ActionError::Denied)
+    );
+    let mut swapped_plugin = d_created.clone();
+    swapped_plugin.plugin = "projects".into();
+    assert_eq!(
+        leased_task_snapshot(&app, &swapped_plugin.lease()).await,
+        Err(ActionError::Denied)
+    );
+    let mut foreign_company = d_created.clone();
+    foreign_company.company_id = COMPANY_B;
+    assert_eq!(
+        leased_task_snapshot(&app, &foreign_company.lease()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        leased_task_snapshot(&app, &d_cross_company.lease()).await,
+        Err(ActionError::Denied)
+    );
+
+    // 4. Expired, delivered, and quarantined leases are refused with Conflict (never Deleted).
+    sqlx::query(
+        "UPDATE event_delivery SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+    )
+    .bind(d_created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leased_task_snapshot(&app, &d_created.lease()).await,
+        Err(ActionError::Conflict)
+    );
+    sqlx::query(
+        "UPDATE event_delivery
+         SET status = 'delivered', lease_token = NULL, lease_expires_at = NULL, delivered_at = clock_timestamp()
+         WHERE id = $1",
+    )
+    .bind(d_created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leased_task_snapshot(&app, &d_created.lease()).await,
+        Err(ActionError::Conflict)
+    );
+    sqlx::query(
+        "UPDATE event_delivery
+         SET status = 'quarantined', lease_token = NULL, lease_expires_at = NULL,
+             delivered_at = NULL, quarantined_at = clock_timestamp(), error_code = 'delivery.poison_event'
+         WHERE id = $1",
+    )
+    .bind(d_created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leased_task_snapshot(&app, &d_created.lease()).await,
+        Err(ActionError::Conflict)
+    );
+
+    // 5. While `my_work/plugin.toml` has `listens = []` (no manifest activation and no test bypass),
+    //    live, legacy, and malformed `my_work` leases fail closed as `Denied`, including when plugins are disabled.
+    assert!(
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens
+            .is_empty()
+    );
+    for d in [
+        &d_updated,
+        &d_moved,
+        &d_legacy,
+        &d_bad_title,
+        &d_unknown_version,
+        &d_bad_shape,
+    ] {
+        assert_eq!(
+            leased_task_snapshot(&app, &d.lease()).await,
+            Err(ActionError::Denied)
+        );
+    }
+
+    // Stored malformed payloads decode fail-closed via core EventPayload::decode_for_company.
+    {
+        use backbone_core::actions::{EventPayload, EventPayloadError};
+        let bad_title_raw = deliveries::read_leased_payload(&app, &d_bad_title.lease())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            EventPayload::decode_for_company("task.updated", t_live, COMPANY_A, &bad_title_raw),
+            Err(EventPayloadError::InvalidShape)
+        );
+        let unknown_ver_raw = deliveries::read_leased_payload(&app, &d_unknown_version.lease())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            EventPayload::decode_for_company("task.updated", t_live, COMPANY_A, &unknown_ver_raw),
+            Err(EventPayloadError::UnknownVersion(2))
+        );
+        let bad_shape_raw = deliveries::read_leased_payload(&app, &d_bad_shape.lease())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            EventPayload::decode_for_company("task.updated", t_live, COMPANY_A, &bad_shape_raw),
+            Err(EventPayloadError::InvalidShape)
+        );
+    }
+    for plugin in ["projects", "my_work"] {
+        sqlx::query("UPDATE plugin_state SET enabled = false WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            leased_task_snapshot(&app, &d_updated.lease()).await,
+            Err(ActionError::Denied)
+        );
+        sqlx::query("UPDATE plugin_state SET enabled = true WHERE plugin = $1")
+            .bind(plugin)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Pure read performs zero writes.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_entry")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        audit_before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        event_before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_delivery")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        delivery_before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_receipt")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        receipt_before
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM my_work_task_projection")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        projection_before
+    );
+}
+
+#[test]
+fn leased_task_snapshot_resolves_live_and_legacy_decisions_rejects_mismatches_and_redacts_titles() {
+    use backbone_core::actions::{EventPayload, EventPayloadError};
+    use backbone_plugin_my_work::projection::{
+        ProjectedTask, ProjectionState, ProjectionUpdate, RejectionReason, RemovedTask,
+    };
+
+    let task_id = task_uuid(950);
+    let delivery_id = Uuid::now_v7();
+    let event_id = Uuid::now_v7();
+    let verified_event = LeasedEventReference {
+        company_id: COMPANY_A,
+        delivery_id,
+        event_id,
+        kind: "task.updated".into(),
+        subject: task_id,
+    };
+    let live_payload = EventPayload::task_v1(COMPANY_A, 2).unwrap();
+
+    // 1. Access, lease, plugin, and storage errors propagate and never turn into deletions.
+    for make_err in [
+        (|| ActionError::Denied) as fn() -> ActionError,
+        || ActionError::Conflict,
+        || ActionError::PluginDisabled,
+        || ActionError::NotFound,
+        || ActionError::Invalid,
+        || ActionError::Storage,
+    ] {
+        assert_eq!(
+            resolve_leased_task_snapshot_parts(&verified_event, live_payload, Err(make_err())),
+            Err(make_err())
+        );
+    }
+
+    // 2. Malformed, cross-company, mismatched-subject, and unsupported core event inputs are refused.
+    let mut bad_kind = verified_event.clone();
+    bad_kind.kind = "task.completed".into();
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(&bad_kind, live_payload, Ok(None)),
+        Err(ActionError::Denied)
+    );
+    let mut nil_subject = verified_event.clone();
+    nil_subject.subject = Uuid::nil();
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(&nil_subject, live_payload, Ok(None)),
+        Err(ActionError::Invalid)
+    );
+    let mut nil_company = verified_event.clone();
+    nil_company.company_id = Uuid::nil();
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(&nil_company, EventPayload::Empty, Ok(None)),
+        Err(ActionError::Invalid)
+    );
+    let foreign_payload = EventPayload::task_v1(COMPANY_B, 2).unwrap();
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(&verified_event, foreign_payload, Ok(None)),
+        Err(ActionError::Denied)
+    );
+
+    let base_ref = TaskReference {
+        id: task_id,
+        company_id: COMPANY_A,
+        revision: 2,
+        assignee: BOB,
+        due_on: "2027-07-04".into(),
+        status: Column::Doing,
+    };
+
+    let mut wrong_company_ref = base_ref.clone();
+    wrong_company_ref.company_id = COMPANY_B;
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(
+            &verified_event,
+            live_payload,
+            Ok(Some(wrong_company_ref))
+        ),
+        Err(ActionError::Denied)
+    );
+    let mut wrong_task_ref = base_ref.clone();
+    wrong_task_ref.id = task_uuid(951);
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(&verified_event, live_payload, Ok(Some(wrong_task_ref))),
+        Err(ActionError::Storage)
+    );
+    let mut nil_assignee_ref = base_ref.clone();
+    nil_assignee_ref.assignee = Uuid::nil();
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(
+            &verified_event,
+            live_payload,
+            Ok(Some(nil_assignee_ref))
+        ),
+        Err(ActionError::Storage)
+    );
+    let mut zero_rev_ref = base_ref.clone();
+    zero_rev_ref.revision = 0;
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(&verified_event, live_payload, Ok(Some(zero_rev_ref))),
+        Err(ActionError::Storage)
+    );
+    let mut bad_date_ref = base_ref.clone();
+    bad_date_ref.due_on = "2027-02-30".into();
+    assert_eq!(
+        resolve_leased_task_snapshot_parts(&verified_event, live_payload, Ok(Some(bad_date_ref))),
+        Err(ActionError::Invalid)
+    );
+
+    // 3. Live v1 payload: open upsert, coalesced advancement, done removal, deleted removal, and stale/duplicate rejection.
+    let resolved_live = resolve_leased_task_snapshot_parts(
+        &verified_event,
+        live_payload,
+        Ok(Some(base_ref.clone())),
+    )
+    .unwrap();
+    assert_eq!(resolved_live.company_id(), COMPANY_A);
+    assert_eq!(resolved_live.delivery_id(), delivery_id);
+    assert_eq!(resolved_live.event_id(), event_id);
+    assert_eq!(resolved_live.kind(), "task.updated");
+    assert_eq!(resolved_live.task_id(), task_id);
+    assert_eq!(resolved_live.payload(), live_payload);
+    assert_eq!(
+        resolved_live.current(),
+        CurrentTaskState::Present(TaskSnapshot {
+            company_id: COMPANY_A,
+            task_id,
+            assignee_id: BOB,
+            due_on: Some(LocalDate::parse("2027-07-04").unwrap()),
+            completed: false,
+            revision: 2,
+        })
+    );
+
+    let prev_rev_1 = ProjectionState::Active(ProjectedTask {
+        company_id: COMPANY_A,
+        task_id,
+        assignee_id: ALICE,
+        due_on: Some(LocalDate::parse("2027-07-01").unwrap()),
+        revision: 1,
+    });
+    let live_decision = resolved_live.decide(Some(&prev_rev_1)).unwrap();
+    assert_eq!(
+        live_decision,
+        ProjectionUpdate::Upsert(ProjectedTask {
+            company_id: COMPANY_A,
+            task_id,
+            assignee_id: BOB,
+            due_on: Some(LocalDate::parse("2027-07-04").unwrap()),
+            revision: 2,
+        })
+    );
+
+    // Coalesced live snapshot (event rev=2, live row rev=3) advances cleanly from rev=1 to rev=3.
+    let mut coalesced_ref = base_ref.clone();
+    coalesced_ref.revision = 3;
+    let resolved_coalesced =
+        resolve_leased_task_snapshot_parts(&verified_event, live_payload, Ok(Some(coalesced_ref)))
+            .unwrap();
+    assert_eq!(
+        resolved_coalesced.decide(Some(&prev_rev_1)),
+        Ok(ProjectionUpdate::Upsert(ProjectedTask {
+            company_id: COMPANY_A,
+            task_id,
+            assignee_id: BOB,
+            due_on: Some(LocalDate::parse("2027-07-04").unwrap()),
+            revision: 3,
+        }))
+    );
+
+    // Completed task (`Column::Done`) emits Remove at current revision.
+    let mut done_ref = base_ref.clone();
+    done_ref.status = Column::Done;
+    done_ref.revision = 3;
+    let resolved_done = resolve_leased_task_snapshot_parts(
+        &verified_event,
+        EventPayload::task_v1(COMPANY_A, 3).unwrap(),
+        Ok(Some(done_ref)),
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_done.decide(Some(&prev_rev_1)),
+        Ok(ProjectionUpdate::Remove(RemovedTask {
+            company_id: COMPANY_A,
+            task_id,
+            revision: 3,
+        }))
+    );
+
+    // Deleted task (`Ok(None)`) under live v1 payload removes at event revision.
+    let resolved_deleted = resolve_leased_task_snapshot_parts(
+        &verified_event,
+        EventPayload::task_v1(COMPANY_A, 4).unwrap(),
+        Ok(None),
+    )
+    .unwrap();
+    assert_eq!(resolved_deleted.current(), CurrentTaskState::Deleted);
+    assert_eq!(
+        resolved_deleted.decide(Some(&prev_rev_1)),
+        Ok(ProjectionUpdate::Remove(RemovedTask {
+            company_id: COMPANY_A,
+            task_id,
+            revision: 4,
+        }))
+    );
+
+    // Stale and duplicate mismatches are rejected.
+    let stale_snapshot = resolve_leased_task_snapshot_parts(
+        &verified_event,
+        EventPayload::task_v1(COMPANY_A, 3).unwrap(),
+        Ok(Some(base_ref.clone())),
+    )
+    .unwrap();
+    assert_eq!(
+        stale_snapshot.decide(Some(&prev_rev_1)),
+        Err(RejectionReason::StaleRevision)
+    );
+    let prev_rev_2 = live_decision.into_state();
+    assert_eq!(
+        resolved_live.decide(Some(&prev_rev_2)),
+        Err(RejectionReason::DuplicateRevision)
+    );
+    let prev_rev_3 = ProjectionState::Removed(RemovedTask {
+        company_id: COMPANY_A,
+        task_id,
+        revision: 3,
+    });
+    assert_eq!(
+        resolved_live.decide(Some(&prev_rev_3)),
+        Err(RejectionReason::StaleRevision)
+    );
+
+    let wrong_company_prev = ProjectionState::Active(ProjectedTask {
+        company_id: COMPANY_B,
+        task_id,
+        assignee_id: ALICE,
+        due_on: None,
+        revision: 1,
+    });
+    assert_eq!(
+        resolved_live.decide(Some(&wrong_company_prev)),
+        Err(RejectionReason::CompanyMismatch)
+    );
+    let wrong_task_prev = ProjectionState::Active(ProjectedTask {
+        company_id: COMPANY_A,
+        task_id: task_uuid(952),
+        assignee_id: ALICE,
+        due_on: None,
+        revision: 1,
+    });
+    assert_eq!(
+        resolved_live.decide(Some(&wrong_task_prev)),
+        Err(RejectionReason::TaskMismatch)
+    );
+
+    // 4. Legacy `{}` empty payload: accepts present open/done tasks via decide_reconciliation, refuses missing tasks and stale/duplicate revisions.
+    let legacy_event = LeasedEventReference {
+        company_id: COMPANY_A,
+        delivery_id,
+        event_id,
+        kind: "task.created".into(),
+        subject: task_id,
+    };
+    let resolved_legacy = resolve_leased_task_snapshot_parts(
+        &legacy_event,
+        EventPayload::Empty,
+        Ok(Some(base_ref.clone())),
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_legacy.decide(Some(&prev_rev_1)),
+        Ok(ProjectionUpdate::Upsert(ProjectedTask {
+            company_id: COMPANY_A,
+            task_id,
+            assignee_id: BOB,
+            due_on: Some(LocalDate::parse("2027-07-04").unwrap()),
+            revision: 2,
+        }))
+    );
+    let mut legacy_done_ref = base_ref;
+    legacy_done_ref.status = Column::Done;
+    legacy_done_ref.revision = 3;
+    let legacy_moved_event = LeasedEventReference {
+        company_id: COMPANY_A,
+        delivery_id,
+        event_id,
+        kind: "task.moved".into(),
+        subject: task_id,
+    };
+    let resolved_legacy_done = resolve_leased_task_snapshot_parts(
+        &legacy_moved_event,
+        EventPayload::Empty,
+        Ok(Some(legacy_done_ref)),
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_legacy_done.decide(Some(&prev_rev_2)),
+        Ok(ProjectionUpdate::Remove(RemovedTask {
+            company_id: COMPANY_A,
+            task_id,
+            revision: 3,
+        }))
+    );
+    assert_eq!(
+        resolved_legacy.decide(Some(&prev_rev_2)),
+        Err(RejectionReason::DuplicateRevision)
+    );
+    assert_eq!(
+        resolved_legacy.decide(Some(&prev_rev_3)),
+        Err(RejectionReason::StaleRevision)
+    );
+    let resolved_legacy_missing =
+        resolve_leased_task_snapshot_parts(&legacy_event, EventPayload::Empty, Ok(None)).unwrap();
+    assert_eq!(
+        resolved_legacy_missing.decide(None),
+        Err(RejectionReason::InvalidRevision)
+    );
+
+    // 5. Malformed stored JSON payloads fail closed via EventPayload::decode_for_company.
+    let malformed = EventPayload::decode_for_company(
+        "task.updated",
+        task_id,
+        COMPANY_A,
+        &EventPayload::Empty.to_json_value().unwrap(),
+    );
+    assert_eq!(malformed, Ok(EventPayload::Empty));
+    let mismatched_company_json = EventPayload::task_v1(COMPANY_B, 1)
+        .unwrap()
+        .to_json_value()
+        .unwrap();
+    assert_eq!(
+        EventPayload::decode_for_company(
+            "task.updated",
+            task_id,
+            COMPANY_A,
+            &mismatched_company_json
+        ),
+        Err(EventPayloadError::InconsistentCompany)
+    );
+
+    // 6. Debug output carries no task titles, names, or secrets.
+    let rendered = format!("{resolved_live:?} {live_decision:?}");
+    for forbidden in ["Secret", "Alice", "Bob", "Foreign"] {
+        assert!(!rendered.contains(forbidden), "leaked {forbidden}");
+    }
+}
