@@ -59,3 +59,10 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - A read for one month (`YYYY-MM`). It returns only the days that have tasks, earliest first, with the same scope rules as `list_tasks`, and `today` as the date in the company's timezone (not the server's or browser's) so the screen can mark it. Up to 2000 tasks per month. A malformed month is refused.
 - `TaskFilter` also takes `due_from` and `due_to` (`YYYY-MM-DD`).
 - The calendar screen is not part of this change.
+
+## `projects::queries::task_references`
+
+- A pure paged read for legacy task reconciliation (ADR 0031), with no events, no audit entry, and no automatic backfill.
+- Requires a live authorised session with `projects.view` and `all` scope (`own` and `team` scopes and `role_deny` overrides are denied). Re-checks plugin state, scope, active company binding, and cursor visibility on every page.
+- Keyset pagination ordered by `projects_task.id ASC` with exclusive cursor `after` and bounded `limit` (`1..=200`, defaulting to `100`).
+- Includes completed (`done`) tasks and returns only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status`, never titles or names.

@@ -373,3 +373,571 @@ async fn the_calendar_uses_one_company_even_for_an_empty_month(pool: PgPool) {
     .unwrap();
     assert_eq!(empty.today, own_today);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn task_references_pages_stably_includes_done_and_omits_titles_or_names(pool: PgPool) {
+    use crate::actions::board::{Move, MoveInput};
+    use std::collections::BTreeSet;
+
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    let p1 = project(&pool, &OWNER_HASH, "Sensitive Project Alpha", vec![MATE]).await;
+    let p2 = project(&pool, &OWNER_HASH, "Sensitive Project Beta", vec![]).await;
+
+    // Empty company returns an empty page with no cursor.
+    let empty = task_references(&ctx(&pool, &OWNER_HASH), TaskReferenceQuery::default())
+        .await
+        .unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_after, None);
+
+    // Insert tasks with non-monotonic UUIDs (out of creation order) and mixed statuses/revisions.
+    let id_c = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0003);
+    let id_a = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0001);
+    let id_e = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0005);
+    let id_b = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0002);
+    let id_d = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0004);
+    for (id, proj, assignee, due, title) in [
+        (id_c, p1, MATE, "2027-01-03", "Secret Title C"),
+        (id_a, p1, OWNER, "2027-01-01", "Secret Title A"),
+        (id_e, p2, OWNER, "2027-01-05", "Secret Title E"),
+        (id_b, p1, MATE, "2027-01-02", "Secret Title B"),
+        (id_d, p2, OWNER, "2027-01-04", "Secret Title D"),
+    ] {
+        sqlx::query(
+            "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+             VALUES ($1,$2,$3,$4,$5,$6::text::date)",
+        )
+        .bind(id)
+        .bind(OWNER)
+        .bind(proj)
+        .bind(assignee)
+        .bind(title)
+        .bind(due)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Move two tasks to increment their server revisions, including one completed ('done') task.
+    run::<Move>(
+        &ctx(&pool, &OWNER_HASH),
+        MoveInput {
+            task: id_b,
+            to: Column::Doing,
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &OWNER_HASH),
+        MoveInput {
+            task: id_d,
+            to: Column::Doing,
+        },
+    )
+    .await
+    .unwrap();
+    run::<Move>(
+        &ctx(&pool, &OWNER_HASH),
+        MoveInput {
+            task: id_d,
+            to: Column::Done,
+        },
+    )
+    .await
+    .unwrap();
+
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_before: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Traverse with page size 2 across 5 tasks: pages of 2, 2, 1.
+    let c = ctx(&pool, &OWNER_HASH);
+    let page1 = task_references(
+        &c,
+        TaskReferenceQuery {
+            after: None,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page1.items.len(), 2);
+    assert_eq!(page1.next_after, Some(id_b));
+
+    // Inserting a new task with a larger ID mid-traversal must not duplicate or skip seen items.
+    let id_f = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0006);
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on)
+         VALUES ($1,$2,$3,$4,'Secret Title F','2027-01-06')",
+    )
+    .bind(id_f)
+    .bind(OWNER)
+    .bind(p2)
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let page2 = task_references(
+        &c,
+        TaskReferenceQuery {
+            after: page1.next_after,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page2.items.len(), 2);
+    assert_eq!(page2.next_after, Some(id_d));
+
+    let page3 = task_references(
+        &c,
+        TaskReferenceQuery {
+            after: page2.next_after,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page3.items.len(), 2);
+    assert_eq!(page3.next_after, None);
+
+    let all: Vec<TaskReference> = page1
+        .items
+        .into_iter()
+        .chain(page2.items)
+        .chain(page3.items)
+        .collect();
+    assert_eq!(
+        all,
+        vec![
+            TaskReference {
+                id: id_a,
+                company_id: COMPANY,
+                revision: 1,
+                assignee: OWNER,
+                due_on: "2027-01-01".into(),
+                status: Column::Todo,
+            },
+            TaskReference {
+                id: id_b,
+                company_id: COMPANY,
+                revision: 2,
+                assignee: MATE,
+                due_on: "2027-01-02".into(),
+                status: Column::Doing,
+            },
+            TaskReference {
+                id: id_c,
+                company_id: COMPANY,
+                revision: 1,
+                assignee: MATE,
+                due_on: "2027-01-03".into(),
+                status: Column::Todo,
+            },
+            TaskReference {
+                id: id_d,
+                company_id: COMPANY,
+                revision: 3,
+                assignee: OWNER,
+                due_on: "2027-01-04".into(),
+                status: Column::Done,
+            },
+            TaskReference {
+                id: id_e,
+                company_id: COMPANY,
+                revision: 1,
+                assignee: OWNER,
+                due_on: "2027-01-05".into(),
+                status: Column::Todo,
+            },
+            TaskReference {
+                id: id_f,
+                company_id: COMPANY,
+                revision: 1,
+                assignee: OWNER,
+                due_on: "2027-01-06".into(),
+                status: Column::Todo,
+            },
+        ]
+    );
+
+    // Exact-fit page returns next_after = None without requiring an empty trailing call.
+    let exact = task_references(
+        &c,
+        TaskReferenceQuery {
+            after: None,
+            limit: Some(6),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact.items, all);
+    assert_eq!(exact.next_after, None);
+
+    // Serialized page exposes only reference fields, never titles or names.
+    let json = serde_json::to_value(&exact).unwrap();
+    let encoded = json.to_string();
+    for forbidden in [
+        "Secret Title",
+        "Sensitive Project",
+        "Owner",
+        "Mate",
+        "Outsider",
+    ] {
+        assert!(!encoded.contains(forbidden), "leaked {forbidden}");
+    }
+    let item_keys: BTreeSet<&str> = json["items"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        item_keys,
+        BTreeSet::from([
+            "assignee",
+            "company_id",
+            "due_on",
+            "id",
+            "revision",
+            "status"
+        ])
+    );
+
+    // Pure read: no audit entries or events written (no automatic backfill).
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let event_after: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before);
+    assert_eq!(event_after, event_before);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn task_references_rejects_invalid_limits_and_cursors(pool: PgPool) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    let c = ctx(&pool, &OWNER_HASH);
+
+    assert_eq!(
+        task_references(
+            &c,
+            TaskReferenceQuery {
+                after: None,
+                limit: Some(0),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        task_references(
+            &c,
+            TaskReferenceQuery {
+                after: None,
+                limit: Some(MAX_TASK_REFERENCE_LIMIT + 1),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        task_references(
+            &c,
+            TaskReferenceQuery {
+                after: Some(Uuid::nil()),
+                limit: Some(10),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        task_references(
+            &c,
+            TaskReferenceQuery {
+                after: Some(Uuid::now_v7()),
+                limit: Some(10),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+
+    // Exact maximum limit is accepted.
+    assert_eq!(
+        task_references(
+            &c,
+            TaskReferenceQuery {
+                after: None,
+                limit: Some(MAX_TASK_REFERENCE_LIMIT),
+            },
+        )
+        .await
+        .unwrap()
+        .items
+        .len(),
+        0
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn task_references_enforces_all_scope_role_deny_and_plugin_on_every_page(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Crew job", vec![MATE]).await;
+    let t1 = task(&pool, &OWNER_HASH, p, "One", MATE, "2027-01-01").await;
+    let _t2 = task(&pool, &OWNER_HASH, p, "Two", OWNER, "2027-01-02").await;
+
+    // Missing capability, own scope, and team scope are all refused.
+    assert_eq!(
+        task_references(&ctx(&pool, &OUTSIDER_HASH), TaskReferenceQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    view_grant(&pool, MATE, "own").await;
+    assert_eq!(
+        task_references(&ctx(&pool, &MATE_HASH), TaskReferenceQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query(
+        "UPDATE person_grant SET scope='team' WHERE person_id=$1 AND capability='projects.view'",
+    )
+    .bind(MATE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        task_references(&ctx(&pool, &MATE_HASH), TaskReferenceQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Role grant at 'all' works, but role_deny on projects.view revokes it.
+    let role_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO role (id,created_by,name,superadmin) VALUES ($1,$2,'Reconciler',false)",
+    )
+    .bind(role_id)
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope) VALUES ($1,$2,$3,'projects.view','all')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(OWNER)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO person_role (id,created_by,person_id,role_id) VALUES ($1,$2,$3,$4)")
+        .bind(Uuid::now_v7())
+        .bind(OWNER)
+        .bind(OUTSIDER)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        task_references(&ctx(&pool, &OUTSIDER_HASH), TaskReferenceQuery::default())
+            .await
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+
+    sqlx::query(
+        "INSERT INTO role_deny (id,created_by,role_id,capability,source) VALUES ($1,$2,$3,'projects.view','owner_switch')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(OWNER)
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        task_references(&ctx(&pool, &OUTSIDER_HASH), TaskReferenceQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Unknown/expired sessions and inactive/anonymized persons are refused.
+    static UNKNOWN_HASH: [u8; 32] = [0xff; 32];
+    assert_eq!(
+        task_references(&ctx(&pool, &UNKNOWN_HASH), TaskReferenceQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+    static EXPIRED_HASH: [u8; 32] = [0xee; 32];
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()-interval '1 minute')",
+    )
+    .bind(OWNER)
+    .bind(&EXPIRED_HASH[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        task_references(&ctx(&pool, &EXPIRED_HASH), TaskReferenceQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Page 1 succeeds with all scope, then downgrading scope before page 2 fails on page 2.
+    view_grant(&pool, OWNER, "all").await;
+    let page1 = task_references(
+        &ctx(&pool, &OWNER_HASH),
+        TaskReferenceQuery {
+            after: None,
+            limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items[0].id, t1);
+    assert_eq!(page1.next_after, Some(t1));
+
+    sqlx::query(
+        "UPDATE person_grant SET scope='team' WHERE person_id=$1 AND capability='projects.view'",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        task_references(
+            &ctx(&pool, &OWNER_HASH),
+            TaskReferenceQuery {
+                after: page1.next_after,
+                limit: Some(1),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Restore scope and verify disabling the plugin stops page 2 as well.
+    sqlx::query(
+        "UPDATE person_grant SET scope='all' WHERE person_id=$1 AND capability='projects.view'",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='projects'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        task_references(
+            &ctx(&pool, &OWNER_HASH),
+            TaskReferenceQuery {
+                after: page1.next_after,
+                limit: Some(1),
+            },
+        )
+        .await,
+        Err(ActionError::PluginDisabled)
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn task_references_isolates_companies_and_runs_under_app_role(pool: PgPool) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    view_grant(&pool, MATE, "team").await;
+    let p = project(&pool, &OWNER_HASH, "Mine", vec![MATE]).await;
+    let t1 = task(&pool, &OWNER_HASH, p, "Mine one", MATE, "2027-01-01").await;
+    let t2 = task(&pool, &OWNER_HASH, p, "Mine two", OWNER, "2027-01-02").await;
+    let t3 = task(&pool, &OWNER_HASH, p, "Mine three", MATE, "2027-01-03").await;
+    sqlx::query("UPDATE projects_task SET status='done', revision=revision+1 WHERE id=$1")
+        .bind(t2)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    foreign_company(&pool).await;
+    let foreign_task = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_00f1);
+    sqlx::query(
+        "INSERT INTO projects_task (id,created_by,project_id,assignee_id,title,due_on,status)
+         VALUES ($1,$2,$3,$2,'Foreign task','2027-01-01','done')",
+    )
+    .bind(foreign_task)
+    .bind(FOREIGN)
+    .bind(FOREIGN_PROJECT)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run under the deployed least-privilege `app` role via deploy/init-app.sh.
+    let app = as_app(&pool).await;
+    let app_owner = ctx(&app, &OWNER_HASH);
+    let app_mate = ctx(&app, &MATE_HASH);
+
+    assert_eq!(
+        task_references(&app_mate, TaskReferenceQuery::default()).await,
+        Err(ActionError::Denied)
+    );
+
+    let p1 = task_references(
+        &app_owner,
+        TaskReferenceQuery {
+            after: None,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1.items.len(), 2);
+    assert!(p1.next_after.is_some());
+
+    let p2 = task_references(
+        &app_owner,
+        TaskReferenceQuery {
+            after: p1.next_after,
+            limit: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(p2.items.len(), 1);
+    assert_eq!(p2.next_after, None);
+
+    let mut ids: Vec<Uuid> = p1
+        .items
+        .into_iter()
+        .chain(p2.items)
+        .map(|r| {
+            assert_eq!(r.company_id, COMPANY);
+            r.id
+        })
+        .collect();
+    ids.sort();
+    let mut expected = vec![t1, t2, t3];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    // Passing a foreign company's task ID as cursor is refused as NotFound.
+    assert_eq!(
+        task_references(
+            &app_owner,
+            TaskReferenceQuery {
+                after: Some(foreign_task),
+                limit: Some(10),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+}

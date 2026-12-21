@@ -1,11 +1,17 @@
 //! Reads. Every query resolves the caller's scope first and filters in SQL.
 use crate::actions::board::Column;
-use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
+use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, Validate, authorize_read};
 use backbone_core::dates;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const LIMIT: i64 = 200;
+
+/// Default number of task references returned per reconciliation page.
+pub const DEFAULT_TASK_REFERENCE_LIMIT: usize = 100;
+
+/// Maximum number of task references allowed in a single reconciliation page.
+pub const MAX_TASK_REFERENCE_LIMIT: usize = 200;
 
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +173,137 @@ pub async fn calendar(ctx: &Ctx<'_>, month: &str) -> Result<Calendar, ActionErro
         }
     }
     Ok(Calendar { today, days })
+}
+
+/// Keyset-paginated query for current Projects task references (ADR 0031).
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskReferenceQuery {
+    /// Exclusive task ID cursor: returns tasks with `id > after` in ascending ID order.
+    pub after: Option<Uuid>,
+    /// Maximum entries to return (`1..=MAX_TASK_REFERENCE_LIMIT`), defaulting to
+    /// [`DEFAULT_TASK_REFERENCE_LIMIT`].
+    pub limit: Option<usize>,
+}
+
+impl Validate for TaskReferenceQuery {
+    fn validate(&self) -> Result<(), ActionError> {
+        if let Some(after) = self.after {
+            after.validate()?;
+        }
+        if let Some(limit) = self.limit
+            && (limit == 0 || limit > MAX_TASK_REFERENCE_LIMIT)
+        {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// Reference-only snapshot of a current task row for legacy reconciliation (ADR 0031).
+///
+/// Contains no titles or names.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaskReference {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub revision: i64,
+    pub assignee: Uuid,
+    /// `YYYY-MM-DD`
+    pub due_on: String,
+    pub status: Column,
+}
+
+/// One bounded page of current task references and the cursor for the next page.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaskReferencePage {
+    pub items: Vec<TaskReference>,
+    pub next_after: Option<Uuid>,
+}
+
+fn parse_status(status: &str) -> Result<Column, ActionError> {
+    match status {
+        "todo" => Ok(Column::Todo),
+        "doing" => Ok(Column::Doing),
+        "done" => Ok(Column::Done),
+        _ => Err(ActionError::Storage),
+    }
+}
+
+/// Page current task references for the caller's company, ordered by `task.id ASC`.
+///
+/// Requires a live session with `projects.view` and `all` scope, binds the company from
+/// the caller's active non-erased record, and re-checks plugin state, scope, and cursor
+/// visibility on every page. Includes completed tasks and never returns titles or names.
+pub async fn task_references(
+    ctx: &Ctx<'_>,
+    query: TaskReferenceQuery,
+) -> Result<TaskReferencePage, ActionError> {
+    query.validate()?;
+    let limit = query.limit.unwrap_or(DEFAULT_TASK_REFERENCE_LIMIT);
+    let fetch_limit = i64::try_from(limit + 1).map_err(|_| ActionError::Invalid)?;
+
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let company_id = access.company_id(&mut tx).await?;
+
+    if let Some(cursor_id) = query.after {
+        let visible_anchor = sqlx::query_scalar!(
+            r#"SELECT 1 AS "present!"
+               FROM projects_task t
+               JOIN projects_project p ON p.id = t.project_id
+               WHERE t.id = $1 AND p.company_id = $2"#,
+            cursor_id,
+            company_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if visible_anchor.is_none() {
+            return Err(ActionError::NotFound);
+        }
+    }
+
+    let rows = sqlx::query!(
+        r#"SELECT t.id, p.company_id, t.revision, t.assignee_id, t.due_on::text AS "due_on!", t.status
+           FROM projects_task t
+           JOIN projects_project p ON p.id = t.project_id
+           WHERE p.company_id = $1
+             AND ($2::uuid IS NULL OR t.id > $2::uuid)
+           ORDER BY t.id ASC
+           LIMIT $3"#,
+        company_id,
+        query.after,
+        fetch_limit
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let has_more = rows.len() > limit;
+    let items: Vec<TaskReference> = rows
+        .into_iter()
+        .take(limit)
+        .map(|row| {
+            Ok(TaskReference {
+                id: row.id,
+                company_id: row.company_id,
+                revision: row.revision,
+                assignee: row.assignee_id,
+                due_on: row.due_on,
+                status: parse_status(&row.status)?,
+            })
+        })
+        .collect::<Result<Vec<_>, ActionError>>()?;
+    let next_after = if has_more {
+        items.last().map(|item| item.id)
+    } else {
+        None
+    };
+
+    Ok(TaskReferencePage { items, next_after })
 }
 
 #[cfg(test)]
