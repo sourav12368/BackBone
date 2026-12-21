@@ -12,15 +12,15 @@
 //! - Leaves staged objects quarantined and unservable.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
-
+use super::sys::{
+    EntryKind, ObjectIdentity, VerifiedDir, enforce_owner_only_file_mode, entry_matches_held_fd,
+    generate_opaque_key, validate_opaque_key, verify_owner_only_regular_file,
+};
 use super::{DeclaredType, UploadError, UploadKind, UploadValidator, drive_reader};
-
-const STAGING_KEY_BYTES: usize = 32;
 
 /// Server-generated random opaque key for a staged quarantine object.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -29,18 +29,12 @@ pub struct StagingKey(String);
 impl StagingKey {
     /// Generate a fresh 256-bit random opaque key using the OS CSPRNG.
     pub fn generate() -> Self {
-        let mut bytes = [0u8; STAGING_KEY_BYTES];
-        OsRng.fill_bytes(&mut bytes);
-        Self(hex::encode(bytes))
+        Self(generate_opaque_key())
     }
 
     /// Parse a previously generated opaque key, rejecting traversal or non-hex input.
     pub fn parse(raw: &str) -> Result<Self, UploadError> {
-        if raw.len() != STAGING_KEY_BYTES * 2
-            || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(UploadError::InvalidKey);
-        }
+        validate_opaque_key(raw)?;
         Ok(Self(raw.to_owned()))
     }
 
@@ -87,6 +81,7 @@ pub struct StagedUpload {
     pub kind: UploadKind,
     pub byte_count: u64,
     pub state: QuarantineState,
+    pub identity: ObjectIdentity,
 }
 
 impl StagedUpload {
@@ -99,7 +94,7 @@ impl StagedUpload {
 /// Handle to an existing trusted private staging directory.
 #[derive(Clone)]
 pub struct PrivateStagingDir {
-    root: PathBuf,
+    dir: VerifiedDir,
 }
 
 impl fmt::Debug for PrivateStagingDir {
@@ -112,8 +107,13 @@ impl PrivateStagingDir {
     /// Bind to an existing private directory after verifying it is not a
     /// symlink, is a directory, and grants owner-only permissions (`0o700`).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, UploadError> {
-        let root = validate_and_canonicalize_dir(dir.as_ref())?;
-        Ok(Self { root })
+        Ok(Self {
+            dir: VerifiedDir::open(dir.as_ref())?,
+        })
+    }
+
+    pub(super) fn verified_dir(&self) -> &VerifiedDir {
+        &self.dir
     }
 
     /// Start staging a bounded upload incrementally under a fresh random key.
@@ -131,8 +131,8 @@ impl PrivateStagingDir {
         max_bytes: u64,
         declared: DeclaredType<'_>,
     ) -> Result<StagedWriter, UploadError> {
-        validate_existing_dir(&self.root)?;
-        let sink = StagingFileSink::new(self.root.clone(), key);
+        self.dir.verify()?;
+        let sink = StagingFileSink::new(self.dir.clone(), key);
         let validator = UploadValidator::new(sink, max_bytes, declared)?;
         Ok(StagedWriter {
             validator,
@@ -181,13 +181,15 @@ impl PrivateStagingDir {
     ///
     /// Refuses symlinks, directories, or an untrusted staging directory.
     pub fn discard(&self, key: &StagingKey) -> Result<(), UploadError> {
-        validate_existing_dir(&self.root)?;
-        let path = self.root.join(key.as_str());
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        self.dir.verify()?;
+        let entry = self
+            .dir
+            .stat_entry_nofollow(key.as_str())?
+            .ok_or(UploadError::Io(ErrorKind::NotFound))?;
+        if entry.kind != EntryKind::Regular {
             return Err(UploadError::UntrustedDirectory);
         }
-        fs::remove_file(&path)?;
+        self.dir.unlink_entry(key.as_str())?;
         Ok(())
     }
 }
@@ -229,12 +231,13 @@ impl StagedWriter {
         };
         let kind = validated.kind;
         let byte_count = validated.byte_count;
-        let key = validated.writer.commit(byte_count)?;
+        let (key, identity) = validated.writer.commit(byte_count)?;
         Ok(StagedUpload {
             key,
             kind,
             byte_count,
             state: QuarantineState::Quarantined,
+            identity,
         })
     }
 
@@ -246,9 +249,8 @@ impl StagedWriter {
 }
 
 struct StagingFileSink {
-    root: PathBuf,
+    dir: VerifiedDir,
     key: StagingKey,
-    path: PathBuf,
     file: Option<File>,
     created: bool,
     committed: bool,
@@ -256,12 +258,10 @@ struct StagingFileSink {
 }
 
 impl StagingFileSink {
-    fn new(root: PathBuf, key: StagingKey) -> Self {
-        let path = root.join(key.as_str());
+    fn new(dir: VerifiedDir, key: StagingKey) -> Self {
         Self {
-            root,
+            dir,
             key,
-            path,
             file: None,
             created: false,
             committed: false,
@@ -274,19 +274,23 @@ impl StagingFileSink {
     }
 
     fn open_exclusive(&mut self) -> io::Result<()> {
-        if let Err(err) = validate_existing_dir(&self.root) {
-            self.sticky_error = Some(err);
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "untrusted staging directory",
-            ));
-        }
-
-        let file = open_exclusive_owner_only(&self.path)?;
+        let file = match self.dir.open_exclusive_owner_only(self.key.as_str()) {
+            Ok(file) => file,
+            Err(UploadError::Io(kind)) => {
+                return Err(io::Error::new(kind, "exclusive staging create failed"));
+            }
+            Err(err) => {
+                self.sticky_error = Some(err);
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "untrusted staging directory",
+                ));
+            }
+        };
         self.created = true;
         self.file = Some(file);
 
-        if let Err(err) = self.enforce_and_verify_file(None) {
+        if let Err(err) = self.enforce_and_verify_initial() {
             self.sticky_error = Some(err);
             self.cleanup();
             return Err(io::Error::new(
@@ -297,29 +301,45 @@ impl StagingFileSink {
         Ok(())
     }
 
-    fn enforce_and_verify_file(&self, expected_bytes: Option<u64>) -> Result<(), UploadError> {
+    fn enforce_and_verify_initial(&self) -> Result<ObjectIdentity, UploadError> {
         let file = self
             .file
             .as_ref()
             .ok_or(UploadError::Io(ErrorKind::NotFound))?;
-        enforce_owner_only_file(file)?;
-        verify_staged_file(file, &self.path, expected_bytes)
+        if !entry_matches_held_fd(file, &self.dir, self.key.as_str()) {
+            return Err(UploadError::IdentityMismatch);
+        }
+        enforce_owner_only_file_mode(file)?;
+        verify_owner_only_regular_file(file, &self.dir, self.key.as_str(), None)
+    }
+
+    fn verify_committed_file(&self, expected_bytes: u64) -> Result<ObjectIdentity, UploadError> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or(UploadError::Io(ErrorKind::NotFound))?;
+        verify_owner_only_regular_file(file, &self.dir, self.key.as_str(), Some(expected_bytes))
     }
 
     fn cleanup(&mut self) {
-        drop(self.file.take());
+        let file = self.file.take();
         if self.created && !self.committed {
             self.created = false;
-            let _ = fs::remove_file(&self.path);
+            if let Some(ref file) = file
+                && entry_matches_held_fd(file, &self.dir, self.key.as_str())
+            {
+                let _ = self.dir.unlink_entry(self.key.as_str());
+            }
         }
+        drop(file);
     }
 
-    fn commit(mut self, expected_bytes: u64) -> Result<StagingKey, UploadError> {
+    fn commit(mut self, expected_bytes: u64) -> Result<(StagingKey, ObjectIdentity), UploadError> {
         if let Some(err) = self.sticky_error {
             self.cleanup();
             return Err(err);
         }
-        if let Err(err) = validate_existing_dir(&self.root) {
+        if let Err(err) = self.dir.verify() {
             self.cleanup();
             return Err(err);
         }
@@ -331,13 +351,16 @@ impl StagingFileSink {
             self.cleanup();
             return Err(UploadError::Io(err.kind()));
         }
-        if let Err(err) = self.enforce_and_verify_file(Some(expected_bytes)) {
-            self.cleanup();
-            return Err(err);
-        }
+        let identity = match self.verify_committed_file(expected_bytes) {
+            Ok(identity) => identity,
+            Err(err) => {
+                self.cleanup();
+                return Err(err);
+            }
+        };
         self.committed = true;
         drop(self.file.take());
-        Ok(self.key.clone())
+        Ok((self.key.clone(), identity))
     }
 }
 
@@ -364,136 +387,27 @@ impl Drop for StagingFileSink {
     }
 }
 
-fn validate_and_canonicalize_dir(path: &Path) -> Result<PathBuf, UploadError> {
-    if path.as_os_str().is_empty()
-        || !path.is_absolute()
-        || path.components().any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(UploadError::UntrustedDirectory);
-    }
-    validate_existing_dir(path)?;
-    let canonical = fs::canonicalize(path)?;
-    validate_existing_dir(&canonical)?;
-    Ok(canonical)
-}
-
-fn validate_existing_dir(path: &Path) -> Result<(), UploadError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(UploadError::UntrustedDirectory);
-    }
-    verify_owner_only_dir(&meta)
-}
-
-#[cfg(unix)]
-fn verify_owner_only_dir(meta: &fs::Metadata) -> Result<(), UploadError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mode = meta.permissions().mode();
-    // Reject any group/world permissions, missing owner rwx, or setuid/setgid bits.
-    if (mode & 0o077) != 0 || (mode & 0o700) != 0o700 || (mode & 0o6000) != 0 {
-        return Err(UploadError::UntrustedDirectory);
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn verify_owner_only_dir(_meta: &fs::Metadata) -> Result<(), UploadError> {
-    Err(UploadError::UntrustedDirectory)
-}
-
-#[cfg(unix)]
-fn open_exclusive_owner_only(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_exclusive_owner_only(_path: &Path) -> io::Result<File> {
-    Err(io::Error::new(
-        ErrorKind::Unsupported,
-        "owner-only exclusive file creation requires unix",
-    ))
-}
-
-#[cfg(unix)]
-fn enforce_owner_only_file(file: &File) -> Result<(), UploadError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn enforce_owner_only_file(_file: &File) -> Result<(), UploadError> {
-    Err(UploadError::UntrustedDirectory)
-}
-
-#[cfg(unix)]
-fn verify_staged_file(
-    file: &File,
-    path: &Path,
-    expected_bytes: Option<u64>,
-) -> Result<(), UploadError> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let link_meta = fs::symlink_metadata(path)?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-        return Err(UploadError::UntrustedDirectory);
-    }
-
-    let meta = file.metadata()?;
-    if !meta.is_file() || link_meta.dev() != meta.dev() || link_meta.ino() != meta.ino() {
-        return Err(UploadError::UntrustedDirectory);
-    }
-    let mode = meta.permissions().mode();
-    if (mode & 0o7777) != 0o600 {
-        return Err(UploadError::UntrustedDirectory);
-    }
-    if let Some(expected) = expected_bytes
-        && meta.len() != expected
-    {
-        return Err(UploadError::Io(ErrorKind::UnexpectedEof));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn verify_staged_file(
-    _file: &File,
-    _path: &Path,
-    _expected_bytes: Option<u64>,
-) -> Result<(), UploadError> {
-    Err(UploadError::UntrustedDirectory)
-}
-
 #[cfg(test)]
-mod tests {
-    use std::io::Cursor;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+pub(super) mod test_util {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::*;
-    use crate::actions::ActionError;
-    use crate::upload::MAX_UPLOAD_BYTES;
+    use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    struct TempDir {
+    pub(crate) struct TempDir {
         path: PathBuf,
     }
 
     impl TempDir {
-        fn new_private() -> Self {
+        pub(crate) fn new_private() -> Self {
             Self::with_mode(0o700)
         }
 
-        fn with_mode(mode: u32) -> Self {
+        pub(crate) fn with_mode(mode: u32) -> Self {
             let mut nonce = [0u8; 8];
             OsRng.fill_bytes(&mut nonce);
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -509,11 +423,11 @@ mod tests {
             Self { path }
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.path
         }
 
-        fn entries(&self) -> Vec<PathBuf> {
+        pub(crate) fn entries(&self) -> Vec<PathBuf> {
             fs::read_dir(&self.path)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -529,7 +443,7 @@ mod tests {
         }
     }
 
-    fn real_png() -> Vec<u8> {
+    pub(crate) fn real_png() -> Vec<u8> {
         let mut data = Vec::new();
         let mut encoder = png::Encoder::new(&mut data, 2, 2);
         encoder.set_color(png::ColorType::Rgba);
@@ -540,7 +454,7 @@ mod tests {
         data
     }
 
-    fn synthetic_png(total_len: usize) -> Vec<u8> {
+    pub(crate) fn synthetic_png(total_len: usize) -> Vec<u8> {
         let mut out = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         if total_len > out.len() {
             out.resize(total_len, 0xAA);
@@ -548,7 +462,7 @@ mod tests {
         out
     }
 
-    fn synthetic_jpeg(total_len: usize) -> Vec<u8> {
+    pub(crate) fn synthetic_jpeg(total_len: usize) -> Vec<u8> {
         let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0];
         if total_len > out.len() {
             out.resize(total_len, 0xBB);
@@ -556,13 +470,25 @@ mod tests {
         out
     }
 
-    fn synthetic_pdf(total_len: usize) -> Vec<u8> {
+    pub(crate) fn synthetic_pdf(total_len: usize) -> Vec<u8> {
         let mut out = b"%PDF-1.7\n".to_vec();
         if total_len > out.len() {
             out.resize(total_len, b' ');
         }
         out
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Cursor;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::test_util::{TempDir, real_png, synthetic_jpeg, synthetic_pdf, synthetic_png};
+    use super::*;
+    use crate::actions::ActionError;
+    use crate::upload::MAX_UPLOAD_BYTES;
 
     struct RepeatingReader {
         prefix: &'static [u8],
@@ -1079,6 +1005,118 @@ mod tests {
         assert_eq!(
             ActionError::from(UploadError::InvalidKey),
             ActionError::Invalid
+        );
+    }
+
+    #[test]
+    fn cleanup_and_failed_finish_preserve_substituted_entries_without_altering_permissions() {
+        let dir = TempDir::new_private();
+        let staging = PrivateStagingDir::open(dir.path()).unwrap();
+
+        // 1. Substituted regular file before drop is preserved intact with original mode.
+        let drop_key = StagingKey::generate();
+        let drop_path = dir.path().join(drop_key.as_str());
+        {
+            let mut writer = staging
+                .begin_staging_with_key(drop_key.clone(), MAX_UPLOAD_BYTES, DeclaredType::default())
+                .unwrap();
+            writer.push(b"%PDF-1.7\n").unwrap();
+
+            let replacement = dir.path().join("replacement-drop");
+            fs::write(&replacement, b"unrelated-replacement-drop").unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::rename(&replacement, &drop_path).unwrap();
+        }
+        assert_eq!(fs::read(&drop_path).unwrap(), b"unrelated-replacement-drop");
+        assert_eq!(
+            fs::symlink_metadata(&drop_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+        fs::remove_file(&drop_path).unwrap();
+
+        // 2. Substituted symlink before drop is preserved intact.
+        let outside = TempDir::new_private();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, b"keep-me").unwrap();
+        let sym_key = StagingKey::generate();
+        let sym_path = dir.path().join(sym_key.as_str());
+        {
+            let mut writer = staging
+                .begin_staging_with_key(sym_key.clone(), MAX_UPLOAD_BYTES, DeclaredType::default())
+                .unwrap();
+            writer.push(b"%PDF-1.7\n").unwrap();
+
+            fs::remove_file(&sym_path).unwrap();
+            symlink(&victim, &sym_path).unwrap();
+        }
+        assert!(
+            fs::symlink_metadata(&sym_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        fs::remove_file(&sym_path).unwrap();
+
+        // 3. Substituted file before finish() fails with IdentityMismatch and leaves the
+        //    replacement file intact with its permissions untouched.
+        let finish_key = StagingKey::generate();
+        let finish_path = dir.path().join(finish_key.as_str());
+        let mut finish_writer = staging
+            .begin_staging_with_key(
+                finish_key.clone(),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        finish_writer.push(b"%PDF-1.7\n").unwrap();
+
+        let replacement_finish = dir.path().join("replacement-finish");
+        fs::write(&replacement_finish, b"123456789").unwrap();
+        fs::set_permissions(&replacement_finish, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&replacement_finish, &finish_path).unwrap();
+
+        assert_eq!(
+            finish_writer.finish().unwrap_err(),
+            UploadError::IdentityMismatch
+        );
+        assert_eq!(fs::read(&finish_path).unwrap(), b"123456789");
+        assert_eq!(
+            fs::symlink_metadata(&finish_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+        fs::remove_file(&finish_path).unwrap();
+
+        // 4. Substituted file before failed push cleanup (TooLarge) is preserved intact.
+        let push_key = StagingKey::generate();
+        let push_path = dir.path().join(push_key.as_str());
+        let mut push_writer = staging
+            .begin_staging_with_key(push_key.clone(), 10, DeclaredType::default())
+            .unwrap();
+        push_writer.push(b"%PDF-1.7").unwrap();
+
+        let replacement_push = dir.path().join("replacement-push");
+        fs::write(&replacement_push, b"unrelated-push-entry").unwrap();
+        fs::set_permissions(&replacement_push, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&replacement_push, &push_path).unwrap();
+
+        assert_eq!(push_writer.push(b"123"), Err(UploadError::TooLarge));
+        assert_eq!(fs::read(&push_path).unwrap(), b"unrelated-push-entry");
+        assert_eq!(
+            fs::symlink_metadata(&push_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
         );
     }
 }

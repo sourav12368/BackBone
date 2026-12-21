@@ -15,8 +15,12 @@ use std::io::{ErrorKind, Read, Write};
 use crate::actions::ActionError;
 
 mod staging;
+mod storage;
+mod sys;
 
 pub use staging::{PrivateStagingDir, QuarantineState, StagedUpload, StagedWriter, StagingKey};
+pub use storage::{MovedObject, ObjectKey, PrivateObjectDir};
+pub use sys::ObjectIdentity;
 
 /// Hard maximum size for a single uploaded attachment (10 MiB).
 pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
@@ -138,10 +142,31 @@ pub enum UploadError {
     TypeMismatch,
     #[error("upload.untrusted_directory")]
     UntrustedDirectory,
+    #[error("upload.untrusted_object")]
+    UntrustedObject,
+    #[error("upload.identity_mismatch")]
+    IdentityMismatch,
+    #[error("upload.cross_volume")]
+    CrossVolume,
+    #[error("upload.already_exists")]
+    AlreadyExists,
+    #[error("upload.atomic_move_unsupported")]
+    AtomicMoveUnsupported,
+    #[error("upload.indeterminate_move")]
+    IndeterminateMove,
     #[error("upload.invalid_key")]
     InvalidKey,
     #[error("upload.io")]
     Io(ErrorKind),
+}
+
+impl UploadError {
+    /// Returns `true` when an atomic rename succeeded but post-move
+    /// verification or directory sync failed, leaving the destination entry
+    /// untouched and unservable for reconciliation.
+    pub const fn is_indeterminate(self) -> bool {
+        matches!(self, Self::IndeterminateMove)
+    }
 }
 
 impl From<std::io::Error> for UploadError {
@@ -154,7 +179,13 @@ impl From<UploadError> for ActionError {
     fn from(err: UploadError) -> Self {
         match err {
             UploadError::TooLarge => Self::TooLarge,
-            UploadError::Io(_) | UploadError::UntrustedDirectory => Self::Storage,
+            UploadError::Io(_)
+            | UploadError::UntrustedDirectory
+            | UploadError::UntrustedObject
+            | UploadError::CrossVolume
+            | UploadError::AtomicMoveUnsupported
+            | UploadError::IndeterminateMove => Self::Storage,
+            UploadError::AlreadyExists | UploadError::IdentityMismatch => Self::Conflict,
             UploadError::InvalidLimit
             | UploadError::Empty
             | UploadError::UnsupportedType
@@ -905,16 +936,28 @@ mod tests {
             ActionError::from(UploadError::TooLarge),
             ActionError::TooLarge
         );
-        assert_eq!(
-            ActionError::from(UploadError::Io(ErrorKind::Other)),
-            ActionError::Storage
-        );
+        for err in [
+            UploadError::Io(ErrorKind::Other),
+            UploadError::UntrustedDirectory,
+            UploadError::UntrustedObject,
+            UploadError::CrossVolume,
+            UploadError::AtomicMoveUnsupported,
+            UploadError::IndeterminateMove,
+        ] {
+            assert_eq!(ActionError::from(err), ActionError::Storage);
+        }
+        assert!(UploadError::IndeterminateMove.is_indeterminate());
+        assert!(!UploadError::AlreadyExists.is_indeterminate());
+        for err in [UploadError::AlreadyExists, UploadError::IdentityMismatch] {
+            assert_eq!(ActionError::from(err), ActionError::Conflict);
+        }
         for err in [
             UploadError::InvalidLimit,
             UploadError::Empty,
             UploadError::UnsupportedType,
             UploadError::InvalidSignature,
             UploadError::TypeMismatch,
+            UploadError::InvalidKey,
         ] {
             assert_eq!(ActionError::from(err), ActionError::Invalid);
         }
