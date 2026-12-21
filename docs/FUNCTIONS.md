@@ -69,6 +69,12 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `core.event_delivery_claim` | event worker | Atomically quarantines expired final-attempt leases (`attempts >= 8`, code-only `error_code`) and claims a bounded batch of pending or expired-lease deliveries for enabled plugins in the company under a fresh lease token and expiry using `SKIP LOCKED` | audit only |
 | `core.event_delivery_renew` | event worker with current lease | Extends an active pending delivery lease when the company and unexpired lease token match | audit only |
 | `core.event_delivery_release` | event worker with current lease | Releases an active pending delivery lease back to pending when `attempts < 8`, or quarantines exhausted deliveries (`attempts >= 8`) with a code-only `error_code` | audit only |
+| `core.event_delivery_ack` | event worker with current lease | Marks a leased pending delivery `delivered` when company and unexpired lease token match and a matching durable `(company_id, event_id, subscriber)` `event_receipt` exists; refuses missing or mismatched receipts | audit only |
+| `core.event_delivery_defer_disabled` | event worker with current lease | Releases an active leased delivery for a currently disabled plugin back to `pending` while refunding the attempt (`attempts - 1`, minimum `0`) without quarantining even on attempt 8 | audit only |
+| `core.event_delivery_retry` | event worker with current lease | Releases a leased pending delivery with capped exponential backoff and code-only `error_code` when `attempts < 8`, or quarantines it on final attempt (`attempts >= 8`) | audit only |
+| `core.event_delivery_quarantine` | event worker with current lease | Immediately quarantines a leased pending delivery (e.g. poison or unknown payload version) with a code-only `error_code` | audit only |
+| `core.event_receipt_record` | event consumer with current lease | Atomically records an append-only `event_receipt` for `(event_id, subscriber)` bound to an active delivery lease for an enabled registered plugin, or returns the prior receipt on duplicate delivery | audit only |
+| `core.event_delivery_replay` | `admin.settings` (All) | Re-queues one quarantined delivery in the caller's company back to `pending` with attempts reset to zero | audit only |
 
 ## my_work
 
