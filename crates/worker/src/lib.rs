@@ -1,9 +1,11 @@
-//! Deliver password reset messages without exposing SMTP errors to logs.
+//! Deliver password reset messages and consume durable event deliveries without exposing payloads or SMTP errors to logs.
 use backbone_core::{actions::reset, db::PgPool};
 use fluent_bundle::{FluentBundle, FluentResource};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox};
 use std::{io, time::Duration};
 use zeroize::Zeroizing;
+
+pub mod events;
 
 fn invalid() -> io::Error {
     io::Error::other("mail.config")
@@ -67,6 +69,7 @@ async fn send_delivery<T: AsyncTransport + Sync>(
 }
 
 pub fn start(pool: PgPool) -> io::Result<()> {
+    events::start(pool.clone())?;
     let host = std::env::var("SMTP_RELAY").unwrap_or_default();
     let from = std::env::var("SMTP_FROM").unwrap_or_default();
     if host.is_empty() && from.is_empty() {

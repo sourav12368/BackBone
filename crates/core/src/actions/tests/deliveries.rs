@@ -1,12 +1,19 @@
 use super::super::deliveries::{
-    self, ClaimInput, ERROR_ATTEMPTS_EXHAUSTED, ERROR_LEASE_EXPIRED_EXHAUSTED, EventDeliveryClaim,
-    EventDeliveryRelease, EventDeliveryRenew, EventFanOut, FanOutInput, FanOutOutcome,
-    MAX_CLAIM_LIMIT, MAX_DELIVERY_ATTEMPTS, MAX_FAN_OUT_LIMIT, MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS,
-    ReleaseInput, ReleaseOutcome, RenewInput, Subscriber, claim_synthetic,
-    fan_out_checked_against_registry, fan_out_synthetic, registered_subscribers,
-    subscribers_from_registry_for_test,
+    self, AckInput, AckOutcome, BASE_RETRY_BACKOFF_MS, ClaimInput, ERROR_ATTEMPTS_EXHAUSTED,
+    ERROR_LEASE_EXPIRED_EXHAUSTED, ERROR_POISON_EVENT, EventDeliveryAck, EventDeliveryClaim,
+    EventDeliveryQuarantine, EventDeliveryRelease, EventDeliveryRenew, EventDeliveryReplay,
+    EventDeliveryRetry, EventFanOut, EventReceiptRecord, FanOutInput, FanOutOutcome,
+    MAX_CLAIM_LIMIT, MAX_DELIVERY_ATTEMPTS, MAX_FAN_OUT_LIMIT, MAX_LEASE_TTL_MS,
+    MAX_RETRY_BACKOFF_MS, MIN_LEASE_TTL_MS, QuarantineInput, QuarantineOutcome, ReceiptRecordInput,
+    ReceiptState, ReleaseInput, ReleaseOutcome, RenewInput, ReplayInput, ReplayOutcome, RetryInput,
+    RetryOutcome, Subscriber, claim_receipt_in_tx, claim_synthetic,
+    fan_out_checked_against_registry, fan_out_synthetic, registered_subscribers, retry_backoff_ms,
+    save_receipt_in_tx, subscribers_from_registry_for_test,
 };
-use super::super::{ActionError, Authority, Ctx, dispatch, run};
+use super::super::{
+    Access, Action, ActionError, ActionEvent, Authority, AuthorityKind, Ctx, Event, Scope, Tx,
+    Validate, dispatch, run, run_consumer,
+};
 use super::{ACTOR, as_app, counts, fixture};
 use crate::plugin;
 use serde_json::json;
@@ -1301,4 +1308,1068 @@ async fn permission_authority_company_and_deployed_app_grant_refusals_write_noth
             "expected deployed app role to be denied: {forbidden}"
         );
     }
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct TestEffectInput {
+    setting_key: String,
+    subject: Uuid,
+}
+
+impl Validate for TestEffectInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        self.subject.validate()?;
+        if self.setting_key.is_empty() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TestEffectOutput {
+    applied: bool,
+    duplicate: bool,
+    effect_count: i64,
+}
+
+struct TestConsumerEffect;
+
+impl Action for TestConsumerEffect {
+    const NAME: &'static str = "core.test_consumer_effect";
+    const CAPABILITY: &'static str = "system";
+    const AUTHORITY: AuthorityKind = AuthorityKind::EventConsumer;
+    const CHANGES_ACCESS: bool = false;
+    type Input = TestEffectInput;
+    type Output = TestEffectOutput;
+
+    async fn authorize(
+        access: &Access,
+        _: &Self::Input,
+        _: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        if access.consumer().is_none() {
+            return Err(ActionError::Denied);
+        }
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        _: &Access,
+        _: Self::Input,
+        _: &mut Tx<'_>,
+    ) -> Result<(Self::Output, Vec<Event>), ActionError> {
+        unreachable!("TestConsumerEffect uses execute_events")
+    }
+
+    async fn execute_events(
+        access: &Access,
+        input: Self::Input,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Self::Output, Vec<ActionEvent>), ActionError> {
+        let consumer = access.consumer().ok_or(ActionError::Denied)?;
+        if let ReceiptState::Duplicate(prior) = claim_receipt_in_tx(
+            tx,
+            consumer.company_id(),
+            consumer.event_id(),
+            consumer.subscriber(),
+        )
+        .await?
+        {
+            let prior_out: TestEffectOutput = serde_json::from_value(prior.result).unwrap();
+            return Ok((
+                TestEffectOutput {
+                    duplicate: true,
+                    ..prior_out
+                },
+                Vec::new(),
+            ));
+        }
+
+        let current: i64 =
+            sqlx::query_scalar("SELECT count FROM test_consumer_effect WHERE key=$1")
+                .bind(&input.setting_key)
+                .fetch_optional(&mut **tx)
+                .await?
+                .unwrap_or(0);
+        let next = current + 1;
+        sqlx::query(
+            "INSERT INTO test_consumer_effect (key, count)
+             VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET count=EXCLUDED.count",
+        )
+        .bind(&input.setting_key)
+        .bind(next)
+        .execute(&mut **tx)
+        .await?;
+
+        let output = TestEffectOutput {
+            applied: true,
+            duplicate: false,
+            effect_count: next,
+        };
+        save_receipt_in_tx(
+            tx,
+            access.actor,
+            consumer.company_id(),
+            consumer.event_id(),
+            consumer.subscriber(),
+            Some(consumer.delivery_id()),
+            Self::NAME,
+            input.subject,
+            &serde_json::to_value(&output).unwrap(),
+        )
+        .await?;
+
+        Ok((
+            output,
+            vec![ActionEvent::empty("consumer.effect_applied", input.subject)],
+        ))
+    }
+
+    fn audit_subject(_access: &Access, input: &Self::Input) -> Option<Uuid> {
+        Some(input.subject)
+    }
+}
+
+#[test]
+fn retry_backoff_schedule_is_exponential_and_capped() {
+    assert_eq!(retry_backoff_ms(0), BASE_RETRY_BACKOFF_MS);
+    assert_eq!(retry_backoff_ms(1), BASE_RETRY_BACKOFF_MS);
+    assert_eq!(retry_backoff_ms(2), BASE_RETRY_BACKOFF_MS * 2);
+    assert_eq!(retry_backoff_ms(3), BASE_RETRY_BACKOFF_MS * 4);
+    assert_eq!(retry_backoff_ms(8), BASE_RETRY_BACKOFF_MS * 128);
+    assert_eq!(retry_backoff_ms(9), BASE_RETRY_BACKOFF_MS * 256);
+    assert_eq!(retry_backoff_ms(10), MAX_RETRY_BACKOFF_MS);
+    assert_eq!(retry_backoff_ms(30), MAX_RETRY_BACKOFF_MS);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn ack_retry_backoff_quarantine_and_lease_enforcement(pool: PgPool) {
+    fixture(&pool).await;
+    seed_foreign_company(&pool).await;
+    let company = company_id(&pool).await;
+
+    let ev_ack = insert_event(
+        &pool,
+        ACTOR,
+        "task.updated",
+        Uuid::now_v7(),
+        json!({"version": 1, "company_id": company, "revision": 1}),
+    )
+    .await;
+    let ev_retry = insert_event(
+        &pool,
+        ACTOR,
+        "task.updated",
+        Uuid::now_v7(),
+        json!({"version": 1, "company_id": company, "revision": 2}),
+    )
+    .await;
+    let ev_poison = insert_event(
+        &pool,
+        ACTOR,
+        "task.updated",
+        Uuid::now_v7(),
+        json!({"version": 1, "company_id": company, "revision": 3}),
+    )
+    .await;
+
+    let app = as_app(&pool).await;
+    fan_out_synthetic(
+        &app,
+        company,
+        vec![Subscriber::synthetic("core_proj", "core", ["task.updated"]).unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Claim ev_ack with a short lease and prove expired lease cannot ack, retry, or quarantine.
+    let batch = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(3),
+            lease_ttl_ms: Some(25),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.len(), 3);
+    let ack_d = batch.iter().find(|d| d.event_id == ev_ack).unwrap();
+    let retry_d = batch.iter().find(|d| d.event_id == ev_retry).unwrap();
+    let poison_d = batch.iter().find(|d| d.event_id == ev_poison).unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let before_expired = counts(&pool).await;
+    assert_eq!(
+        deliveries::ack(
+            &app,
+            AckInput {
+                company_id: company,
+                delivery_id: ack_d.id,
+                lease_token: ack_d.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        deliveries::retry(
+            &app,
+            RetryInput {
+                company_id: company,
+                delivery_id: retry_d.id,
+                lease_token: retry_d.lease_token,
+                error_code: "delivery.transient_failure".into(),
+                backoff_ms: None,
+            },
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        deliveries::quarantine(
+            &app,
+            QuarantineInput {
+                company_id: company,
+                delivery_id: poison_d.id,
+                lease_token: poison_d.lease_token,
+                error_code: ERROR_POISON_EVENT.into(),
+            },
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(counts(&pool).await, before_expired);
+
+    // Reclaim with active leases.
+    let reclaimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(3),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reclaimed.len(), 3);
+    let ack_d = reclaimed.iter().find(|d| d.event_id == ev_ack).unwrap();
+    let retry_d = reclaimed.iter().find(|d| d.event_id == ev_retry).unwrap();
+    let poison_d = reclaimed.iter().find(|d| d.event_id == ev_poison).unwrap();
+
+    // Non-code error text (personal data) is refused without changes or audits.
+    let before_bad = counts(&pool).await;
+    assert_eq!(
+        deliveries::retry(
+            &app,
+            RetryInput {
+                company_id: company,
+                delivery_id: retry_d.id,
+                lease_token: retry_d.lease_token,
+                error_code: "Alice <alice@example.invalid>".into(),
+                backoff_ms: None,
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        deliveries::quarantine(
+            &app,
+            QuarantineInput {
+                company_id: company,
+                delivery_id: poison_d.id,
+                lease_token: poison_d.lease_token,
+                error_code: "bad payload with spaces".into(),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        deliveries::retry(
+            &app,
+            RetryInput {
+                company_id: company,
+                delivery_id: retry_d.id,
+                lease_token: retry_d.lease_token,
+                error_code: "delivery.transient_failure".into(),
+                backoff_ms: Some(MAX_RETRY_BACKOFF_MS + 1),
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    // Foreign company refused.
+    assert_eq!(
+        deliveries::ack(
+            &app,
+            AckInput {
+                company_id: FOREIGN_COMPANY,
+                delivery_id: ack_d.id,
+                lease_token: ack_d.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before_bad);
+
+    // Ack succeeds, clears lease, sets delivered_at.
+    assert_eq!(
+        deliveries::ack(
+            &app,
+            AckInput {
+                company_id: company,
+                delivery_id: ack_d.id,
+                lease_token: ack_d.lease_token,
+            },
+        )
+        .await
+        .unwrap(),
+        AckOutcome {
+            delivery_id: ack_d.id,
+            company_id: company,
+            delivered: true,
+        }
+    );
+    let ack_row: (String, Option<Uuid>, Option<String>, bool) = sqlx::query_as(
+        "SELECT status, lease_token, error_code, delivered_at IS NOT NULL FROM event_delivery WHERE id=$1",
+    )
+    .bind(ack_d.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ack_row, ("delivered".into(), None, None, true));
+
+    // Poison quarantine succeeds immediately before attempt 8.
+    assert_eq!(
+        deliveries::quarantine(
+            &app,
+            QuarantineInput {
+                company_id: company,
+                delivery_id: poison_d.id,
+                lease_token: poison_d.lease_token,
+                error_code: ERROR_POISON_EVENT.into(),
+            },
+        )
+        .await
+        .unwrap(),
+        QuarantineOutcome {
+            delivery_id: poison_d.id,
+            company_id: company,
+            quarantined: true,
+        }
+    );
+    let poison_row: (String, i16, Option<String>, bool) = sqlx::query_as(
+        "SELECT status, attempts, error_code, quarantined_at IS NOT NULL FROM event_delivery WHERE id=$1",
+    )
+    .bind(poison_d.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        poison_row,
+        (
+            "quarantined".into(),
+            2,
+            Some(ERROR_POISON_EVENT.into()),
+            true
+        )
+    );
+
+    // Retry schedules capped backoff while attempts < 8, and quarantines on attempt 8.
+    let retry_out = deliveries::retry(
+        &app,
+        RetryInput {
+            company_id: company,
+            delivery_id: retry_d.id,
+            lease_token: retry_d.lease_token,
+            error_code: "delivery.upstream_timeout".into(),
+            backoff_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        retry_out,
+        RetryOutcome {
+            delivery_id: retry_d.id,
+            company_id: company,
+            attempts: 2,
+            quarantined: false,
+            backoff_ms: retry_backoff_ms(2),
+        }
+    );
+    let retry_state: (String, Option<Uuid>, Option<String>, bool) = sqlx::query_as(
+        "SELECT status, lease_token, error_code, next_attempt_at > clock_timestamp()
+         FROM event_delivery WHERE id=$1",
+    )
+    .bind(retry_d.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retry_state,
+        (
+            "pending".into(),
+            None,
+            Some("delivery.upstream_timeout".into()),
+            true,
+        )
+    );
+
+    // Backoff prevents immediate claim until next_attempt_at arrives.
+    assert!(
+        deliveries::claim(
+            &app,
+            ClaimInput {
+                company_id: company,
+                subscribers: None,
+                limit: None,
+                lease_ttl_ms: None,
+            },
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // Advance retries to attempt 8 -> retry quarantines automatically.
+    sqlx::query(
+        "UPDATE event_delivery SET attempts=$2, next_attempt_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(retry_d.id)
+    .bind(MAX_DELIVERY_ATTEMPTS - 1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let final_claim = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(1),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(final_claim.len(), 1);
+    assert_eq!(final_claim[0].attempts, MAX_DELIVERY_ATTEMPTS);
+
+    let final_retry = deliveries::retry(
+        &app,
+        RetryInput {
+            company_id: company,
+            delivery_id: final_claim[0].id,
+            lease_token: final_claim[0].lease_token,
+            error_code: "delivery.upstream_timeout".into(),
+            backoff_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        final_retry,
+        RetryOutcome {
+            delivery_id: retry_d.id,
+            company_id: company,
+            attempts: MAX_DELIVERY_ATTEMPTS,
+            quarantined: true,
+            backoff_ms: 0,
+        }
+    );
+
+    // Each successful action recorded one audit entry.
+    let audit_actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_entry ORDER BY at, id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        audit_actions,
+        vec![
+            "core.event_fan_out",
+            "core.event_delivery_claim",
+            "core.event_delivery_claim",
+            "core.event_delivery_ack",
+            "core.event_delivery_quarantine",
+            "core.event_delivery_retry",
+            "core.event_delivery_claim",
+            "core.event_delivery_retry",
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn crash_after_effect_duplicate_receipt_two_consumers_and_consumer_authority(pool: PgPool) {
+    fixture(&pool).await;
+    seed_foreign_company(&pool).await;
+    let company = company_id(&pool).await;
+
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE test_consumer_effect (key text PRIMARY KEY, count bigint NOT NULL);
+         GRANT SELECT, INSERT, UPDATE ON test_consumer_effect TO app;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let subject_1 = Uuid::now_v7();
+    let _ev_1 = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        subject_1,
+        json!({}),
+    )
+    .await;
+
+    let app = as_app(&pool).await;
+    let session_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    // Fan out with two independent subscribers (`leads` real plugin + `core_obs` synthetic observer).
+    fan_out_synthetic(
+        &app,
+        company,
+        vec![
+            Subscriber::synthetic("leads", "leads", ["whatsapp.message_received"]).unwrap(),
+            Subscriber::synthetic("core_obs", "core", ["whatsapp.message_received"]).unwrap(),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let claimed = claim_synthetic(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(2),
+            lease_ttl_ms: Some(25),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.len(), 2);
+    let leads_d = claimed
+        .iter()
+        .find(|d| d.subscriber == "leads")
+        .unwrap()
+        .clone();
+    let obs_d = claimed
+        .iter()
+        .find(|d| d.subscriber == "core_obs")
+        .unwrap()
+        .clone();
+
+    // 1. Narrow authority isolation:
+    // Session (even superadmin) cannot call EventConsumer or EventWorker actions.
+    sqlx::raw_sql("UPDATE role SET superadmin=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<EventReceiptRecord>(
+            &session_ctx,
+            ReceiptRecordInput {
+                action: "leads.handle_whatsapp".into(),
+                subject: subject_1,
+                result: json!({}),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<EventDeliveryAck>(
+            &session_ctx,
+            AckInput {
+                company_id: company,
+                delivery_id: leads_d.id,
+                lease_token: leads_d.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<EventDeliveryRetry>(
+            &session_ctx,
+            RetryInput {
+                company_id: company,
+                delivery_id: leads_d.id,
+                lease_token: leads_d.lease_token,
+                error_code: "delivery.transient_failure".into(),
+                backoff_ms: None,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<EventDeliveryQuarantine>(
+            &session_ctx,
+            QuarantineInput {
+                company_id: company,
+                delivery_id: leads_d.id,
+                lease_token: leads_d.lease_token,
+                error_code: ERROR_POISON_EVENT.into(),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    // Consumer authority cannot invoke Session or EventWorker actions.
+    assert_eq!(
+        run_consumer::<EventDeliveryReplay>(
+            &app,
+            &leads_d.lease(),
+            ReplayInput {
+                delivery_id: leads_d.id,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run_consumer::<EventDeliveryAck>(
+            &app,
+            &leads_d.lease(),
+            AckInput {
+                company_id: company,
+                delivery_id: leads_d.id,
+                lease_token: leads_d.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    // EventWorker cannot invoke EventConsumer actions.
+    assert_eq!(
+        dispatch::<EventReceiptRecord>(
+            &app,
+            Authority::EventWorker,
+            ReceiptRecordInput {
+                action: "leads.handle_whatsapp".into(),
+                subject: subject_1,
+                result: json!({}),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    // Action belonging to another plugin (`my_work.x`) is refused on `leads` lease.
+    assert_eq!(
+        deliveries::record_receipt(
+            &app,
+            &leads_d.lease(),
+            ReceiptRecordInput {
+                action: "my_work.tamper".into(),
+                subject: subject_1,
+                result: json!({}),
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // 2. Crash after effect before ack:
+    // Consumer `core_obs` commits its domain effect + receipt + event + audit, then "crashes"
+    // before calling `ack`.
+    let first_effect = run_consumer::<TestConsumerEffect>(
+        &app,
+        &obs_d.lease(),
+        TestEffectInput {
+            setting_key: "test.consumer_counter".into(),
+            subject: subject_1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first_effect,
+        TestEffectOutput {
+            applied: true,
+            duplicate: false,
+            effect_count: 1,
+        }
+    );
+
+    // Also consumer `leads` records its own independent receipt for the same event_id.
+    let leads_receipt = deliveries::record_receipt(
+        &app,
+        &leads_d.lease(),
+        ReceiptRecordInput {
+            action: "leads.handle_whatsapp".into(),
+            subject: subject_1,
+            result: json!({"accepted": true}),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!leads_receipt.duplicate);
+    deliveries::ack(
+        &app,
+        AckInput {
+            company_id: company,
+            delivery_id: leads_d.id,
+            lease_token: leads_d.lease_token,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Wait for `core_obs` lease to expire (simulating worker crash before ack).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Stale lease is refused by `run_consumer`.
+    assert_eq!(
+        run_consumer::<TestConsumerEffect>(
+            &app,
+            &obs_d.lease(),
+            TestEffectInput {
+                setting_key: "test.consumer_counter".into(),
+                subject: subject_1,
+            },
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+
+    // Forged foreign-company lease is refused.
+    let mut forged = obs_d.clone();
+    forged.company_id = FOREIGN_COMPANY;
+    assert_eq!(
+        run_consumer::<TestConsumerEffect>(
+            &app,
+            &forged.lease(),
+            TestEffectInput {
+                setting_key: "test.consumer_counter".into(),
+                subject: subject_1,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // New worker reclaims `core_obs` delivery under a fresh lease token.
+    let reclaimed = claim_synthetic(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["core_obs".into()]),
+            limit: Some(1),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reclaimed.len(), 1);
+    assert_ne!(reclaimed[0].lease_token, obs_d.lease_token);
+    assert_eq!(reclaimed[0].attempts, 2);
+
+    // Re-running effect action returns prior result without incrementing effect_count or adding events!
+    let events_before_replay_effect: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let second_effect = run_consumer::<TestConsumerEffect>(
+        &app,
+        &reclaimed[0].lease(),
+        TestEffectInput {
+            setting_key: "test.consumer_counter".into(),
+            subject: subject_1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second_effect,
+        TestEffectOutput {
+            applied: true,
+            duplicate: true,
+            effect_count: 1,
+        }
+    );
+    let events_after_replay_effect: i64 = sqlx::query_scalar("SELECT count(*) FROM event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events_after_replay_effect, events_before_replay_effect);
+
+    let stored_count: i64 = sqlx::query_scalar(
+        "SELECT count FROM test_consumer_effect WHERE key='test.consumer_counter'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_count, 1);
+
+    // Acknowledge with the new lease token completes delivery.
+    deliveries::ack(
+        &app,
+        AckInput {
+            company_id: company,
+            delivery_id: reclaimed[0].id,
+            lease_token: reclaimed[0].lease_token,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Disabled plugin check at consumer dispatch time.
+    let ev_2 = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        Uuid::now_v7(),
+        json!({}),
+    )
+    .await;
+    fan_out_synthetic(
+        &app,
+        company,
+        vec![Subscriber::synthetic("leads", "leads", ["whatsapp.message_received"]).unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    let claimed_2 = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(1),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed_2.len(), 1);
+    assert_eq!(claimed_2[0].event_id, ev_2);
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        deliveries::record_receipt(
+            &app,
+            &claimed_2[0].lease(),
+            ReceiptRecordInput {
+                action: "leads.handle_whatsapp".into(),
+                subject: ev_2,
+                result: json!({}),
+            },
+        )
+        .await,
+        Err(ActionError::PluginDisabled)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn authorised_replay_checks_permission_scope_company_and_status(pool: PgPool) {
+    fixture(&pool).await;
+    seed_foreign_company(&pool).await;
+    let company = company_id(&pool).await;
+
+    // Set up session for TARGET (actor 2) and FOREIGN_PERSON (actor 3 = token 03..).
+    sqlx::raw_sql(
+        "INSERT INTO role (id,created_by,name) VALUES
+            ('00000000-0000-7000-8000-000000003001','00000000-0000-0000-0000-000000000001','TeamAdmin'),
+            ('00000000-0000-7000-8000-000000003002','00000000-0000-0000-0000-000000000001','AllAdmin'),
+            ('00000000-0000-7000-8000-000000003003','00000000-0000-7000-8000-000000002002','ForeignAllAdmin');
+         INSERT INTO role_grant (id,created_by,role_id,capability,scope) VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','00000000-0000-7000-8000-000000003001','admin.settings','team'),
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','00000000-0000-7000-8000-000000003002','admin.settings','all'),
+            (gen_random_uuid(),'00000000-0000-7000-8000-000000002002','00000000-0000-7000-8000-000000003003','admin.settings','all');
+         INSERT INTO person_role (id,created_by,person_id,role_id) VALUES
+            (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002','00000000-0000-7000-8000-000000003001'),
+            (gen_random_uuid(),'00000000-0000-7000-8000-000000002002','00000000-0000-7000-8000-000000002002','00000000-0000-7000-8000-000000003003');
+         INSERT INTO session (id,created_by,person_id,token_hash,expires_at) VALUES
+            (gen_random_uuid(),'00000000-0000-7000-8000-000000002002','00000000-0000-7000-8000-000000002002',decode(repeat('04',32),'hex'),now()+interval '1 hour');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ev_q = insert_event(&pool, ACTOR, "task.updated", Uuid::now_v7(), json!({})).await;
+    let ev_p = insert_event(&pool, ACTOR, "task.updated", Uuid::now_v7(), json!({})).await;
+
+    let app = as_app(&pool).await;
+    fan_out_synthetic(
+        &app,
+        company,
+        vec![Subscriber::synthetic("core_proj", "core", ["task.updated"]).unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    let claimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(2),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    let q_id = claimed.iter().find(|d| d.event_id == ev_q).unwrap().id;
+    let q_tok = claimed
+        .iter()
+        .find(|d| d.event_id == ev_q)
+        .unwrap()
+        .lease_token;
+    let p_id = claimed.iter().find(|d| d.event_id == ev_p).unwrap().id;
+
+    deliveries::quarantine(
+        &app,
+        QuarantineInput {
+            company_id: company,
+            delivery_id: q_id,
+            lease_token: q_tok,
+            error_code: ERROR_POISON_EVENT.into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let no_grant_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let team_ctx = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let foreign_ctx = Ctx {
+        pool: &app,
+        session_hash: &[4; 32],
+    };
+
+    let before_refusals = counts(&pool).await;
+    // 1. Missing capability refused.
+    assert_eq!(
+        deliveries::replay(&no_grant_ctx, ReplayInput { delivery_id: q_id }).await,
+        Err(ActionError::Denied)
+    );
+    // 2. Non-All scope (`team`) refused.
+    assert_eq!(
+        deliveries::replay(&team_ctx, ReplayInput { delivery_id: q_id }).await,
+        Err(ActionError::Denied)
+    );
+    // 3. Foreign company All-scope admin refused.
+    assert_eq!(
+        deliveries::replay(&foreign_ctx, ReplayInput { delivery_id: q_id }).await,
+        Err(ActionError::Denied)
+    );
+    // 4. Grant ACTOR `admin.settings` All, test invalid / missing / non-quarantined refusals.
+    sqlx::raw_sql(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000001','00000000-0000-7000-8000-000000003002')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        deliveries::replay(
+            &no_grant_ctx,
+            ReplayInput {
+                delivery_id: Uuid::nil()
+            },
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        deliveries::replay(
+            &no_grant_ctx,
+            ReplayInput {
+                delivery_id: Uuid::now_v7()
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        deliveries::replay(&no_grant_ctx, ReplayInput { delivery_id: p_id }).await,
+        Err(ActionError::Conflict)
+    );
+
+    let q_still: (String, Option<String>) =
+        sqlx::query_as("SELECT status, error_code FROM event_delivery WHERE id=$1")
+            .bind(q_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        q_still,
+        ("quarantined".into(), Some(ERROR_POISON_EVENT.into()))
+    );
+    assert_eq!(counts(&pool).await, before_refusals);
+
+    // 5. Authorised All-scope company admin replays the quarantined delivery.
+    let replayed = deliveries::replay(&no_grant_ctx, ReplayInput { delivery_id: q_id })
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed,
+        ReplayOutcome {
+            delivery_id: q_id,
+            company_id: company,
+            status: "pending".into(),
+        }
+    );
+    let q_after: (String, i16, Option<String>, bool, bool) = sqlx::query_as(
+        "SELECT status, attempts, error_code, quarantined_at IS NULL, lease_token IS NULL
+         FROM event_delivery WHERE id=$1",
+    )
+    .bind(q_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(q_after, ("pending".into(), 0, None, true, true));
+
+    // Replaying an already-pending delivery is refused as Conflict.
+    assert_eq!(
+        deliveries::replay(&no_grant_ctx, ReplayInput { delivery_id: q_id }).await,
+        Err(ActionError::Conflict)
+    );
+
+    // Exactly one person audit entry for the replay, and zero extra events.
+    let replay_audits: Vec<(String, String, Option<Uuid>, Uuid)> = sqlx::query_as(
+        "SELECT action, actor_kind, actor, subject FROM audit_entry WHERE action='core.event_delivery_replay'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_audits,
+        vec![(
+            "core.event_delivery_replay".into(),
+            "person".into(),
+            Some(ACTOR),
+            q_id,
+        )]
+    );
+    assert_eq!(counts(&pool).await.2, before_refusals.2);
 }
