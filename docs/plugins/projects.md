@@ -73,3 +73,10 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Requires a live authorised session with `projects.view` (`own`, `team`, or `all` scope; `role_deny` overrides and inactive or erased callers are denied). Re-checks plugin state, active company binding, and visibility in SQL using `list_tasks` semantics.
 - Takes `task_ids` (`0..=200` non-nil UUIDs; exceeding `200` or passing a nil UUID is refused as invalid).
 - Silently omits tasks that are missing, belong to another company, or fall outside the caller's current scope (no hidden ID oracle). Returns only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status` (including `done` tasks), ordered by `projects_task.id ASC`, never titles or names.
+
+## `projects::attachments` (`authorize_task_upload`, `authorize_task_download`, `authorize_task_unlink`)
+
+- Pure read-only authorization checks (no file storage, routes, metadata, events, or audit entries) executed inside the caller's transaction before upload byte intake/publish, download, and unlink (ADR 0034).
+- Requires a live authorised session, active non-erased caller bound to a live company, enabled `projects` plugin (`ActionError::PluginDisabled` when missing or disabled), and scoped capability (`projects.view` for download, `projects.edit` for upload and unlink; `role_deny` overrides are denied).
+- Re-checks current project membership and scope on the task (`own` requires `projects_member`; `team` adds shared active team coverage of the project owner and, for download, task assignee; `all` covers tasks in the caller's company) under `FOR SHARE` on the company-scoped task and project rows.
+- Returns `ActionError::NotFound` uniformly for absent, cross-company, and inaccessible tasks (including after membership or team revocation), and `ActionError::Invalid` for nil task IDs.
