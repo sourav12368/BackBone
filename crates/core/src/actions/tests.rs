@@ -6,6 +6,7 @@ mod company_dates;
 mod deliveries;
 mod dpia_register;
 mod events;
+mod managed_staff;
 
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
