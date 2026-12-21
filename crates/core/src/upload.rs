@@ -15,8 +15,12 @@ use std::io::{ErrorKind, Read, Write};
 use crate::actions::ActionError;
 
 mod staging;
+mod storage;
+mod sys;
 
 pub use staging::{PrivateStagingDir, QuarantineState, StagedUpload, StagedWriter, StagingKey};
+pub use storage::{MovedObject, ObjectKey, PrivateObjectDir};
+pub use sys::ObjectIdentity;
 
 /// Hard maximum size for a single uploaded attachment (10 MiB).
 pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
@@ -138,6 +142,14 @@ pub enum UploadError {
     TypeMismatch,
     #[error("upload.untrusted_directory")]
     UntrustedDirectory,
+    #[error("upload.untrusted_object")]
+    UntrustedObject,
+    #[error("upload.identity_mismatch")]
+    IdentityMismatch,
+    #[error("upload.cross_volume")]
+    CrossVolume,
+    #[error("upload.already_exists")]
+    AlreadyExists,
     #[error("upload.invalid_key")]
     InvalidKey,
     #[error("upload.io")]
@@ -154,7 +166,11 @@ impl From<UploadError> for ActionError {
     fn from(err: UploadError) -> Self {
         match err {
             UploadError::TooLarge => Self::TooLarge,
-            UploadError::Io(_) | UploadError::UntrustedDirectory => Self::Storage,
+            UploadError::Io(_)
+            | UploadError::UntrustedDirectory
+            | UploadError::UntrustedObject
+            | UploadError::CrossVolume => Self::Storage,
+            UploadError::AlreadyExists | UploadError::IdentityMismatch => Self::Conflict,
             UploadError::InvalidLimit
             | UploadError::Empty
             | UploadError::UnsupportedType
@@ -905,16 +921,24 @@ mod tests {
             ActionError::from(UploadError::TooLarge),
             ActionError::TooLarge
         );
-        assert_eq!(
-            ActionError::from(UploadError::Io(ErrorKind::Other)),
-            ActionError::Storage
-        );
+        for err in [
+            UploadError::Io(ErrorKind::Other),
+            UploadError::UntrustedDirectory,
+            UploadError::UntrustedObject,
+            UploadError::CrossVolume,
+        ] {
+            assert_eq!(ActionError::from(err), ActionError::Storage);
+        }
+        for err in [UploadError::AlreadyExists, UploadError::IdentityMismatch] {
+            assert_eq!(ActionError::from(err), ActionError::Conflict);
+        }
         for err in [
             UploadError::InvalidLimit,
             UploadError::Empty,
             UploadError::UnsupportedType,
             UploadError::InvalidSignature,
             UploadError::TypeMismatch,
+            UploadError::InvalidKey,
         ] {
             assert_eq!(ActionError::from(err), ActionError::Invalid);
         }
