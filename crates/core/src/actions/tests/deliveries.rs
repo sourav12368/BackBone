@@ -1,6 +1,7 @@
 use super::super::deliveries::{
-    self, AckInput, AckOutcome, BASE_RETRY_BACKOFF_MS, ClaimInput, ERROR_ATTEMPTS_EXHAUSTED,
-    ERROR_LEASE_EXPIRED_EXHAUSTED, ERROR_POISON_EVENT, EventDeliveryAck, EventDeliveryClaim,
+    self, AckInput, AckOutcome, BASE_RETRY_BACKOFF_MS, ClaimInput, DeferDisabledInput,
+    DeferDisabledOutcome, ERROR_ATTEMPTS_EXHAUSTED, ERROR_LEASE_EXPIRED_EXHAUSTED,
+    ERROR_POISON_EVENT, EventDeliveryAck, EventDeliveryClaim, EventDeliveryDeferDisabled,
     EventDeliveryQuarantine, EventDeliveryRelease, EventDeliveryRenew, EventDeliveryReplay,
     EventDeliveryRetry, EventFanOut, EventReceiptRecord, FanOutInput, FanOutOutcome,
     MAX_CLAIM_LIMIT, MAX_DELIVERY_ATTEMPTS, MAX_FAN_OUT_LIMIT, MAX_LEASE_TTL_MS,
@@ -1620,7 +1621,33 @@ async fn ack_retry_backoff_quarantine_and_lease_enforcement(pool: PgPool) {
     );
     assert_eq!(counts(&pool).await, before_bad);
 
-    // Ack succeeds, clears lease, sets delivered_at.
+    // Ack without a receipt is refused without changing delivery state or audits.
+    assert_eq!(
+        deliveries::ack(
+            &app,
+            AckInput {
+                company_id: company,
+                delivery_id: ack_d.id,
+                lease_token: ack_d.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before_bad);
+
+    // Record durable receipt first, then ack succeeds, clears lease, sets delivered_at.
+    deliveries::record_receipt(
+        &app,
+        &ack_d.lease(),
+        ReceiptRecordInput {
+            action: "core.ack_fixture".into(),
+            subject: ev_ack,
+            result: json!({}),
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         deliveries::ack(
             &app,
@@ -1798,6 +1825,7 @@ async fn ack_retry_backoff_quarantine_and_lease_enforcement(pool: PgPool) {
             "core.event_fan_out",
             "core.event_delivery_claim",
             "core.event_delivery_claim",
+            "core.event_receipt_record",
             "core.event_delivery_ack",
             "core.event_delivery_quarantine",
             "core.event_delivery_retry",
@@ -2372,4 +2400,344 @@ async fn authorised_replay_checks_permission_scope_company_and_status(pool: PgPo
         )]
     );
     assert_eq!(counts(&pool).await.2, before_refusals.2);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn ack_requires_matching_company_event_subscriber_receipt_and_preserves_duplicate_recovery(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    seed_foreign_company(&pool).await;
+    let company = company_id(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ev_1 = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        Uuid::now_v7(),
+        json!({}),
+    )
+    .await;
+    let ev_2 = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        Uuid::now_v7(),
+        json!({}),
+    )
+    .await;
+
+    let app = as_app(&pool).await;
+    fan_out_synthetic(
+        &app,
+        company,
+        vec![
+            Subscriber::synthetic("leads", "leads", ["whatsapp.message_received"]).unwrap(),
+            Subscriber::synthetic("core_obs", "core", ["whatsapp.message_received"]).unwrap(),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let claimed = claim_synthetic(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: None,
+            limit: Some(4),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    let leads_ev1 = claimed
+        .iter()
+        .find(|d| d.event_id == ev_1 && d.subscriber == "leads")
+        .unwrap()
+        .clone();
+    let obs_ev1 = claimed
+        .iter()
+        .find(|d| d.event_id == ev_1 && d.subscriber == "core_obs")
+        .unwrap()
+        .clone();
+    let leads_ev2 = claimed
+        .iter()
+        .find(|d| d.event_id == ev_2 && d.subscriber == "leads")
+        .unwrap()
+        .clone();
+
+    // 1. Missing receipt: ack is refused without marking delivered or writing events/audits.
+    let before_missing = counts(&pool).await;
+    assert_eq!(
+        deliveries::ack(
+            &app,
+            AckInput {
+                company_id: company,
+                delivery_id: leads_ev1.id,
+                lease_token: leads_ev1.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    let status_after_missing: String =
+        sqlx::query_scalar("SELECT status FROM event_delivery WHERE id=$1")
+            .bind(leads_ev1.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status_after_missing, "pending");
+    assert_eq!(counts(&pool).await, before_missing);
+
+    // 2. Mismatched subscriber on same event, or mismatched event on same subscriber: refused.
+    deliveries::record_receipt(
+        &app,
+        &obs_ev1.lease(),
+        ReceiptRecordInput {
+            action: "core.observe".into(),
+            subject: ev_1,
+            result: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    deliveries::record_receipt(
+        &app,
+        &leads_ev2.lease(),
+        ReceiptRecordInput {
+            action: "leads.ingest_whatsapp".into(),
+            subject: ev_2,
+            result: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+
+    let before_mismatch = counts(&pool).await;
+    assert_eq!(
+        deliveries::ack(
+            &app,
+            AckInput {
+                company_id: company,
+                delivery_id: leads_ev1.id,
+                lease_token: leads_ev1.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before_mismatch);
+
+    // 3. Mismatched company on receipt row: refused with Denied.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO event_receipt (id, created_by, company_id, event_id, subscriber, delivery_id, action, subject, result)
+         VALUES ($1,$2,$3,$4,'leads',$5,'leads.ingest_whatsapp',$4,'{}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ACTOR)
+    .bind(FOREIGN_COMPANY)
+    .bind(ev_1)
+    .bind(leads_ev1.id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let before_company_mismatch = counts(&pool).await;
+    assert_eq!(
+        deliveries::ack(
+            &app,
+            AckInput {
+                company_id: company,
+                delivery_id: leads_ev1.id,
+                lease_token: leads_ev1.lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before_company_mismatch);
+
+    // Clean up mismatched receipt row via superuser and record genuine receipt on ev_1/leads.
+    sqlx::raw_sql("ALTER TABLE event_receipt DISABLE TRIGGER event_receipt_append_only")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM event_receipt WHERE event_id=$1 AND subscriber='leads'")
+        .bind(ev_1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("ALTER TABLE event_receipt ENABLE TRIGGER event_receipt_append_only")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let first_r = deliveries::record_receipt(
+        &app,
+        &leads_ev1.lease(),
+        ReceiptRecordInput {
+            action: "leads.ingest_whatsapp".into(),
+            subject: ev_1,
+            result: json!({"ok": true}),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!first_r.duplicate);
+
+    // Duplicate receipt check returns prior result and ack succeeds with matching receipt.
+    let dup_r = deliveries::record_receipt(
+        &app,
+        &leads_ev1.lease(),
+        ReceiptRecordInput {
+            action: "leads.ingest_whatsapp".into(),
+            subject: ev_1,
+            result: json!({"ok": false}),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(dup_r.duplicate);
+    assert_eq!(dup_r.result, json!({"ok": true}));
+
+    let acked = deliveries::ack(
+        &app,
+        AckInput {
+            company_id: company,
+            delivery_id: leads_ev1.id,
+            lease_token: leads_ev1.lease_token,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(acked.delivered);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn defer_disabled_refunds_attempt_without_quarantine_and_refuses_enabled_or_session(
+    pool: PgPool,
+) {
+    fixture(&pool).await;
+    let company = company_id(&pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true);
+         UPDATE role SET superadmin=true;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ev = insert_event(
+        &pool,
+        ACTOR,
+        "whatsapp.message_received",
+        Uuid::now_v7(),
+        json!({}),
+    )
+    .await;
+    let app = as_app(&pool).await;
+    fan_out_synthetic(
+        &app,
+        company,
+        vec![Subscriber::synthetic("leads", "leads", ["whatsapp.message_received"]).unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE event_delivery SET attempts=7 WHERE event_id=$1")
+        .bind(ev)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let claimed = deliveries::claim(
+        &app,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["leads".into()]),
+            limit: Some(1),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed[0].attempts, 8);
+
+    // Session (even superadmin) cannot call EventDeliveryDeferDisabled.
+    let session_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    assert_eq!(
+        run::<EventDeliveryDeferDisabled>(
+            &session_ctx,
+            DeferDisabledInput {
+                company_id: company,
+                delivery_id: claimed[0].id,
+                lease_token: claimed[0].lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Enabled plugin cannot refund an attempt via defer_disabled.
+    let before_enabled = counts(&pool).await;
+    assert_eq!(
+        deliveries::defer_disabled(
+            &app,
+            DeferDisabledInput {
+                company_id: company,
+                delivery_id: claimed[0].id,
+                lease_token: claimed[0].lease_token,
+            },
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(counts(&pool).await, before_enabled);
+
+    // Once disabled, defer_disabled refunds attempt 8 -> 7 and keeps delivery pending.
+    sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let deferred = deliveries::defer_disabled(
+        &app,
+        DeferDisabledInput {
+            company_id: company,
+            delivery_id: claimed[0].id,
+            lease_token: claimed[0].lease_token,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        deferred,
+        DeferDisabledOutcome {
+            delivery_id: claimed[0].id,
+            company_id: company,
+            attempts: 7,
+        }
+    );
+    let row: (String, i16, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT status, attempts, lease_token, quarantined_at IS NULL
+         FROM event_delivery WHERE id=$1",
+    )
+    .bind(claimed[0].id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("pending".into(), 7, None, true));
 }

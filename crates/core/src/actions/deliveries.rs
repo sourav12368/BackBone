@@ -45,6 +45,8 @@ pub const ERROR_UNKNOWN_PAYLOAD_VERSION: &str = "delivery.unknown_payload_versio
 pub const ERROR_INVALID_PAYLOAD: &str = "delivery.invalid_payload";
 /// Code-only error stored when no registered handler matches the delivery.
 pub const ERROR_UNREGISTERED_HANDLER: &str = "delivery.unregistered_handler";
+/// Code-only error stored when a handler returns without a committed receipt.
+pub const ERROR_MISSING_RECEIPT: &str = "delivery.missing_receipt";
 
 /// Compute capped exponential retry backoff in milliseconds from `attempts`.
 pub fn retry_backoff_ms(attempts: i16) -> i64 {
@@ -291,15 +293,22 @@ async fn authorize_worker(
     Ok(Scope::Own)
 }
 
-async fn lock_active_lease(
+struct ActiveLease {
+    attempts: i16,
+    event_id: Uuid,
+    subscriber: String,
+    plugin: String,
+}
+
+async fn lock_active_lease_details(
     company_id: Uuid,
     delivery_id: Uuid,
     lease_token: Uuid,
     tx: &mut Tx<'_>,
-) -> Result<i16, ActionError> {
+) -> Result<ActiveLease, ActionError> {
     let row = sqlx::query!(
         r#"
-        SELECT company_id, status, attempts, lease_token,
+        SELECT company_id, event_id, subscriber, plugin, status, attempts, lease_token,
                (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()) AS active_lease
         FROM event_delivery
         WHERE id = $1
@@ -320,7 +329,25 @@ async fn lock_active_lease(
     {
         return Err(ActionError::Conflict);
     }
-    Ok(row.attempts)
+    Ok(ActiveLease {
+        attempts: row.attempts,
+        event_id: row.event_id,
+        subscriber: row.subscriber,
+        plugin: row.plugin,
+    })
+}
+
+async fn lock_active_lease(
+    company_id: Uuid,
+    delivery_id: Uuid,
+    lease_token: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<i16, ActionError> {
+    Ok(
+        lock_active_lease_details(company_id, delivery_id, lease_token, tx)
+            .await?
+            .attempts,
+    )
 }
 
 async fn execute_fan_out_with_subscribers(
@@ -1536,7 +1563,21 @@ impl Action for EventDeliveryAck {
         input: Self::Input,
         tx: &mut Tx<'_>,
     ) -> Result<(Self::Output, Vec<ActionEvent>), ActionError> {
-        lock_active_lease(input.company_id, input.delivery_id, input.lease_token, tx).await?;
+        let lease =
+            lock_active_lease_details(input.company_id, input.delivery_id, input.lease_token, tx)
+                .await?;
+        let receipt_company = sqlx::query_scalar!(
+            "SELECT company_id FROM event_receipt WHERE event_id = $1 AND subscriber = $2",
+            lease.event_id,
+            lease.subscriber
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::NotFound)?;
+        if receipt_company != input.company_id {
+            return Err(ActionError::Denied);
+        }
+
         let updated = sqlx::query!(
             r#"
             UPDATE event_delivery
@@ -1551,6 +1592,13 @@ impl Action for EventDeliveryAck {
               AND status = 'pending'
               AND lease_token = $3
               AND lease_expires_at > clock_timestamp()
+              AND EXISTS (
+                  SELECT 1
+                  FROM event_receipt r
+                  WHERE r.event_id = event_delivery.event_id
+                    AND r.subscriber = event_delivery.subscriber
+                    AND r.company_id = event_delivery.company_id
+              )
             "#,
             input.delivery_id,
             input.company_id,
@@ -1576,9 +1624,130 @@ impl Action for EventDeliveryAck {
     }
 }
 
-/// Acknowledge a leased pending delivery as delivered.
+/// Acknowledge a leased pending delivery as delivered once a matching receipt exists.
 pub async fn ack(pool: &PgPool, input: AckInput) -> Result<AckOutcome, ActionError> {
     dispatch::<EventDeliveryAck>(pool, Authority::EventWorker, input).await
+}
+
+/// Input for [`EventDeliveryDeferDisabled`].
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeferDisabledInput {
+    pub company_id: Uuid,
+    pub delivery_id: Uuid,
+    pub lease_token: Uuid,
+}
+
+impl Validate for DeferDisabledInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        self.company_id.validate()?;
+        self.delivery_id.validate()?;
+        self.lease_token.validate()?;
+        Ok(())
+    }
+}
+
+/// Outcome returned by [`EventDeliveryDeferDisabled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DeferDisabledOutcome {
+    pub delivery_id: Uuid,
+    pub company_id: Uuid,
+    pub attempts: i16,
+}
+
+/// Release a leased delivery for a currently disabled plugin back to pending
+/// without charging an attempt or quarantining on final attempt.
+pub struct EventDeliveryDeferDisabled;
+
+impl Action for EventDeliveryDeferDisabled {
+    const NAME: &'static str = "core.event_delivery_defer_disabled";
+    const CAPABILITY: &'static str = "system";
+    const AUTHORITY: AuthorityKind = AuthorityKind::EventWorker;
+    const CHANGES_ACCESS: bool = false;
+    type Input = DeferDisabledInput;
+    type Output = DeferDisabledOutcome;
+
+    async fn authorize(
+        access: &Access,
+        input: &Self::Input,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        authorize_worker(access, input.company_id, tx).await
+    }
+
+    async fn execute(
+        _: &Access,
+        _: Self::Input,
+        _: &mut Tx<'_>,
+    ) -> Result<(Self::Output, Vec<Event>), ActionError> {
+        unreachable!("EventDeliveryDeferDisabled uses execute_events")
+    }
+
+    async fn execute_events(
+        _: &Access,
+        input: Self::Input,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Self::Output, Vec<ActionEvent>), ActionError> {
+        let lease =
+            lock_active_lease_details(input.company_id, input.delivery_id, input.lease_token, tx)
+                .await?;
+        if lease.plugin == "core" {
+            return Err(ActionError::Conflict);
+        }
+        let enabled = sqlx::query_scalar!(
+            "SELECT enabled FROM plugin_state WHERE plugin = $1",
+            lease.plugin
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(false);
+        if enabled {
+            return Err(ActionError::Conflict);
+        }
+
+        let attempts = sqlx::query_scalar!(
+            r#"
+            UPDATE event_delivery
+            SET lease_token = NULL,
+                lease_expires_at = NULL,
+                attempts = GREATEST(attempts - 1, 0),
+                updated_at = clock_timestamp()
+            WHERE id = $1
+              AND company_id = $2
+              AND status = 'pending'
+              AND lease_token = $3
+              AND lease_expires_at > clock_timestamp()
+            RETURNING attempts
+            "#,
+            input.delivery_id,
+            input.company_id,
+            input.lease_token
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Conflict)?;
+
+        Ok((
+            DeferDisabledOutcome {
+                delivery_id: input.delivery_id,
+                company_id: input.company_id,
+                attempts,
+            },
+            Vec::new(),
+        ))
+    }
+
+    fn audit_subject(_access: &Access, input: &Self::Input) -> Option<Uuid> {
+        Some(input.delivery_id)
+    }
+}
+
+/// Release a leased delivery for a disabled plugin back to pending without charging an attempt.
+pub async fn defer_disabled(
+    pool: &PgPool,
+    input: DeferDisabledInput,
+) -> Result<DeferDisabledOutcome, ActionError> {
+    dispatch::<EventDeliveryDeferDisabled>(pool, Authority::EventWorker, input).await
 }
 
 /// Input for [`EventDeliveryRetry`].

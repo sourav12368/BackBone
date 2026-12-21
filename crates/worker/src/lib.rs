@@ -69,7 +69,11 @@ async fn send_delivery<T: AsyncTransport + Sync>(
 }
 
 pub fn start(pool: PgPool) -> io::Result<()> {
-    events::start(pool.clone())?;
+    start_with_handlers(pool, events::default_registry()?)
+}
+
+pub fn start_with_handlers(pool: PgPool, registry: events::HandlerRegistry) -> io::Result<()> {
+    events::start_with(pool.clone(), registry, events::WorkerConfig::default())?;
     let host = std::env::var("SMTP_RELAY").unwrap_or_default();
     let from = std::env::var("SMTP_FROM").unwrap_or_default();
     if host.is_empty() && from.is_empty() {

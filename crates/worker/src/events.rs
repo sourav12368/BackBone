@@ -10,7 +10,7 @@ use backbone_core::{
         ActionError, EventPayload, EventPayloadError,
         deliveries::{
             self, AckInput, ClaimInput, ClaimedDelivery, ConsumerLease, DEFAULT_CLAIM_LIMIT,
-            DEFAULT_LEASE_TTL_MS, FanOutInput, QuarantineInput, ReleaseInput, RetryInput,
+            DEFAULT_LEASE_TTL_MS, DeferDisabledInput, FanOutInput, QuarantineInput, RetryInput,
         },
     },
     db::PgPool,
@@ -287,30 +287,28 @@ async fn quarantine_delivery(
     }
 }
 
-async fn release_delivery(
+async fn defer_disabled_delivery(
     pool: &PgPool,
     delivery: &ClaimedDelivery,
     sink: &mut (dyn FnMut(&'static str) + Send),
 ) -> Result<DispatchOutcome, ActionError> {
-    match deliveries::release(
+    match deliveries::defer_disabled(
         pool,
-        ReleaseInput {
+        DeferDisabledInput {
             company_id: delivery.company_id,
             delivery_id: delivery.id,
             lease_token: delivery.lease_token,
-            error_code: None,
         },
     )
     .await
     {
-        Ok(out) if out.quarantined => Ok(DispatchOutcome::Quarantined),
         Ok(_) => Ok(DispatchOutcome::Released),
         Err(ActionError::Conflict) => {
-            sink("event.release_conflict");
+            sink("event.defer_conflict");
             Ok(DispatchOutcome::LeaseLost)
         }
         Err(err) => {
-            sink("event.release_failed");
+            sink("event.defer_failed");
             Err(err)
         }
     }
@@ -359,7 +357,7 @@ pub async fn dispatch_delivery(
 
     if delivery.plugin != "core" && !deliveries::is_plugin_enabled(pool, &delivery.plugin).await? {
         sink("event.plugin_disabled");
-        return release_delivery(pool, &delivery, sink).await;
+        return defer_disabled_delivery(pool, &delivery, sink).await;
     }
 
     let lease = delivery.lease();
@@ -426,6 +424,47 @@ pub async fn dispatch_delivery(
         .await
         {
             Ok(_) => Ok(DispatchOutcome::Acked),
+            Err(ActionError::NotFound) => {
+                sink("event.missing_receipt");
+                match deliveries::retry(
+                    pool,
+                    RetryInput {
+                        company_id: delivery.company_id,
+                        delivery_id: delivery.id,
+                        lease_token: delivery.lease_token,
+                        error_code: deliveries::ERROR_MISSING_RECEIPT.to_owned(),
+                        backoff_ms: retry_backoff_ms,
+                    },
+                )
+                .await
+                {
+                    Ok(out) if out.quarantined => {
+                        sink("event.quarantined");
+                        Ok(DispatchOutcome::Quarantined)
+                    }
+                    Ok(_) => Ok(DispatchOutcome::Retried),
+                    Err(ActionError::Conflict) => {
+                        sink("event.retry_conflict");
+                        Ok(DispatchOutcome::LeaseLost)
+                    }
+                    Err(err) => {
+                        sink("event.retry_failed");
+                        Err(err)
+                    }
+                }
+            }
+            Err(ActionError::Denied) => {
+                sink("event.missing_receipt");
+                quarantine_delivery(
+                    pool,
+                    &delivery,
+                    deliveries::ERROR_MISSING_RECEIPT,
+                    sink,
+                    "event.quarantine_conflict",
+                    "event.quarantine_failed",
+                )
+                .await
+            }
             Err(ActionError::Conflict) => {
                 sink("event.ack_conflict");
                 Ok(DispatchOutcome::LeaseLost)
@@ -437,7 +476,7 @@ pub async fn dispatch_delivery(
         },
         Err(HandlerError::PluginDisabled) => {
             sink("event.plugin_disabled");
-            release_delivery(pool, &delivery, sink).await
+            defer_disabled_delivery(pool, &delivery, sink).await
         }
         Err(HandlerError::Poison(code)) => {
             let safe_code = if deliveries::is_valid_error_code(code) {
@@ -589,12 +628,21 @@ pub async fn poll_once(
     Ok(total)
 }
 
-/// Start the background event fan-out and delivery consumer loop.
-pub fn start(pool: PgPool) -> io::Result<()> {
+/// Default closed handler registry (empty until plugin consumers register handlers).
+pub fn default_registry() -> io::Result<HandlerRegistry> {
     backbone_core::plugin::registry().map_err(io::Error::other)?;
-    let registry = HandlerRegistry::new();
-    let config = WorkerConfig::default();
-    tokio::spawn(async move {
+    Ok(HandlerRegistry::new())
+}
+
+/// Start the background event fan-out and delivery consumer loop with an explicit
+/// handler registry and worker configuration.
+pub fn start_with(
+    pool: PgPool,
+    registry: HandlerRegistry,
+    config: WorkerConfig,
+) -> io::Result<tokio::task::JoinHandle<()>> {
+    backbone_core::plugin::registry().map_err(io::Error::other)?;
+    Ok(tokio::spawn(async move {
         let mut sink = |code: &'static str| eprintln!("{code}");
         loop {
             match poll_once(&pool, &registry, &config, &mut sink).await {
@@ -604,8 +652,12 @@ pub fn start(pool: PgPool) -> io::Result<()> {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-    });
-    Ok(())
+    }))
+}
+
+/// Start the background event fan-out and delivery consumer loop using the default registry.
+pub fn start(pool: PgPool) -> io::Result<()> {
+    start_with(pool, default_registry()?, WorkerConfig::default()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -872,7 +924,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(state_2, ("pending".into(), 1, None));
+        assert_eq!(state_2, ("pending".into(), 0, None));
 
         // 3. Re-enabled: poll_once dispatches, records receipt atomically, and acks to delivered.
         sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='leads'")
@@ -891,7 +943,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(state_3, ("delivered".into(), 2, true));
+        assert_eq!(state_3, ("delivered".into(), 1, true));
 
         let receipt_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM event_receipt WHERE event_id=$1 AND subscriber='leads'",
@@ -997,13 +1049,29 @@ mod tests {
             "core_obs",
             "core",
             "whatsapp.message_received",
-            Arc::new(move |_, _| {
+            Arc::new(move |pool, env| {
                 let calls = obs_clone.clone();
+                let pool = pool.clone();
                 Box::pin(async move {
                     if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                         Err(HandlerError::Transient("delivery.obs_temp"))
                     } else {
-                        Ok(())
+                        sqlx::query(
+                            "INSERT INTO event_receipt (id, created_by, company_id, event_id, subscriber, delivery_id, action, subject, result)
+                             VALUES ($1,$2,$3,$4,$5,$6,'core.observe',$7,'{}')
+                             ON CONFLICT (event_id, subscriber) DO NOTHING",
+                        )
+                        .bind(Uuid::now_v7())
+                        .bind(ACTOR)
+                        .bind(env.company_id)
+                        .bind(env.event_id)
+                        .bind(env.subscriber)
+                        .bind(env.delivery_id)
+                        .bind(env.subject)
+                        .execute(&pool)
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| HandlerError::Transient("delivery.obs_db"))
                     }
                 })
             }),
@@ -1339,5 +1407,394 @@ mod tests {
                 4
             ]
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn handler_returning_ok_without_receipt_never_marks_delivery_delivered(pool: PgPool) {
+        seed_company(&pool).await;
+        sqlx::raw_sql(
+            "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+             VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ev = insert_event(
+            &pool,
+            "whatsapp.message_received",
+            Uuid::now_v7(),
+            json!({}),
+        )
+        .await;
+        let app = as_app(&pool).await;
+
+        let mut reg = HandlerRegistry::new();
+        reg.register(
+            "leads",
+            "leads",
+            "whatsapp.message_received",
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        )
+        .unwrap();
+
+        let config = WorkerConfig {
+            batch_limit: 5,
+            lease_ttl_ms: 60_000,
+            retry_backoff_ms: Some(0),
+        };
+        let mut logs = Vec::new();
+        let mut sink = |code: &'static str| logs.push(code);
+        let summary = step_company(&app, &reg, COMPANY, &config, &mut sink)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.claimed, 1);
+        assert_eq!(summary.acked, 0);
+        assert!(logs.contains(&"event.missing_receipt"));
+
+        let row: (String, Option<Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT status, lease_token, error_code FROM event_delivery WHERE event_id=$1",
+        )
+        .bind(ev)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_ne!(row.0, "delivered");
+        assert_eq!(row.1, None);
+        assert_eq!(row.2.as_deref(), Some("delivery.missing_receipt"));
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn disable_and_reenable_on_final_attempt_keeps_pending_without_charging_attempt(
+        pool: PgPool,
+    ) {
+        seed_company(&pool).await;
+        sqlx::raw_sql(
+            "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+             VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ev = insert_event(
+            &pool,
+            "whatsapp.message_received",
+            Uuid::now_v7(),
+            json!({}),
+        )
+        .await;
+        let app = as_app(&pool).await;
+        deliveries::fan_out(
+            &app,
+            FanOutInput {
+                company_id: COMPANY,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Advance delivery to attempts = 7 (so next claim is attempt 8 = MAX_DELIVERY_ATTEMPTS).
+        sqlx::query("UPDATE event_delivery SET attempts=7 WHERE event_id=$1")
+            .bind(ev)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let claimed = deliveries::claim(
+            &app,
+            ClaimInput {
+                company_id: COMPANY,
+                subscribers: Some(vec!["leads".into()]),
+                limit: Some(1),
+                lease_ttl_ms: Some(60_000),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].attempts, 8);
+
+        // Disable plugin mid-flight after claim on final attempt.
+        sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut reg = HandlerRegistry::new();
+        reg.register(
+            "leads",
+            "leads",
+            "whatsapp.message_received",
+            Arc::new(|pool, env| {
+                let pool = pool.clone();
+                Box::pin(async move {
+                    deliveries::record_receipt(
+                        &pool,
+                        &env.lease,
+                        ReceiptRecordInput {
+                            action: "leads.ingest_whatsapp".into(),
+                            subject: env.subject,
+                            result: json!({"ok": true}),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(HandlerError::from)
+                })
+            }),
+        )
+        .unwrap();
+
+        let mut logs = Vec::new();
+        let mut sink = |code: &'static str| logs.push(code);
+        let outcome = dispatch_delivery(
+            &app,
+            &reg,
+            COMPANY,
+            claimed.into_iter().next().unwrap(),
+            Some(0),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DispatchOutcome::Released);
+
+        // Must stay pending with attempts refunded back to 7 (no attempt charged, not quarantined).
+        let after_disable: (String, i16, Option<Uuid>, bool) = sqlx::query_as(
+            "SELECT status, attempts, lease_token, quarantined_at IS NULL
+             FROM event_delivery WHERE event_id=$1",
+        )
+        .bind(ev)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after_disable, ("pending".into(), 7, None, true));
+
+        // Re-enable plugin -> claimed on final attempt 8, records receipt, and acks to delivered.
+        sqlx::raw_sql("UPDATE plugin_state SET enabled=true WHERE plugin='leads'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let config = WorkerConfig {
+            batch_limit: 5,
+            lease_ttl_ms: 60_000,
+            retry_backoff_ms: Some(0),
+        };
+        let summary = step_company(&app, &reg, COMPANY, &config, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(summary.claimed, 1);
+        assert_eq!(summary.acked, 1);
+
+        let after_reenable: (String, i16, bool) = sqlx::query_as(
+            "SELECT status, attempts, delivered_at IS NOT NULL FROM event_delivery WHERE event_id=$1",
+        )
+        .bind(ev)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after_reenable, ("delivered".into(), 8, true));
+
+        // Also verify HandlerError::PluginDisabled mid-handler on final attempt refunds attempt.
+        let ev_mid = insert_event(
+            &pool,
+            "whatsapp.message_received",
+            Uuid::now_v7(),
+            json!({}),
+        )
+        .await;
+        deliveries::fan_out(
+            &app,
+            FanOutInput {
+                company_id: COMPANY,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE event_delivery SET attempts=7 WHERE event_id=$1")
+            .bind(ev_mid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let claimed_mid = deliveries::claim(
+            &app,
+            ClaimInput {
+                company_id: COMPANY,
+                subscribers: Some(vec!["leads".into()]),
+                limit: Some(1),
+                lease_ttl_ms: Some(60_000),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed_mid[0].attempts, 8);
+
+        let pool_for_disable = pool.clone();
+        let mut mid_reg = HandlerRegistry::new();
+        mid_reg
+            .register(
+                "leads",
+                "leads",
+                "whatsapp.message_received",
+                Arc::new(move |app_pool, env| {
+                    let super_pool = pool_for_disable.clone();
+                    let app_pool = app_pool.clone();
+                    Box::pin(async move {
+                        sqlx::raw_sql("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+                            .execute(&super_pool)
+                            .await
+                            .unwrap();
+                        deliveries::record_receipt(
+                            &app_pool,
+                            &env.lease,
+                            ReceiptRecordInput {
+                                action: "leads.ingest_whatsapp".into(),
+                                subject: env.subject,
+                                result: json!({}),
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(HandlerError::from)
+                    })
+                }),
+            )
+            .unwrap();
+        let out_mid = dispatch_delivery(
+            &app,
+            &mid_reg,
+            COMPANY,
+            claimed_mid.into_iter().next().unwrap(),
+            Some(0),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_mid, DispatchOutcome::Released);
+        let mid_row: (String, i16, bool) = sqlx::query_as(
+            "SELECT status, attempts, quarantined_at IS NULL FROM event_delivery WHERE event_id=$1",
+        )
+        .bind(ev_mid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mid_row, ("pending".into(), 7, true));
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn startup_path_accepts_registered_handlers_and_preserves_empty_default(pool: PgPool) {
+        seed_company(&pool).await;
+        sqlx::raw_sql(
+            "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+             VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000001','leads',true)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ev = insert_event(
+            &pool,
+            "whatsapp.message_received",
+            Uuid::now_v7(),
+            json!({}),
+        )
+        .await;
+        let app = as_app(&pool).await;
+
+        // Default registry stays empty until real plugin consumers exist; start() fans out
+        // and leaves deliveries pending.
+        let default_reg = default_registry().unwrap();
+        assert!(default_reg.is_empty());
+
+        let handle_default = start_with(app.clone(), default_reg, WorkerConfig::default()).unwrap();
+        let mut fanned = false;
+        for _ in 0..20 {
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM event_delivery WHERE event_id=$1")
+                    .bind(ev)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if count == 1 {
+                fanned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        handle_default.abort();
+        assert!(fanned);
+        let pending_status: String =
+            sqlx::query_scalar("SELECT status FROM event_delivery WHERE event_id=$1")
+                .bind(ev)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending_status, "pending");
+
+        // Startup with registered handlers delivers via the real spawned worker loop.
+        let mut reg = HandlerRegistry::new();
+        reg.register(
+            "leads",
+            "leads",
+            "whatsapp.message_received",
+            Arc::new(|pool, env| {
+                let pool = pool.clone();
+                Box::pin(async move {
+                    deliveries::record_receipt(
+                        &pool,
+                        &env.lease,
+                        ReceiptRecordInput {
+                            action: "leads.ingest_whatsapp".into(),
+                            subject: env.subject,
+                            result: json!({"started": true}),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(HandlerError::from)
+                })
+            }),
+        )
+        .unwrap();
+
+        let handle_real = start_with(
+            app,
+            reg,
+            WorkerConfig {
+                batch_limit: 5,
+                lease_ttl_ms: 60_000,
+                retry_backoff_ms: Some(0),
+            },
+        )
+        .unwrap();
+        let mut delivered = false;
+        for _ in 0..40 {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM event_delivery WHERE event_id=$1")
+                    .bind(ev)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if status == "delivered" {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        handle_real.abort();
+        assert!(delivered);
+
+        let receipt_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM event_receipt WHERE event_id=$1 AND subscriber='leads')",
+        )
+        .bind(ev)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(receipt_exists);
     }
 }

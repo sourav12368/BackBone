@@ -69,11 +69,6 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `core.event_delivery_claim` | event worker | Atomically quarantines expired final-attempt leases (`attempts >= 8`, code-only `error_code`) and claims a bounded batch of pending or expired-lease deliveries for enabled plugins in the company under a fresh lease token and expiry using `SKIP LOCKED` | audit only |
 | `core.event_delivery_renew` | event worker with current lease | Extends an active pending delivery lease when the company and unexpired lease token match | audit only |
 | `core.event_delivery_release` | event worker with current lease | Releases an active pending delivery lease back to pending when `attempts < 8`, or quarantines exhausted deliveries (`attempts >= 8`) with a code-only `error_code` | audit only |
-| `core.event_delivery_ack` | event worker with current lease | Marks a leased pending delivery `delivered` when company and unexpired lease token match | audit only |
-| `core.event_delivery_retry` | event worker with current lease | Releases a leased pending delivery with capped exponential backoff and code-only `error_code` when `attempts < 8`, or quarantines it on final attempt (`attempts >= 8`) | audit only |
-| `core.event_delivery_quarantine` | event worker with current lease | Immediately quarantines a leased pending delivery (e.g. poison or unknown payload version) with a code-only `error_code` | audit only |
-| `core.event_receipt_record` | event consumer with current lease | Atomically records an append-only `event_receipt` for `(event_id, subscriber)` bound to an active delivery lease, or returns the prior receipt on duplicate delivery | audit only |
-| `core.event_delivery_replay` | `admin.settings` (All) | Re-queues one quarantined delivery in the caller's company back to `pending` with attempts reset to zero | audit only |
 
 ## my_work
 
@@ -89,11 +84,11 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
 | `projects.project_save` | `projects.edit` | Create or edit a project with dates and members. The caller owns a new project. Every member and the project owner must be inside the caller's scope (own, team, all). Members replace the old list | `project.created`, `project.updated` |
-| `projects.task_save` | `projects.edit` | Create or edit a dated task on a project and give it to one of the project's members. The caller must be a member or cover the owner, and cover the assignee | `task.created`, `task.updated` |
+| `projects.task_save` | `projects.edit` | Create or edit a dated task on a project and give it to one of the project's members. The caller must be a member or cover the owner, and cover the assignee. Starts `revision` at 1 on create and increments it under the task lock on edit | `task.created`, `task.updated` (version 1 typed payload: `company_id`, `revision`) |
 | `projects.checklist_add` | `projects.edit` | Add a checklist item to a task. The caller must be a member of the project or cover its owner | `checklist.changed` |
 | `projects.checklist_complete` | `projects.edit` | Tick a checklist item off, or put it back. Same access as adding | `checklist.changed` |
 | `projects.comment_add` | `projects.edit` | Add a comment to a task. The caller must be a member of the project or cover its owner. The text is never written to the audit trail or event | `comment.added` |
-| `projects.task_move` | `projects.edit` | Move a task between the board columns to do, doing and done. The caller must be a member of the project or cover its owner. Returns the new column so a screen can redraw without reloading | `task.moved` (not when the card is dropped where it already is) |
+| `projects.task_move` | `projects.edit` | Move a task between the board columns to do, doing and done. The caller must be a member of the project or cover its owner. Increments `revision` under the task lock when the column changes and returns the new column so a screen can redraw without reloading | `task.moved` (version 1 typed payload: `company_id`, `revision`; not emitted and `revision` unchanged when the card is dropped where it already is) |
 | `projects.task_list` | `projects.view` (own, team, all) | List tasks with filters on project, assignee, column and overdue, earliest due first, at most 200. Own sees projects the caller belongs to; team adds projects owned by or tasks assigned to a team mate; all sees everything | — |
 | `projects.calendar` | `projects.view` (own, team, all) | The caller's tasks due in one month (`YYYY-MM`), grouped by due day, plus today's date in the company's timezone. Same scope rules as `projects.task_list` | — |
 | `projects.time_log` | `projects.view`, and the caller must be the task's assignee | Log 1 to 1440 minutes against a task for a day that is not in the future. A person's day cannot exceed 24 hours | `time.logged` |

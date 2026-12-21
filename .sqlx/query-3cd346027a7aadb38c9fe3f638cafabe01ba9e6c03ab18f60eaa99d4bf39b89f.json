@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE event_delivery\n            SET lease_token = NULL,\n                lease_expires_at = NULL,\n                attempts = GREATEST(attempts - 1, 0),\n                updated_at = clock_timestamp()\n            WHERE id = $1\n              AND company_id = $2\n              AND status = 'pending'\n              AND lease_token = $3\n              AND lease_expires_at > clock_timestamp()\n            RETURNING attempts\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempts",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3cd346027a7aadb38c9fe3f638cafabe01ba9e6c03ab18f60eaa99d4bf39b89f"
+}
