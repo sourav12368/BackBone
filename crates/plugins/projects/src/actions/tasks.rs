@@ -34,7 +34,11 @@ impl Validate for TaskInput {
     }
 }
 
-async fn is_member(project: Uuid, person: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
+pub(crate) async fn is_member(
+    project: Uuid,
+    person: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<bool, ActionError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT EXISTS(SELECT 1 FROM projects_member
            WHERE project_id=$1 AND person_id=$2) AS "e!""#,
