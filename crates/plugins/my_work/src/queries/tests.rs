@@ -759,17 +759,90 @@ async fn enforces_live_session_role_revocation_between_pages_plugin_state_and_li
         Err(ActionError::Invalid)
     );
 
-    // Unknown query fields (including client-supplied time or company) and invalid
-    // cursor dates are rejected at deserialization.
+    // Valid typed query control succeeds, while unknown query fields (including
+    // client-supplied time or company) and invalid cursor dates are rejected with
+    // the offending field named in the error.
     use serde::Deserialize;
+    use serde::de::IntoDeserializer;
     use serde::de::value::MapDeserializer;
+
+    #[derive(Clone)]
+    enum QueryVal {
+        OptUsize(Option<usize>),
+        Text(&'static str),
+    }
+
+    impl<'de> IntoDeserializer<'de, serde::de::value::Error> for QueryVal {
+        type Deserializer = Self;
+
+        fn into_deserializer(self) -> Self::Deserializer {
+            self
+        }
+    }
+
+    impl<'de> serde::Deserializer<'de> for QueryVal {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::OptUsize(Some(v)) => visitor.visit_some(v.into_deserializer()),
+                Self::OptUsize(None) => visitor.visit_none(),
+                Self::Text(s) => visitor.visit_str(s),
+            }
+        }
+
+        fn deserialize_option<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_any(visitor)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+            map struct enum identifier ignored_any
+        }
+    }
+
+    let valid_query = MapDeserializer::<_, serde::de::value::Error>::new(
+        [("limit", QueryVal::OptUsize(Some(10)))].into_iter(),
+    );
+    assert_eq!(
+        PersonalCandidateQuery::deserialize(valid_query).unwrap(),
+        PersonalCandidateQuery {
+            after: None,
+            limit: Some(10),
+        }
+    );
     for rejected_field in ["extra", "today", "timezone", "week_start", "company_id"] {
-        let unknown_field = MapDeserializer::<_, serde::de::value::Error>::new(
-            [("limit", "10"), (rejected_field, "override")].into_iter(),
+        let unknown_only = MapDeserializer::<_, serde::de::value::Error>::new(
+            [(rejected_field, "override")].into_iter(),
         );
+        let err_only = PersonalCandidateQuery::deserialize(unknown_only).unwrap_err();
         assert!(
-            PersonalCandidateQuery::deserialize(unknown_field).is_err(),
-            "{rejected_field}"
+            err_only
+                .to_string()
+                .contains(&format!("unknown field `{rejected_field}`")),
+            "{rejected_field}: {err_only}"
+        );
+
+        let with_valid_limit = MapDeserializer::<_, serde::de::value::Error>::new(
+            [
+                ("limit", QueryVal::OptUsize(Some(10))),
+                (rejected_field, QueryVal::Text("override")),
+            ]
+            .into_iter(),
+        );
+        let err_with_limit = PersonalCandidateQuery::deserialize(with_valid_limit).unwrap_err();
+        assert!(
+            err_with_limit
+                .to_string()
+                .contains(&format!("unknown field `{rejected_field}`")),
+            "{rejected_field}: {err_with_limit}"
         );
     }
 
