@@ -6,10 +6,13 @@
 //! - Refuses client paths, traversal, symlinks, non-regular files, wrong
 //!   ownership or permissions, extra hardlinks, identity mismatches, and
 //!   cross-volume copies.
-//! - Uses atomic same-volume no-replace semantics (`renameatx_np(RENAME_EXCL)`
-//!   on Apple, `renameat2(RENAME_NOREPLACE)` on Linux with `linkat`/`unlinkat`
-//!   fallback) so an existing destination object is never replaced.
+//! - Uses single-syscall atomic same-volume no-replace rename
+//!   (`renameat_with(..., RenameFlags::NOREPLACE)`), failing closed if atomic
+//!   no-replace rename is unsupported.
 //! - Preserves staged bytes on every refusal before the move commits.
+//! - Syncs both source and destination directories and never unlinks a
+//!   destination entry after rename if post-move verification or sync fails,
+//!   returning `UploadError::IndeterminateMove` for reconciliation.
 //! - Leaves moved objects private and unservable without adding metadata,
 //!   activation, scanning mocks, or a ready state.
 
@@ -141,21 +144,35 @@ impl PrivateObjectDir {
         expected: ObjectIdentity,
         dest_key: &ObjectKey,
     ) -> Result<MovedObject, UploadError> {
-        self.move_with_op(staging, source_key, expected, dest_key, |src, dst| {
-            rename_no_replace(src, source_key.as_str(), dst, dest_key.as_str())
-        })
+        self.move_with_hooks(
+            staging,
+            source_key,
+            expected,
+            dest_key,
+            |src, dst| rename_no_replace(src, source_key.as_str(), dst, dest_key.as_str()),
+            || Ok(()),
+            |src| src.sync_dir(),
+            |dst| dst.sync_dir(),
+        )
     }
 
-    pub(super) fn move_with_op<F>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn move_with_hooks<M, A, S1, S2>(
         &self,
         staging: &PrivateStagingDir,
         source_key: &StagingKey,
         expected: ObjectIdentity,
         dest_key: &ObjectKey,
-        move_op: F,
+        move_op: M,
+        after_rename: A,
+        sync_src: S1,
+        sync_dst: S2,
     ) -> Result<MovedObject, UploadError>
     where
-        F: FnOnce(&VerifiedDir, &VerifiedDir) -> Result<(), UploadError>,
+        M: FnOnce(&VerifiedDir, &VerifiedDir) -> Result<(), UploadError>,
+        A: FnOnce() -> Result<(), UploadError>,
+        S1: FnOnce(&VerifiedDir) -> Result<(), UploadError>,
+        S2: FnOnce(&VerifiedDir) -> Result<(), UploadError>,
     {
         if expected.byte_count == 0 || expected.byte_count > MAX_UPLOAD_BYTES {
             return Err(UploadError::IdentityMismatch);
@@ -205,38 +222,34 @@ impl PrivateObjectDir {
 
         move_op(src_dir, &self.dir)?;
 
-        // Verify the moved entry at destination matches the pinned source inode and
-        // owner-only regular file invariants. Since the no-replace rename proved
-        // `dest_key` did not exist beforehand, remove any substituted entry on mismatch.
-        let dst_fd = match self.dir.open_read_nofollow(dest_key.as_str()) {
-            Ok(fd) => fd,
-            Err(err) => {
-                if matches!(err, UploadError::UntrustedObject) {
-                    let _ = self.dir.unlink_entry(dest_key.as_str());
-                }
-                return Err(err);
-            }
+        // Once the rename succeeded, never unlink `dest_key` by name: another
+        // concurrent operation may now own it. Keep the entry unservable for
+        // reconciliation and report an explicit indeterminate outcome if
+        // verification or either directory sync fails.
+        if after_rename().is_err() {
+            return Err(UploadError::IndeterminateMove);
+        }
+
+        let Ok(dst_fd) = self.dir.open_read_nofollow(dest_key.as_str()) else {
+            return Err(UploadError::IndeterminateMove);
         };
 
-        let post_identity = match verify_owner_only_regular_file(
+        let Ok(post_identity) = verify_owner_only_regular_file(
             &dst_fd,
             &self.dir,
             dest_key.as_str(),
             Some(expected.byte_count),
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = self.dir.unlink_entry(dest_key.as_str());
-                return Err(err);
-            }
+        ) else {
+            return Err(UploadError::IndeterminateMove);
         };
 
         if post_identity != pre_identity {
-            let _ = self.dir.unlink_entry(dest_key.as_str());
-            return Err(UploadError::IdentityMismatch);
+            return Err(UploadError::IndeterminateMove);
         }
 
-        self.dir.sync_dir()?;
+        if sync_src(src_dir).is_err() || sync_dst(&self.dir).is_err() {
+            return Err(UploadError::IndeterminateMove);
+        }
 
         Ok(MovedObject {
             source_key: source_key.clone(),
@@ -261,7 +274,7 @@ mod tests {
     use crate::upload::staging::test_util::{
         TempDir, real_png, synthetic_jpeg, synthetic_pdf, synthetic_png,
     };
-    use crate::upload::sys::{key_to_cstr, link_and_unlink_no_replace, link_and_unlink_with_hook};
+    use crate::upload::sys::renameat_no_replace_with;
     use crate::upload::{DeclaredType, MAX_UPLOAD_BYTES, UploadKind};
 
     #[test]
@@ -616,8 +629,8 @@ mod tests {
         assert_eq!(fs::read(&staged_path).unwrap(), replacement);
         assert!(dst_dir.entries().is_empty());
 
-        // 3. Mid-move substitution between openat and rename (via move_with_op hook) is caught
-        //    at destination and cleaned up so the destination dir never keeps a substituted entry.
+        // 3. Mid-move substitution between openat and rename is caught at destination
+        //    as an explicit indeterminate outcome without unlinking the destination entry.
         let clean = staging
             .stage_stream(
                 Cursor::new(&original),
@@ -632,7 +645,7 @@ mod tests {
         fs::write(&rogue_target, b"rogue").unwrap();
 
         let err = objects
-            .move_with_op(
+            .move_with_hooks(
                 &staging,
                 &clean.key,
                 clean.identity,
@@ -643,10 +656,252 @@ mod tests {
                     symlink(&rogue_target, &clean_path).unwrap();
                     rename_no_replace(src, clean.key.as_str(), dst, dst_key.as_str())
                 },
+                || Ok(()),
+                |src| src.sync_dir(),
+                |dst| dst.sync_dir(),
             )
             .unwrap_err();
-        assert_eq!(err, UploadError::UntrustedObject);
-        assert!(dst_dir.entries().is_empty());
+        assert_eq!(err, UploadError::IndeterminateMove);
+        assert!(err.is_indeterminate());
+        assert!(
+            fs::symlink_metadata(dst_dir.path().join(dst_key.as_str()))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn post_rename_destination_replacement_returns_indeterminate_without_unlinking() {
+        let src_dir = TempDir::new_private();
+        let dst_dir = TempDir::new_private();
+        let outside = TempDir::new_private();
+        let staging = PrivateStagingDir::open(src_dir.path()).unwrap();
+        let objects = PrivateObjectDir::open(dst_dir.path()).unwrap();
+
+        let original = synthetic_png(64);
+        let replacement_bytes = synthetic_jpeg(64);
+
+        // 1. Another move/process replaces `dest_key` with a distinct 0o600 regular file
+        //    between rename and post-rename verification: must return IndeterminateMove
+        //    and NEVER unlink the replacement file at `dest_key`.
+        let staged1 = staging
+            .stage_stream(
+                Cursor::new(&original),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        let dest_key1 = ObjectKey::generate();
+        let dest_path1 = dst_dir.path().join(dest_key1.as_str());
+
+        let err = objects
+            .move_with_hooks(
+                &staging,
+                &staged1.key,
+                staged1.identity,
+                &dest_key1,
+                |src, dst| rename_no_replace(src, staged1.key.as_str(), dst, dest_key1.as_str()),
+                || {
+                    // Simulate another actor claiming `dest_key1` before our verification.
+                    fs::remove_file(&dest_path1).unwrap();
+                    fs::write(&dest_path1, &replacement_bytes).unwrap();
+                    fs::set_permissions(&dest_path1, fs::Permissions::from_mode(0o600)).unwrap();
+                    Ok(())
+                },
+                |src| src.sync_dir(),
+                |dst| dst.sync_dir(),
+            )
+            .unwrap_err();
+        assert_eq!(err, UploadError::IndeterminateMove);
+        assert!(err.is_indeterminate());
+        assert_eq!(fs::read(&dest_path1).unwrap(), replacement_bytes);
+
+        // 2. Replacement with a symlink between rename and verification returns IndeterminateMove
+        //    and does not unlink the entry.
+        let staged2 = staging
+            .stage_stream(
+                Cursor::new(&original),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        let dest_key2 = ObjectKey::generate();
+        let dest_path2 = dst_dir.path().join(dest_key2.as_str());
+        let target = outside.path().join("target");
+        fs::write(&target, b"target").unwrap();
+
+        let err = objects
+            .move_with_hooks(
+                &staging,
+                &staged2.key,
+                staged2.identity,
+                &dest_key2,
+                |src, dst| rename_no_replace(src, staged2.key.as_str(), dst, dest_key2.as_str()),
+                || {
+                    fs::remove_file(&dest_path2).unwrap();
+                    symlink(&target, &dest_path2).unwrap();
+                    Ok(())
+                },
+                |src| src.sync_dir(),
+                |dst| dst.sync_dir(),
+            )
+            .unwrap_err();
+        assert_eq!(err, UploadError::IndeterminateMove);
+        assert!(
+            fs::symlink_metadata(&dest_path2)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 3. Removal of `dest_key` between rename and verification returns IndeterminateMove.
+        let staged3 = staging
+            .stage_stream(
+                Cursor::new(&original),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        let dest_key3 = ObjectKey::generate();
+        let dest_path3 = dst_dir.path().join(dest_key3.as_str());
+        let err = objects
+            .move_with_hooks(
+                &staging,
+                &staged3.key,
+                staged3.identity,
+                &dest_key3,
+                |src, dst| rename_no_replace(src, staged3.key.as_str(), dst, dest_key3.as_str()),
+                || {
+                    fs::remove_file(&dest_path3).unwrap();
+                    Ok(())
+                },
+                |src| src.sync_dir(),
+                |dst| dst.sync_dir(),
+            )
+            .unwrap_err();
+        assert_eq!(err, UploadError::IndeterminateMove);
+    }
+
+    #[test]
+    fn fails_closed_when_atomic_noreplace_rename_is_unsupported() {
+        let src_dir = TempDir::new_private();
+        let dst_dir = TempDir::new_private();
+        let staging = PrivateStagingDir::open(src_dir.path()).unwrap();
+        let objects = PrivateObjectDir::open(dst_dir.path()).unwrap();
+
+        let payload = synthetic_pdf(80);
+        let staged = staging
+            .stage_stream(
+                Cursor::new(&payload),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        let staged_path = src_dir.path().join(staged.key.as_str());
+
+        for unsupported in [
+            rustix::io::Errno::NOSYS,
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::NOTSUP,
+        ] {
+            let err = objects
+                .move_with_hooks(
+                    &staging,
+                    &staged.key,
+                    staged.identity,
+                    &ObjectKey::generate(),
+                    |_, _| renameat_no_replace_with(|| Err(unsupported)),
+                    || Ok(()),
+                    |src| src.sync_dir(),
+                    |dst| dst.sync_dir(),
+                )
+                .unwrap_err();
+            assert_eq!(err, UploadError::AtomicMoveUnsupported);
+            assert!(!err.is_indeterminate());
+            assert_eq!(fs::read(&staged_path).unwrap(), payload);
+            assert!(dst_dir.entries().is_empty());
+        }
+    }
+
+    #[test]
+    fn sync_failure_on_either_directory_returns_indeterminate_without_unlinking() {
+        let src_dir = TempDir::new_private();
+        let dst_dir = TempDir::new_private();
+        let staging = PrivateStagingDir::open(src_dir.path()).unwrap();
+        let objects = PrivateObjectDir::open(dst_dir.path()).unwrap();
+
+        let payload = synthetic_png(96);
+
+        // 1. Source directory sync fails after rename and verification.
+        let staged_src_fail = staging
+            .stage_stream(
+                Cursor::new(&payload),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        let dest_src_fail = ObjectKey::generate();
+        let err = objects
+            .move_with_hooks(
+                &staging,
+                &staged_src_fail.key,
+                staged_src_fail.identity,
+                &dest_src_fail,
+                |src, dst| {
+                    rename_no_replace(
+                        src,
+                        staged_src_fail.key.as_str(),
+                        dst,
+                        dest_src_fail.as_str(),
+                    )
+                },
+                || Ok(()),
+                |_| Err(UploadError::Io(ErrorKind::Other)),
+                |dst| dst.sync_dir(),
+            )
+            .unwrap_err();
+        assert_eq!(err, UploadError::IndeterminateMove);
+        assert!(!src_dir.path().join(staged_src_fail.key.as_str()).exists());
+        assert_eq!(
+            fs::read(dst_dir.path().join(dest_src_fail.as_str())).unwrap(),
+            payload
+        );
+
+        // 2. Destination directory sync fails after rename, verification, and source sync.
+        let staged_dst_fail = staging
+            .stage_stream(
+                Cursor::new(&payload),
+                MAX_UPLOAD_BYTES,
+                DeclaredType::default(),
+            )
+            .unwrap();
+        let dest_dst_fail = ObjectKey::generate();
+        let err = objects
+            .move_with_hooks(
+                &staging,
+                &staged_dst_fail.key,
+                staged_dst_fail.identity,
+                &dest_dst_fail,
+                |src, dst| {
+                    rename_no_replace(
+                        src,
+                        staged_dst_fail.key.as_str(),
+                        dst,
+                        dest_dst_fail.as_str(),
+                    )
+                },
+                || Ok(()),
+                |src| src.sync_dir(),
+                |_| Err(UploadError::Io(ErrorKind::Other)),
+            )
+            .unwrap_err();
+        assert_eq!(err, UploadError::IndeterminateMove);
+        assert!(!src_dir.path().join(staged_dst_fail.key.as_str()).exists());
+        assert_eq!(
+            fs::read(dst_dir.path().join(dest_dst_fail.as_str())).unwrap(),
+            payload
+        );
     }
 
     #[test]
@@ -681,12 +936,15 @@ mod tests {
         // 2. Kernel EXDEV error also refuses as CrossVolume and preserves staged bytes.
         assert_eq!(
             objects
-                .move_with_op(
+                .move_with_hooks(
                     &staging,
                     &staged.key,
                     staged.identity,
                     &ObjectKey::generate(),
                     |_, _| Err(UploadError::CrossVolume),
+                    || Ok(()),
+                    |src| src.sync_dir(),
+                    |dst| dst.sync_dir(),
                 )
                 .unwrap_err(),
             UploadError::CrossVolume
@@ -812,21 +1070,18 @@ mod tests {
             .unwrap();
         let dest_key = ObjectKey::generate();
 
-        // 1. Interrupted fallback move (after linkat, before unlinkat) rolls back destination
-        //    and preserves staged bytes cleanly so a subsequent retry succeeds.
+        // 1. Pre-rename interruption leaves staged bytes intact and destination empty,
+        //    and a retry after interruption succeeds cleanly.
         let err = objects
-            .move_with_op(
+            .move_with_hooks(
                 &staging,
                 &staged.key,
                 staged.identity,
                 &dest_key,
-                |src, dst| {
-                    let s = key_to_cstr(staged.key.as_str())?;
-                    let d = key_to_cstr(dest_key.as_str())?;
-                    link_and_unlink_with_hook(src.dir_fd(), &s, dst.dir_fd(), &d, || {
-                        Err(UploadError::Io(ErrorKind::Interrupted))
-                    })
-                },
+                |_, _| Err(UploadError::Io(ErrorKind::Interrupted)),
+                || Ok(()),
+                |src| src.sync_dir(),
+                |dst| dst.sync_dir(),
             )
             .unwrap_err();
         assert_eq!(err, UploadError::Io(ErrorKind::Interrupted));
@@ -836,8 +1091,33 @@ mod tests {
             payload
         );
 
-        // Retry after simulated interruption succeeds.
-        let moved = objects.move_staged(&staging, &staged, &dest_key).unwrap();
+        // EINTR during atomic rename retries transparently and completes once.
+        let mut rename_attempts = 0usize;
+        let moved = objects
+            .move_with_hooks(
+                &staging,
+                &staged.key,
+                staged.identity,
+                &dest_key,
+                |src, dst| {
+                    renameat_no_replace_with(|| {
+                        rename_attempts += 1;
+                        if rename_attempts == 1 {
+                            Err(rustix::io::Errno::INTR)
+                        } else {
+                            rename_no_replace(src, staged.key.as_str(), dst, dest_key.as_str())
+                                .map_err(|_| rustix::io::Errno::IO)?;
+                            Ok(())
+                        }
+                    })
+                },
+                || Ok(()),
+                |src| src.sync_dir(),
+                |dst| dst.sync_dir(),
+            )
+            .unwrap();
+        assert_eq!(rename_attempts, 2);
+        assert_eq!(moved.identity, staged.identity);
         assert_eq!(
             fs::read(dst_dir.path().join(moved.key.as_str())).unwrap(),
             payload
@@ -866,56 +1146,6 @@ mod tests {
         );
         assert_eq!(
             fs::read(dst_dir.path().join(dest_key.as_str())).unwrap(),
-            payload
-        );
-
-        // 4. Fallback linkat+unlinkat path also enforces no-replace and succeeds cleanly.
-        let fallback_staged = staging
-            .stage_stream(
-                Cursor::new(&payload),
-                MAX_UPLOAD_BYTES,
-                DeclaredType::default(),
-            )
-            .unwrap();
-        assert_eq!(
-            objects
-                .move_with_op(
-                    &staging,
-                    &fallback_staged.key,
-                    fallback_staged.identity,
-                    &dest_key,
-                    |src, dst| {
-                        let s = key_to_cstr(fallback_staged.key.as_str())?;
-                        let d = key_to_cstr(dest_key.as_str())?;
-                        link_and_unlink_no_replace(src.dir_fd(), &s, dst.dir_fd(), &d)
-                    },
-                )
-                .unwrap_err(),
-            UploadError::AlreadyExists
-        );
-        assert_eq!(
-            fs::read(src_dir.path().join(fallback_staged.key.as_str())).unwrap(),
-            payload
-        );
-
-        let fallback_dest = ObjectKey::generate();
-        let fallback_moved = objects
-            .move_with_op(
-                &staging,
-                &fallback_staged.key,
-                fallback_staged.identity,
-                &fallback_dest,
-                |src, dst| {
-                    let s = key_to_cstr(fallback_staged.key.as_str())?;
-                    let d = key_to_cstr(fallback_dest.as_str())?;
-                    link_and_unlink_no_replace(src.dir_fd(), &s, dst.dir_fd(), &d)
-                },
-            )
-            .unwrap();
-        assert_eq!(fallback_moved.identity, fallback_staged.identity);
-        assert!(!src_dir.path().join(fallback_staged.key.as_str()).exists());
-        assert_eq!(
-            fs::read(dst_dir.path().join(fallback_dest.as_str())).unwrap(),
             payload
         );
     }
@@ -1101,6 +1331,11 @@ mod tests {
                         | UploadError::Io(ErrorKind::NotFound),
                     ) => {
                         assert!(!dst_dir.path().join(dest_key.as_str()).exists());
+                    }
+                    Err(UploadError::IndeterminateMove) => {
+                        // Swapper replaced source between pre-check and rename; destination is
+                        // left untouched and unservable for reconciliation.
+                        let _ = fs::remove_file(dst_dir.path().join(dest_key.as_str()));
                     }
                     Err(other) => panic!("unexpected substitution race error: {other:?}"),
                 }

@@ -150,10 +150,23 @@ pub enum UploadError {
     CrossVolume,
     #[error("upload.already_exists")]
     AlreadyExists,
+    #[error("upload.atomic_move_unsupported")]
+    AtomicMoveUnsupported,
+    #[error("upload.indeterminate_move")]
+    IndeterminateMove,
     #[error("upload.invalid_key")]
     InvalidKey,
     #[error("upload.io")]
     Io(ErrorKind),
+}
+
+impl UploadError {
+    /// Returns `true` when an atomic rename succeeded but post-move
+    /// verification or directory sync failed, leaving the destination entry
+    /// untouched and unservable for reconciliation.
+    pub const fn is_indeterminate(self) -> bool {
+        matches!(self, Self::IndeterminateMove)
+    }
 }
 
 impl From<std::io::Error> for UploadError {
@@ -169,7 +182,9 @@ impl From<UploadError> for ActionError {
             UploadError::Io(_)
             | UploadError::UntrustedDirectory
             | UploadError::UntrustedObject
-            | UploadError::CrossVolume => Self::Storage,
+            | UploadError::CrossVolume
+            | UploadError::AtomicMoveUnsupported
+            | UploadError::IndeterminateMove => Self::Storage,
             UploadError::AlreadyExists | UploadError::IdentityMismatch => Self::Conflict,
             UploadError::InvalidLimit
             | UploadError::Empty
@@ -926,9 +941,13 @@ mod tests {
             UploadError::UntrustedDirectory,
             UploadError::UntrustedObject,
             UploadError::CrossVolume,
+            UploadError::AtomicMoveUnsupported,
+            UploadError::IndeterminateMove,
         ] {
             assert_eq!(ActionError::from(err), ActionError::Storage);
         }
+        assert!(UploadError::IndeterminateMove.is_indeterminate());
+        assert!(!UploadError::AlreadyExists.is_indeterminate());
         for err in [UploadError::AlreadyExists, UploadError::IdentityMismatch] {
             assert_eq!(ActionError::from(err), ActionError::Conflict);
         }

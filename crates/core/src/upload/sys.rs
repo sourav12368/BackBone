@@ -3,8 +3,9 @@
 //! All filesystem operations in the upload subsystem go through this module so
 //! directory FDs are validated with `O_DIRECTORY | O_NOFOLLOW`, entries are
 //! accessed strictly relative to verified directory FDs via safe `rustix` APIs,
-//! symlinks are refused, and moves use single-syscall same-volume no-replace
-//! semantics (`renameat_with(..., RenameFlags::NOREPLACE)`).
+//! symlinks are refused, and moves fail closed unless single-syscall
+//! same-volume no-replace rename (`renameat_with(..., RenameFlags::NOREPLACE)`)
+//! is supported.
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -484,12 +485,13 @@ fn fsync_fd(fd: &OwnedFd) -> Result<(), UploadError> {
 }
 
 #[cfg(unix)]
-fn map_move_errno(err: rustix::io::Errno) -> UploadError {
+pub(super) fn map_move_errno(err: rustix::io::Errno) -> UploadError {
     use rustix::io::Errno;
     match err {
         Errno::EXIST => UploadError::AlreadyExists,
         Errno::XDEV => UploadError::CrossVolume,
         Errno::NOENT => UploadError::Io(ErrorKind::NotFound),
+        Errno::NOSYS | Errno::INVAL | Errno::NOTSUP => UploadError::AtomicMoveUnsupported,
         Errno::LOOP | Errno::ISDIR | Errno::NOTDIR => UploadError::UntrustedObject,
         other => map_errno(other),
     }
@@ -502,66 +504,23 @@ fn renameat_no_replace_raw(
     dst_dir_fd: &OwnedFd,
     dst_name: &CStr,
 ) -> Result<(), UploadError> {
-    use rustix::fs::{RenameFlags, renameat_with};
-    use rustix::io::{Errno, retry_on_intr};
-
-    match retry_on_intr(|| {
-        renameat_with(
+    renameat_no_replace_with(|| {
+        rustix::fs::renameat_with(
             src_dir_fd,
             src_name,
             dst_dir_fd,
             dst_name,
-            RenameFlags::NOREPLACE,
+            rustix::fs::RenameFlags::NOREPLACE,
         )
-    }) {
-        Ok(()) => Ok(()),
-        Err(Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) => {
-            link_and_unlink_no_replace(src_dir_fd, src_name, dst_dir_fd, dst_name)
-        }
-        Err(err) => Err(map_move_errno(err)),
-    }
+    })
 }
 
 #[cfg(unix)]
-pub(super) fn link_and_unlink_no_replace(
-    src_dir_fd: &OwnedFd,
-    src_name: &CStr,
-    dst_dir_fd: &OwnedFd,
-    dst_name: &CStr,
-) -> Result<(), UploadError> {
-    link_and_unlink_with_hook(src_dir_fd, src_name, dst_dir_fd, dst_name, || Ok(()))
-}
-
-#[cfg(unix)]
-pub(super) fn link_and_unlink_with_hook<F>(
-    src_dir_fd: &OwnedFd,
-    src_name: &CStr,
-    dst_dir_fd: &OwnedFd,
-    dst_name: &CStr,
-    after_link_hook: F,
-) -> Result<(), UploadError>
+pub(super) fn renameat_no_replace_with<F>(mut rename_call: F) -> Result<(), UploadError>
 where
-    F: FnOnce() -> Result<(), UploadError>,
+    F: FnMut() -> rustix::io::Result<()>,
 {
-    use rustix::fs::{AtFlags, linkat};
-    use rustix::io::retry_on_intr;
-
-    retry_on_intr(|| linkat(src_dir_fd, src_name, dst_dir_fd, dst_name, AtFlags::empty()))
-        .map_err(map_move_errno)?;
-
-    if let Err(err) = after_link_hook() {
-        let _ = unlinkat_entry(dst_dir_fd, dst_name);
-        return Err(err);
-    }
-
-    if let Err(err) = unlinkat_entry(src_dir_fd, src_name) {
-        // Roll back the destination link so an interrupted unlink preserves the
-        // single staged copy without leaving a duplicate in destination.
-        let _ = unlinkat_entry(dst_dir_fd, dst_name);
-        return Err(err);
-    }
-
-    Ok(())
+    rustix::io::retry_on_intr(&mut rename_call).map_err(map_move_errno)
 }
 
 #[cfg(not(unix))]
