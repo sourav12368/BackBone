@@ -2007,7 +2007,8 @@ async fn reconcile_page_applies_multiple_pages_completed_tasks_company_isolation
     .await
     .unwrap();
     assert_eq!(rows.len(), 6);
-    let projected: Vec<(Uuid, Uuid, i64, Option<Uuid>, Option<String>, bool)> = rows
+    type ProjectedRow = (Uuid, Uuid, i64, Option<Uuid>, Option<String>, bool);
+    let projected: Vec<ProjectedRow> = rows
         .into_iter()
         .map(|r| {
             (
