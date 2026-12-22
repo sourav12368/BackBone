@@ -19,4 +19,4 @@ icon = "my_work"
 
 [events]
 publishes = ["task.completed","task.overdue","duty.changed","task.reconciled"]
-listens = []
+listens = ["task.created","task.updated","task.moved"]

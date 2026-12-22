@@ -1,4 +1,6 @@
 use backbone_core::db;
+#[cfg(test)]
+mod overdue_flow_tests;
 mod plugins;
 #[cfg(test)]
 mod scheduled_duties_tests;
@@ -43,7 +45,7 @@ async fn start() -> std::io::Result<()> {
     plugins::register_screens();
     plugins::register_calls()?;
     let routes = backbone_web::router(pool.clone())?;
-    backbone_worker::start(pool.clone())?;
+    backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
     plugins::start_scheduler(pool);
     axum::serve(
         listener,
