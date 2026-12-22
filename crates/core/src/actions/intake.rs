@@ -1,4 +1,4 @@
-//! Signed intake sources (decision 0042).
+//! Signed intake sources (decision 0043).
 //!
 //! A web form or a lead-ads connection files records without a person at the keyboard. It
 //! proves who it is by signing the request body with a shared secret. A verified request

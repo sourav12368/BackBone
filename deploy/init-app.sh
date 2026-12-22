@@ -131,7 +131,7 @@ GRANT SELECT (
 GRANT INSERT (id, created_by, company_id, size_bytes) ON file_object TO app;
 GRANT UPDATE (detected_type, state, storage_key, ready_at) ON file_object TO app;
 
--- Signed intake sources (decision 0042). The app never deletes a source or a delivery
+-- Signed intake sources (decision 0043). The app never deletes a source or a delivery
 -- record; a source is revoked, and its sealed secret is never rewritten.
 REVOKE ALL ON intake_source, intake_delivery FROM app;
 GRANT SELECT (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at, created_at, updated_at) ON intake_source TO app;

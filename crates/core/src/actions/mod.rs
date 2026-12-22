@@ -79,7 +79,7 @@ pub enum AuthorityKind {
     /// A recurring duty acting as the person who delegated it (decision 0037).
     Scheduled,
     /// A request signed by a connected intake source, acting as the person who connected it
-    /// (decision 0042).
+    /// (decision 0043).
     SignedSource,
     /// A person proved by a reset code and a fresh authenticator code.
     ResetVerified,

@@ -1,5 +1,5 @@
 //! Leads that arrive without a person at the keyboard: a signed web form and Meta lead
-//! ads (decision 0042). The request is verified in core, then one action files the lead
+//! ads (decision 0043). The request is verified in core, then one action files the lead
 //! as the person who connected the source.
 use crate::lead::{NewLead, insert_lead};
 use crate::pipeline::clean_name;

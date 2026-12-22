@@ -1,5 +1,5 @@
 //! Public intake routes. A request is trusted only because its body carries a valid HMAC
-//! signature from a connected source (decision 0042); there is no cookie and no session.
+//! signature from a connected source (decision 0043); there is no cookie and no session.
 use axum::{
     Router,
     body::Bytes,

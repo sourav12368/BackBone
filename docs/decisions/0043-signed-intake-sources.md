@@ -1,4 +1,4 @@
-# 0042: Signed intake sources
+# 0043: Signed intake sources
 
 - Status: Proposed
 - Date: 2026-12-22
