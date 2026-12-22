@@ -12,8 +12,11 @@ pub const SYSTEM_ACTIONS: [&str; 5] = [
     "whatsapp.outbound_finish",
     "reports.digest_build_due",
     "reports.digest_mark",
-    "reports.digest_claim",
+    "reports.digest_whatsapp_send",
 ];
+
+/// The actor background actions run as.
+pub const ACTOR: Uuid = deliveries::EVENT_WORKER;
 
 pub(super) async fn authorize_dispatch(
     action_name: &str,
@@ -25,7 +28,7 @@ pub(super) async fn authorize_dispatch(
     let (plugin, _) = action_name.split_once('.').ok_or(ActionError::Invalid)?;
     require_plugin_enabled(plugin, tx).await?;
     Ok(Access {
-        actor: deliveries::EVENT_WORKER,
+        actor: ACTOR,
         scope: Scope::Own,
         session_id: None,
         consumer: None,
