@@ -4724,9 +4724,9 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
     // A plain form is redirected back to a page of the same plugin, and only to one.
     for (back, location) in [
         ("board", "/app/reports/board"),
-        ("", "/app/reports/"),
-        ("//evil.example", "/app/reports/"),
-        ("..%2F..%2Fevil", "/app/reports/"),
+        ("", "/app/reports"),
+        ("//evil.example", "/app/reports"),
+        ("..%2F..%2Fevil", "/app/reports"),
     ] {
         let body = format!("task=card-1&to=done&back={back}");
         let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
@@ -4774,4 +4774,218 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+type Seen = (String, i64, Vec<(String, String)>);
+static UPLOADS: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
+
+fn stub_upload<'a>(
+    _: &'a backbone_core::actions::Ctx<'a>,
+    fields: &'a [(String, String)],
+    pending: backbone_core::screens::PendingUpload,
+) -> backbone_core::screens::UploadFuture<'a> {
+    Box::pin(async move {
+        UPLOADS
+            .lock()
+            .unwrap()
+            .push((pending.name, pending.size_bytes, fields.to_vec()));
+        if fields
+            .iter()
+            .any(|(key, value)| key == "task" && value == "refuse")
+        {
+            return Err(backbone_core::actions::ActionError::Denied);
+        }
+        Ok(())
+    })
+}
+
+fn stub_download<'a>(
+    _: &'a backbone_core::actions::Ctx<'a>,
+    id: &'a str,
+) -> backbone_core::screens::DownloadFuture<'a> {
+    Box::pin(async move {
+        if id != "one" {
+            return Err(backbone_core::actions::ActionError::NotFound);
+        }
+        let path = std::env::temp_dir().join(format!("bb-web-download-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
+        )
+        .unwrap();
+        Ok(backbone_core::screens::DownloadFile {
+            name: "Plan \"v2\"\r\nX: y é.png".into(),
+            content_type: "image/png",
+            size_bytes: 11,
+            file: std::fs::File::open(path).unwrap(),
+        })
+    })
+}
+
+fn multipart_body(boundary: &str, fields: &[(&str, &str)], file: Option<(&str, &[u8])>) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some((filename, bytes)) = file {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn plugin_uploads_are_checked_before_the_plugin_sees_them_and_downloads_cannot_be_run(
+    pool: PgPool,
+) {
+    use backbone_core::actions::files::FileStores;
+    let root = std::env::temp_dir().join(format!("bb-web-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    FileStores::open(&root).unwrap().install();
+    backbone_core::screens::register_files(
+        "leads",
+        backbone_core::screens::FileHooks {
+            upload: stub_upload,
+            download: stub_download,
+        },
+    );
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+    for plugin in ["my_work", "leads"] {
+        let (status, _) = send(
+            &router,
+            post(
+                "/api/plugins",
+                Some(&cookie),
+                vec![ORIGIN],
+                &format!("plugin={plugin}&enabled=true"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let png = [
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..],
+        &[7u8; 40][..],
+    ]
+    .concat();
+    let b = "XBOUNDARYX";
+    let up = |origins: Vec<&'static str>, cookie: Option<&'static str>, body: Vec<u8>| {
+        let router = router.clone();
+        async move { send_multipart(&router, "/app/leads/upload", cookie, origins, b, body).await }
+    };
+    let cookie: &'static str = Box::leak(cookie.into_boxed_str());
+
+    // A good upload reaches the plugin with the fields (but not `back`), and bounces back.
+    let good = multipart_body(
+        b,
+        &[("task", "t1"), ("back", "task/t1")],
+        Some(("plan.png", &png)),
+    );
+    let (status, headers, _) = up(vec![ORIGIN], Some(cookie), good.clone()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::LOCATION], "/app/leads/task/t1");
+    {
+        let seen = UPLOADS.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!((last.0.as_str(), last.1), ("plan.png", png.len() as i64));
+        assert_eq!(last.2, vec![("task".to_owned(), "t1".to_owned())]);
+    }
+    // Staged bytes are always discarded.
+    let leftovers = std::fs::read_dir(root.join("staging")).unwrap().count();
+    assert_eq!(leftovers, 0);
+
+    let count = || UPLOADS.lock().unwrap().len();
+    let before = count();
+    // Wrong origin, no session, no file, unknown plugin, not an image/PDF: the plugin never runs.
+    assert_eq!(
+        up(vec!["https://evil.example"], Some(cookie), good.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        up(vec![ORIGIN], None, good.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        up(
+            vec![ORIGIN],
+            Some(cookie),
+            multipart_body(b, &[("task", "t1")], None)
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send_multipart(
+            &router,
+            "/app/nothing/upload",
+            Some(cookie),
+            vec![ORIGIN],
+            b,
+            good.clone()
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let text = multipart_body(b, &[("task", "t1")], Some(("a.png", b"just some text")));
+    assert_eq!(
+        up(vec![ORIGIN], Some(cookie), text).await.0,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let big = [&png[..8], &vec![0u8; 10 * 1024 * 1024][..]].concat();
+    let too_big = multipart_body(b, &[("task", "t1")], Some(("big.png", &big)));
+    assert_eq!(
+        up(vec![ORIGIN], Some(cookie), too_big).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(count(), before);
+    assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0);
+    // The plugin's own refusal is passed on, and the staged bytes are still discarded.
+    let refused = multipart_body(b, &[("task", "refuse")], Some(("p.png", &png)));
+    assert_eq!(
+        up(vec![ORIGIN], Some(cookie), refused).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0);
+
+    // Downloads: attachment, nosniff, no caching, a safe generated name plus an encoded real one.
+    let (status, headers, body) =
+        send_bytes(&router, get("/app/leads/download/one", Some(cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), 11);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    let disposition = headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(disposition.starts_with("attachment; filename=\"attachment.png\"; filename*=UTF-8''"));
+    assert!(disposition.is_ascii() && !disposition.contains('\r') && !disposition.contains('\n'));
+    assert!(disposition.contains("Plan%20%22v2%22%0D%0AX%3A%20y%20%C3%A9.png"));
+    assert_eq!(
+        send_bytes(&router, get("/app/leads/download/two", Some(cookie)))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send_bytes(&router, get("/app/leads/download/one", None))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

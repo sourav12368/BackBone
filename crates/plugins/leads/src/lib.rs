@@ -12,6 +12,7 @@ pub mod intake;
 pub mod lead;
 pub mod merge;
 pub mod pipeline;
+pub mod queries;
 pub mod radar;
 pub mod reassign;
 pub mod screens;

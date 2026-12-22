@@ -1,12 +1,14 @@
 //! Screens for the web crate to render (decision 0039). They read through the same
 //! authorised queries as everything else, so scope and company are decided there.
 use crate::actions::board::Column;
-use crate::queries::{TaskFilter, calendar, list_tasks};
+use crate::queries::{TaskFilter, calendar, list_tasks, task_detail};
 use backbone_core::actions::run;
 use backbone_core::actions::{ActionError, Ctx};
 use backbone_core::screens::{
-    Block, BoardCard, BoardColumn, Cell, Screen, ScreenActionFuture, ScreenFuture,
+    Block, BoardCard, BoardColumn, Cell, DownloadFile, DownloadFuture, FileHooks, FileRow,
+    PendingUpload, Screen, ScreenActionFuture, ScreenFuture, UploadFuture,
 };
+use uuid::Uuid;
 
 fn status_label(status: &str) -> &'static str {
     match status {
@@ -51,7 +53,10 @@ async fn tasks(ctx: &Ctx<'_>, rest: &str) -> Result<Screen, ActionError> {
         .into_iter()
         .map(|task| {
             vec![
-                Cell::Text(task.title),
+                Cell::Link {
+                    text: task.title,
+                    to: format!("task/{}", task.id),
+                },
                 Cell::Text(task.due_on),
                 Cell::Label(status_label(&task.status)),
                 if task.overdue {
@@ -249,6 +254,136 @@ async fn month(ctx: &Ctx<'_>, month: &str) -> Result<Screen, ActionError> {
     })
 }
 
+/// `1.2 MB`, `340 KB` or `12 B`: for display only.
+fn size_text(bytes: i64) -> String {
+    const KB: i64 = 1024;
+    const MB: i64 = 1024 * 1024;
+    if bytes >= MB {
+        format!("{}.{} MB", bytes / MB, (bytes % MB) * 10 / MB)
+    } else if bytes >= KB {
+        format!("{} KB", bytes / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// One task with its files and a form to add another.
+async fn task_page(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
+    let task: Uuid = id.parse().map_err(|_| ActionError::Invalid)?;
+    let detail = task_detail(ctx, task).await?;
+    Ok(Screen {
+        title: "projects-task-title",
+        blocks: vec![
+            Block::Section(Cell::Text(detail.title)),
+            Block::Section(Cell::Text(detail.due_on)),
+            Block::Link {
+                label: "projects-tasks-title",
+                to: "tasks".to_owned(),
+            },
+            Block::Heading("projects-files-title"),
+            Block::Files {
+                field: "task",
+                item: detail.id.to_string(),
+                back: format!("task/{}", detail.id),
+                items: detail
+                    .files
+                    .into_iter()
+                    .map(|file| FileRow {
+                        size: size_text(file.size_bytes),
+                        to: format!("download/{}", file.attachment),
+                        name: file.name,
+                    })
+                    .collect(),
+                empty: "projects-files-empty",
+            },
+        ],
+    })
+}
+
+/// Stores an upload that is already in staging: reserve, stage, scan, move and publish. Any
+/// failure after the reservation abandons the attachment so its quota comes back; the caller
+/// discards the staged bytes either way.
+async fn store_upload(
+    ctx: &Ctx<'_>,
+    fields: &[(String, String)],
+    upload: PendingUpload,
+) -> Result<(), ActionError> {
+    use crate::actions::files::{
+        Abandon, AttachmentInput, Publish, Reserve, ReserveInput, Stage, StageInput,
+    };
+    use backbone_core::actions::files::{Promotion, scan_and_promote};
+    let mut tasks = fields.iter().filter(|(key, _)| key == "task");
+    let task: Uuid = match (tasks.next(), tasks.next()) {
+        (Some((_, value)), None) => value.parse().map_err(|_| ActionError::Invalid)?,
+        _ => return Err(ActionError::Invalid),
+    };
+    let reserved = run::<Reserve>(
+        ctx,
+        ReserveInput {
+            task,
+            name: upload.name.clone(),
+            size_bytes: upload.size_bytes,
+        },
+    )
+    .await?;
+    let pick = AttachmentInput {
+        attachment: reserved.attachment,
+    };
+    let outcome = async {
+        let staged = run::<Stage>(
+            ctx,
+            StageInput {
+                attachment: reserved.attachment,
+                staging_key: upload.staging_key.as_str().to_owned(),
+            },
+        )
+        .await?;
+        let key = backbone_core::upload::ObjectKey::parse(&staged.object_key)
+            .map_err(|_| ActionError::Storage)?;
+        match scan_and_promote(&upload.staging_key, &key).await {
+            Promotion::Moved => run::<Publish>(ctx, pick.clone()).await,
+            Promotion::Infected => Err(ActionError::Denied),
+            Promotion::Failed => Err(ActionError::Storage),
+        }
+    }
+    .await;
+    if outcome.is_err() {
+        // Best effort: the reservation expires on its own if this does not run.
+        let _ = run::<Abandon>(ctx, pick).await;
+    }
+    outcome
+}
+
+fn upload<'a>(
+    ctx: &'a Ctx<'a>,
+    fields: &'a [(String, String)],
+    pending: PendingUpload,
+) -> UploadFuture<'a> {
+    Box::pin(store_upload(ctx, fields, pending))
+}
+
+fn download<'a>(ctx: &'a Ctx<'a>, id: &'a str) -> DownloadFuture<'a> {
+    Box::pin(async move {
+        let attachment: Uuid = id.parse().map_err(|_| ActionError::Invalid)?;
+        let got = run::<crate::actions::files::Fetch>(
+            ctx,
+            crate::actions::files::AttachmentInput { attachment },
+        )
+        .await?;
+        let key = got.key.as_ref().ok_or(ActionError::Storage)?;
+        let file = backbone_core::actions::files::open_object(key)?;
+        Ok(DownloadFile {
+            name: got.name,
+            content_type: got.content_type,
+            size_bytes: u64::try_from(got.size_bytes).map_err(|_| ActionError::Storage)?,
+            file,
+        })
+    })
+}
+
+/// What the web layer calls for uploads and downloads on Projects screens.
+pub const FILE_HOOKS: FileHooks = FileHooks { upload, download };
+
 /// The screen for a sub-path of the Projects area. The home page is the task list.
 pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
     Box::pin(async move {
@@ -259,10 +394,12 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
             other => match (
                 other.strip_prefix("calendar/"),
                 other.strip_prefix("tasks/"),
+                other.strip_prefix("task/"),
             ) {
-                (Some(value), _) => month(ctx, value).await,
-                (None, Some(rest)) => tasks(ctx, rest).await,
-                (None, None) => Err(ActionError::NotFound),
+                (Some(value), _, _) => month(ctx, value).await,
+                (None, Some(rest), _) => tasks(ctx, rest).await,
+                (None, None, Some(id)) => task_page(ctx, id).await,
+                (None, None, None) => Err(ActionError::NotFound),
             },
         }
     })

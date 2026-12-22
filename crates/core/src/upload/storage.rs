@@ -104,6 +104,30 @@ impl PrivateObjectDir {
         })
     }
 
+    /// Re-verify an object an earlier request moved into place: an owner-only regular file with
+    /// exactly `byte_count` bytes. Used to mark a file ready only for bytes that are really there.
+    pub fn adopt(&self, key: &ObjectKey, byte_count: u64) -> Result<MovedObject, UploadError> {
+        self.dir.verify()?;
+        let fd = self.dir.open_read_nofollow(key.as_str())?;
+        let identity =
+            verify_owner_only_regular_file(&fd, &self.dir, key.as_str(), Some(byte_count))?;
+        Ok(MovedObject {
+            source_key: StagingKey::generate(),
+            key: key.clone(),
+            byte_count,
+            identity,
+        })
+    }
+
+    /// Open an object for reading. Refuses symlinks and anything that is not an owner-only
+    /// regular file.
+    pub fn open_object(&self, key: &ObjectKey) -> Result<std::fs::File, UploadError> {
+        self.dir.verify()?;
+        let fd = self.dir.open_read_nofollow(key.as_str())?;
+        verify_owner_only_regular_file(&fd, &self.dir, key.as_str(), None)?;
+        Ok(std::fs::File::from(fd))
+    }
+
     #[cfg(test)]
     pub(super) fn with_simulated_dev(&self, dev: u64) -> Self {
         Self {

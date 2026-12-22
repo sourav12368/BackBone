@@ -69,7 +69,7 @@ async fn leads_shown(pool: &PgPool, hash: &'static [u8; 32]) -> Vec<String> {
                 .into_iter()
                 .filter_map(|mut row| match row.remove(0) {
                     Cell::Text(name) => Some(name),
-                    Cell::Label(_) => None,
+                    Cell::Label(_) | Cell::Link { .. } => None,
                 })
                 .collect();
         }

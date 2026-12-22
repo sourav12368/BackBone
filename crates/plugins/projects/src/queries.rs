@@ -71,6 +71,78 @@ pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow
     Ok(rows)
 }
 
+/// Projects the caller works on, by name, for a destination picker. Needs `projects.edit`.
+pub async fn my_projects(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.edit", &mut tx).await?;
+    let rows = sqlx::query!(
+        "SELECT p.id, p.name FROM projects_project p
+         JOIN projects_member m ON m.project_id = p.id AND m.person_id = $1
+         JOIN person me ON me.id = $1 AND me.company_id = p.company_id
+         ORDER BY p.name, p.id LIMIT 200",
+        access.actor
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaskFile {
+    pub attachment: Uuid,
+    pub name: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaskDetail {
+    pub id: Uuid,
+    pub title: String,
+    pub due_on: String,
+    pub status: String,
+    /// Readable attachments only: reserved, quarantined, failed and unlinked ones are not shown.
+    pub files: Vec<TaskFile>,
+}
+
+/// One task and its readable files, for a caller who is a current member of its project.
+/// Anything else, including a task in another company, is `NotFound`.
+pub async fn task_detail(ctx: &Ctx<'_>, task: Uuid) -> Result<TaskDetail, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
+    crate::attachments::check_task(&access, task, &mut tx).await?;
+    let row = sqlx::query!(
+        r#"SELECT title, due_on::text AS "due_on!", status FROM projects_task WHERE id=$1"#,
+        task
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let files = sqlx::query!(
+        "SELECT a.id, a.name, f.size_bytes FROM projects_attachment a
+         JOIN file_object f ON f.id = a.file_id
+         WHERE a.task_id=$1 AND a.unlinked_at IS NULL AND f.state='ready'
+         ORDER BY a.created_at, a.id LIMIT 100",
+        task
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| TaskFile {
+        attachment: r.id,
+        name: r.name,
+        size_bytes: r.size_bytes,
+    })
+    .collect();
+    tx.commit().await?;
+    Ok(TaskDetail {
+        id: task,
+        title: row.title,
+        due_on: row.due_on,
+        status: row.status,
+        files,
+    })
+}
+
 fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::Own => "own",

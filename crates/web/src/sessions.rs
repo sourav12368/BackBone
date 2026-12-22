@@ -170,6 +170,7 @@ pub(crate) fn build(
         .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
         .route("/app/{id}/do/{action}", post(screens::plugin_do))
+        .route("/app/{id}/download/{item}", get(screens::plugin_download))
         .route("/app/{id}/{*page}", get(screens::plugin_page))
         .route("/assets/board.js", get(board_js))
         .route("/assets/theme.css", get(theme_css))
@@ -183,17 +184,26 @@ pub(crate) fn build(
             get(screens::brand).post(screens::save_brand),
         )
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
-    Ok(regular.merge(brand_routes).with_state(Arc::new(Auth {
-        kit,
-        pool,
-        origin,
-        key,
-        limit: limit(),
-        requests: limit(),
-        confirmations: limit(),
-        exports: limit(),
-        erasures: limit(),
-    })))
+    // One file of at most MAX_UPLOAD_BYTES plus its fields and framing.
+    let upload_routes = Router::new()
+        .route("/app/{id}/upload", post(screens::plugin_upload))
+        .layer(DefaultBodyLimit::max(
+            backbone_core::upload::MAX_UPLOAD_BYTES as usize + 64 * 1024,
+        ));
+    Ok(regular
+        .merge(brand_routes)
+        .merge(upload_routes)
+        .with_state(Arc::new(Auth {
+            kit,
+            pool,
+            origin,
+            key,
+            limit: limit(),
+            requests: limit(),
+            confirmations: limit(),
+            exports: limit(),
+            erasures: limit(),
+        })))
 }
 
 async fn effective_brand(auth: &Auth, headers: &HeaderMap) -> Result<BrandOverride, StatusCode> {
@@ -301,6 +311,7 @@ fn plugin_failure(error: ActionError) -> StatusCode {
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::PluginDisabled => StatusCode::NOT_FOUND,
         ActionError::Invalid => StatusCode::BAD_REQUEST,
+        ActionError::Conflict => StatusCode::CONFLICT,
         _ => StatusCode::FORBIDDEN,
     }
 }

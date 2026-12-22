@@ -358,6 +358,55 @@ impl Action for Connect {
     }
 }
 
+static INSTALLED: std::sync::OnceLock<FieldKey> = std::sync::OnceLock::new();
+
+/// Keep the install's field key for screens, which have no way to be handed it. Call once at
+/// start-up; a second call is ignored.
+pub fn install_field_key(key: FieldKey) {
+    let _ = INSTALLED.set(key);
+}
+
+/// The key given to [`install_field_key`], if it has been.
+pub fn installed_field_key() -> Option<&'static FieldKey> {
+    INSTALLED.get()
+}
+
+/// A fresh source id and secret (as hex) for a form that shows the secret before it is saved
+/// with [`connect_with`]. The secret is not stored anywhere until then.
+pub fn new_secret() -> Result<(Uuid, Zeroizing<String>), ActionError> {
+    let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
+    getrandom::fill(secret.as_mut()).map_err(|_| ActionError::Storage)?;
+    Ok((Uuid::now_v7(), Zeroizing::new(hex::encode(secret.as_ref()))))
+}
+
+/// Connect a source with an id and secret made by [`new_secret`].
+pub async fn connect_with(
+    ctx: &Ctx<'_>,
+    key: &FieldKey,
+    plugin: &str,
+    kind: &str,
+    name: &str,
+    id: Uuid,
+    secret_hex: &str,
+) -> Result<(), ActionError> {
+    let mut secret = Zeroizing::new(vec![0u8; SECRET_BYTES]);
+    hex::decode_to_slice(secret_hex.trim().as_bytes(), secret.as_mut())
+        .map_err(|_| ActionError::Invalid)?;
+    let sealed = key.seal("intake.secret", id, secret.as_ref())?;
+    run::<Connect>(
+        ctx,
+        ConnectInput {
+            id,
+            plugin: plugin.into(),
+            kind: kind.into(),
+            name: name.into(),
+            sealed,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Connect a new source. Returns its id and its secret as hex, shown once to the person
 /// connecting it; only the sealed form is stored.
 pub async fn connect(

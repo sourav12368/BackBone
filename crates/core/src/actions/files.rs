@@ -19,11 +19,63 @@ pub enum ScanResult {
     Unavailable,
 }
 
-/// Scans staged bytes with the scanner named by `SCAN_SOCKET` (decision 0038). The socket
-/// client has its own review and is not built yet, so this fails closed whether or not the
-/// setting exists: nothing can become `ready` through the real path until it lands.
-pub fn scan_staged() -> ScanResult {
-    ScanResult::Unavailable
+/// How long the whole scan may take before it counts as unavailable.
+const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Scans a staged file with the scanner at the socket named by `SCAN_SOCKET` (decision 0038).
+/// With the setting unset, or the scanner failing, refusing or timing out, the answer is
+/// `Unavailable` and the file stays where it is.
+pub async fn scan(file: std::fs::File) -> ScanResult {
+    match std::env::var_os("SCAN_SOCKET") {
+        Some(path) if !path.is_empty() => {
+            scan_at(std::path::Path::new(&path), file, SCAN_TIMEOUT).await
+        }
+        _ => ScanResult::Unavailable,
+    }
+}
+
+/// The clamd `INSTREAM` exchange: the bytes go in length-prefixed chunks, a zero length ends
+/// them, and the answer is `stream: OK`, `stream: <name> FOUND` or an error. Anything else, and
+/// any I/O failure, is `Unavailable`: a file is only clean if the scanner said so.
+pub async fn scan_at(
+    socket: &std::path::Path,
+    file: std::fs::File,
+    timeout: std::time::Duration,
+) -> ScanResult {
+    match tokio::time::timeout(timeout, instream(socket, file)).await {
+        Ok(Ok(result)) => result,
+        _ => ScanResult::Unavailable,
+    }
+}
+
+async fn instream(socket: &std::path::Path, file: std::fs::File) -> std::io::Result<ScanResult> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket).await?;
+    stream.write_all(b"zINSTREAM\0").await?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&(n as u32).to_be_bytes()).await?;
+        stream.write_all(&buf[..n]).await?;
+    }
+    stream.write_all(&0u32.to_be_bytes()).await?;
+    stream.flush().await?;
+    let mut answer = Vec::new();
+    // The reply is short; bound it so a misbehaving peer cannot make us buffer without end.
+    stream.take(4096).read_to_end(&mut answer).await?;
+    let text = String::from_utf8_lossy(&answer);
+    let text = text.trim_end_matches(['\0', '\n']);
+    Ok(if text == "stream: OK" {
+        ScanResult::Clean
+    } else if text.ends_with(" FOUND") {
+        ScanResult::Infected
+    } else {
+        ScanResult::Unavailable
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +273,26 @@ pub async fn expire_reserved(
     Ok(released.rows_affected())
 }
 
+/// Maintenance for every company, run by the process itself with no person: fail reservations
+/// older than `max_age_secs` that never got bytes, so their quota comes back. Returns how many.
+pub async fn expire_all_reserved(
+    pool: &sqlx::PgPool,
+    max_age_secs: i64,
+) -> Result<u64, ActionError> {
+    if max_age_secs < 60 {
+        return Err(ActionError::Invalid);
+    }
+    let released = sqlx::query!(
+        "UPDATE file_object SET state='failed'
+         WHERE state='reserved'
+           AND created_at < clock_timestamp() - make_interval(secs => $1::double precision)",
+        max_age_secs as f64
+    )
+    .execute(pool)
+    .await?;
+    Ok(released.rows_affected())
+}
+
 /// The file's metadata, or `NotFound` whether it is missing or belongs to another company.
 pub async fn info(access: &Access, tx: &mut Tx<'_>, id: Uuid) -> Result<FileInfo, ActionError> {
     session_only(access)?;
@@ -256,6 +328,206 @@ pub fn promote_bytes(
     objects
         .move_staged(staging, staged, key)
         .map_err(|_| ActionError::Conflict)
+}
+
+/// Where file bytes live: a private staging directory and a private object directory on the
+/// same volume, set once when the process starts.
+#[derive(Clone)]
+pub struct FileStores {
+    pub staging: PrivateStagingDir,
+    pub objects: PrivateObjectDir,
+}
+
+static STORES: std::sync::RwLock<Option<std::sync::Arc<FileStores>>> = std::sync::RwLock::new(None);
+
+impl FileStores {
+    /// Opens `<FILES_DIR>/staging` and `<FILES_DIR>/objects`, creating them owner-only if they
+    /// are missing. `None` when `FILES_DIR` is unset: uploads are then off.
+    pub fn from_env() -> Result<Option<Self>, ActionError> {
+        let Some(root) = std::env::var_os("FILES_DIR").filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        Self::open(std::path::Path::new(&root)).map(Some)
+    }
+
+    /// Opens `<root>/staging` and `<root>/objects`, creating them owner-only if missing.
+    pub fn open(root: &std::path::Path) -> Result<Self, ActionError> {
+        use std::os::unix::fs::DirBuilderExt;
+        let make = |name: &str| -> Result<std::path::PathBuf, ActionError> {
+            let path = root.join(name);
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&path).map_err(|_| ActionError::Storage)?;
+            Ok(path)
+        };
+        let staging =
+            PrivateStagingDir::open(make("staging")?).map_err(|_| ActionError::Storage)?;
+        let objects = PrivateObjectDir::open(make("objects")?).map_err(|_| ActionError::Storage)?;
+        Ok(Self { staging, objects })
+    }
+
+    /// Makes these the stores every file action uses.
+    pub fn install(self) {
+        *STORES.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(self));
+    }
+
+    /// The installed stores, or `Unavailable`-style failure when uploads are off.
+    pub fn current() -> Result<std::sync::Arc<Self>, ActionError> {
+        STORES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(ActionError::Storage)
+    }
+}
+
+/// Staged bytes that a person's request wrote are checked again and recorded as quarantined
+/// for this file, under a fresh object key that is returned. Repeating it for a file that is
+/// already quarantined is a `Conflict`, because the first call chose the key.
+pub async fn stage_uploaded(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    staging_key: &crate::upload::StagingKey,
+) -> Result<ObjectKey, ActionError> {
+    let stores = FileStores::current()?;
+    let staged = stores
+        .staging
+        .adopt(staging_key)
+        .map_err(|_| ActionError::Invalid)?;
+    let key = ObjectKey::generate();
+    quarantine(access, tx, id, &staged, &key).await?;
+    Ok(key)
+}
+
+/// The key a quarantined file will be moved to, or `NotFound`.
+pub async fn quarantined_key(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    id: Uuid,
+) -> Result<ObjectKey, ActionError> {
+    session_only(access)?;
+    let company = access.company_id(tx).await?;
+    let row = lock(tx, id, company).await?;
+    match (row.state, row.storage_key) {
+        (FileState::Quarantined, Some(key)) => {
+            ObjectKey::parse(&key).map_err(|_| ActionError::Storage)
+        }
+        _ => Err(ActionError::NotFound),
+    }
+}
+
+/// Marks a quarantined file ready once its bytes are really in the object directory at the
+/// recorded key with the reserved size. Repeating it does nothing.
+pub async fn publish(access: &Access, tx: &mut Tx<'_>, id: Uuid) -> Result<(), ActionError> {
+    session_only(access)?;
+    let company = access.company_id(tx).await?;
+    let row = lock(tx, id, company).await?;
+    let key = match (&row.state, &row.storage_key) {
+        (FileState::Ready, _) => return Ok(()),
+        (FileState::Quarantined, Some(key)) => {
+            ObjectKey::parse(key).map_err(|_| ActionError::Storage)?
+        }
+        _ => return Err(ActionError::Conflict),
+    };
+    let size = u64::try_from(row.size_bytes).map_err(|_| ActionError::Storage)?;
+    let moved = FileStores::current()?
+        .objects
+        .adopt(&key, size)
+        .map_err(|_| ActionError::Conflict)?;
+    mark_ready(access, tx, id, &moved).await
+}
+
+/// How a scan-and-move attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Promotion {
+    /// Clean, and now at its object key.
+    Moved,
+    Infected,
+    /// The scanner could not say, or the bytes could not be checked or moved.
+    Failed,
+}
+
+/// Scans the staged bytes and, only if the scan says clean, moves them to `object_key`.
+/// Touches no database: call it between the transaction that quarantined the file and the one
+/// that publishes it.
+pub async fn scan_and_promote(
+    staging_key: &crate::upload::StagingKey,
+    object_key: &ObjectKey,
+) -> Promotion {
+    let Ok(stores) = FileStores::current() else {
+        return Promotion::Failed;
+    };
+    let Ok(staged) = stores.staging.adopt(staging_key) else {
+        return Promotion::Failed;
+    };
+    let Ok(handle) = stores.staging.open_staged(staging_key) else {
+        return Promotion::Failed;
+    };
+    match scan(handle).await {
+        ScanResult::Infected => Promotion::Infected,
+        ScanResult::Unavailable => Promotion::Failed,
+        ScanResult::Clean => {
+            match promote_bytes(
+                &stores.staging,
+                &stores.objects,
+                &staged,
+                object_key,
+                ScanResult::Clean,
+            ) {
+                Ok(_) => Promotion::Moved,
+                Err(_) => Promotion::Failed,
+            }
+        }
+    }
+}
+
+/// Deletes staged bytes that will not be used. Missing bytes are fine.
+pub fn discard_staged(staging_key: &crate::upload::StagingKey) {
+    if let Ok(stores) = FileStores::current() {
+        let _ = stores.staging.discard(staging_key);
+    }
+}
+
+/// A ready file's key and type, for the download handler. `NotFound` unless it is `ready`.
+pub async fn ready_object(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    id: Uuid,
+) -> Result<(ObjectKey, &'static str), ActionError> {
+    session_only(access)?;
+    let company = access.company_id(tx).await?;
+    let row = sqlx::query!(
+        "SELECT state, storage_key, detected_type FROM file_object WHERE id=$1 AND company_id=$2",
+        id,
+        company
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    if FileState::parse(&row.state)? != FileState::Ready {
+        return Err(ActionError::NotFound);
+    }
+    let key = row
+        .storage_key
+        .as_deref()
+        .and_then(|k| ObjectKey::parse(k).ok())
+        .ok_or(ActionError::Storage)?;
+    let content_type = match row.detected_type.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpeg") => "image/jpeg",
+        _ => return Err(ActionError::Storage),
+    };
+    Ok((key, content_type))
+}
+
+/// Opens a ready object for reading. The key comes from [`ready_object`] inside an action.
+pub fn open_object(key: &ObjectKey) -> Result<std::fs::File, ActionError> {
+    FileStores::current()?
+        .objects
+        .open_object(key)
+        .map_err(|_| ActionError::NotFound)
 }
 
 struct Locked {

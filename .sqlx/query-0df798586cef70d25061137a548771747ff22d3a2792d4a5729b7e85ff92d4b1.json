@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE file_object SET state='failed'\n         WHERE state='reserved'\n           AND created_at < clock_timestamp() - make_interval(secs => $1::double precision)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0df798586cef70d25061137a548771747ff22d3a2792d4a5729b7e85ff92d4b1"
+}
