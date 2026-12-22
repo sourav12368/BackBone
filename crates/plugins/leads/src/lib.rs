@@ -1,5 +1,7 @@
 //! The `leads` plugin. Its manifest is `plugin.toml`; its tables live in `migrations/leads`.
 
+pub mod contact;
+pub mod lead;
 pub mod pipeline;
 // Shared fixtures; later lead actions use the parts the pipeline tests do not.
 #[cfg(test)]

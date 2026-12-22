@@ -230,7 +230,21 @@ verify_leads_grants() {
     expect_app_denied "pipeline UPDATE company" "UPDATE leads_pipeline SET company_id = company_id WHERE id = '$pipeline_id';"
     expect_app_denied "stage UPDATE pipeline" "UPDATE leads_stage SET pipeline_id = pipeline_id WHERE id = '$stage_id';"
     expect_app_denied "stage TRUNCATE" "TRUNCATE leads_stage;"
-    run_app_sql "DELETE FROM leads_stage WHERE id = '$stage_id';" >/dev/null
+    local source_id="00000000-0000-4000-8000-000000000043" lead_id="00000000-0000-4000-8000-000000000044"
+    run_app_sql "INSERT INTO leads_source (id, created_by, company_id, name) VALUES ('$source_id', '$person_id', '$company_id', 'Open day');" >/dev/null
+    run_app_sql "UPDATE leads_source SET name = 'Open evening', updated_at = now() WHERE id = '$source_id';" >/dev/null
+    run_app_sql "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, email_norm, next_follow_up_on)
+                 VALUES ('$lead_id', '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$source_id', '$person_id', 'Ann Example', 'Ann@Example.invalid', 'ann@example.invalid', '2027-01-15');" >/dev/null
+    run_app_sql "UPDATE leads_lead SET status = 'won', next_follow_up_on = NULL, updated_at = now() WHERE id = '$lead_id';" >/dev/null
+    expect_app_denied "lead DELETE" "DELETE FROM leads_lead WHERE id = '$lead_id';"
+    expect_app_denied "lead TRUNCATE" "TRUNCATE leads_lead;"
+    expect_app_denied "lead UPDATE company" "UPDATE leads_lead SET company_id = company_id WHERE id = '$lead_id';"
+    expect_app_denied "lead UPDATE created_by" "UPDATE leads_lead SET created_by = created_by WHERE id = '$lead_id';"
+    expect_app_denied "source DELETE" "DELETE FROM leads_source WHERE id = '$source_id';"
+    expect_app_denied "source TRUNCATE" "TRUNCATE leads_source;"
+    # The check runs again after the upgrade path; start that run from empty tables.
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
 }
 
 verify_projects_grants() {
@@ -439,7 +453,7 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
-GRANT ALL ON leads_pipeline, leads_stage TO app;
+GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -453,4 +467,4 @@ verify_task_projection_grants
 verify_projects_grants
 verify_leads_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object projects and leads grants on fresh install and upgrade."

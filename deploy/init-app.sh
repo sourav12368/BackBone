@@ -209,8 +209,8 @@ BEGIN
 END
 $$;
 
--- Leads pipelines and stages: granted once the tables exist. The app never deletes a
--- pipeline; stages that are no longer listed are deleted, so DELETE is granted there.
+-- Leads pipelines, stages, sources and leads: granted once the tables exist. The app never deletes a
+-- pipeline, source or lead; stages that are no longer listed are deleted, so DELETE is granted there.
 DO $$
 BEGIN
     IF to_regclass('public.leads_pipeline') IS NOT NULL THEN
@@ -225,6 +225,18 @@ BEGIN
         EXECUTE 'GRANT INSERT (id, created_by, pipeline_id, name, position, kind) ON leads_stage TO app';
         EXECUTE 'GRANT UPDATE (name, position, kind, updated_at) ON leads_stage TO app';
         EXECUTE 'GRANT DELETE ON leads_stage TO app';
+    END IF;
+    IF to_regclass('public.leads_source') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_source FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, created_at, updated_at) ON leads_source TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name) ON leads_source TO app';
+        EXECUTE 'GRANT UPDATE (name, updated_at) ON leads_source TO app';
+    END IF;
+    IF to_regclass('public.leads_lead') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_lead FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, phone, email_norm, phone_norm, status, next_follow_up_on, created_at, updated_at) ON leads_lead TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, phone, email_norm, phone_norm, next_follow_up_on) ON leads_lead TO app';
+        EXECUTE 'GRANT UPDATE (stage_id, owner_id, name, email, phone, email_norm, phone_norm, status, next_follow_up_on, updated_at) ON leads_lead TO app';
     END IF;
 END
 $$;

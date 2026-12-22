@@ -164,6 +164,17 @@ impl Action for Save {
         }
         // Stages that are no longer listed go; a stage that still holds leads cannot.
         let keep: Vec<Uuid> = input.stages.iter().filter_map(|s| s.id).collect();
+        let held = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM leads_lead
+               WHERE pipeline_id=$1 AND stage_id <> ALL($2)) AS "e!""#,
+            id,
+            &keep
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if held {
+            return Err(ActionError::Conflict);
+        }
         sqlx::query!(
             "DELETE FROM leads_stage WHERE pipeline_id=$1 AND id <> ALL($2)",
             id,
