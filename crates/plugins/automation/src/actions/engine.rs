@@ -184,6 +184,7 @@ pub async fn run_rules(
     rules: Vec<Rule>,
     key: &str,
     local: &Local,
+    subject: Option<Uuid>,
     tx: &mut Tx<'_>,
 ) -> Result<(Summary, Vec<ActionEvent>), ActionError> {
     let mut summary = Summary::default();
@@ -224,7 +225,9 @@ pub async fn run_rules(
             > crate::guard::RUNS_PER_MINUTE;
         let result = match draft {
             _ if busy => Err((ActionError::Conflict, 0, Vec::new())),
-            Some(draft) => run_steps(access, company, rule.created_by, draft, run, tx).await,
+            Some(draft) => {
+                run_steps(access, company, rule.created_by, draft, run, subject, tx).await
+            }
             None => Err((ActionError::Invalid, 0, Vec::new())),
         };
         match result {
@@ -284,6 +287,7 @@ async fn run_steps(
     creator: Uuid,
     draft: &Draft,
     run: Uuid,
+    subject: Option<Uuid>,
     tx: &mut Tx<'_>,
 ) -> Result<(Vec<Value>, Vec<ActionEvent>), StepFailure> {
     let mut sp = (&mut *tx)
@@ -293,7 +297,17 @@ async fn run_steps(
     let mut outcome = Vec::new();
     let mut events = Vec::new();
     for (index, step) in draft.steps.iter().enumerate() {
-        match run_step(access, company, creator, step, run, index, &mut sp).await {
+        match run_step(
+            access,
+            company,
+            creator,
+            step,
+            (run, index),
+            subject,
+            &mut sp,
+        )
+        .await
+        {
             Ok(mut written) => {
                 outcome.push(json!({ "action": step.entry().id, "outcome": "done" }));
                 events.append(&mut written);
@@ -316,8 +330,8 @@ async fn run_step(
     company: Uuid,
     creator: Uuid,
     step: &Step,
-    run: Uuid,
-    index: usize,
+    (run, index): (Uuid, usize),
+    subject: Option<Uuid>,
     tx: &mut Tx<'_>,
 ) -> Result<Vec<ActionEvent>, ActionError> {
     step.validate()?;
@@ -331,7 +345,7 @@ async fn run_step(
         entry.call,
         &acting,
         tx,
-        step.call_input(run, index, &due_on),
+        step.call_input(run, index, &due_on, subject)?,
     )
     .await?;
     Ok(out.events)

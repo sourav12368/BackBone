@@ -161,3 +161,103 @@ async fn no_grant_and_another_caller_are_refused(pool: PgPool) {
     }
     assert!(run::<Other>(&ctx(&pool, &OWNER_HASH), other).await.is_err());
 }
+
+/// A session action that makes the follow-up call the way an automation rule will.
+struct RuleProbe;
+impl Action for RuleProbe {
+    const NAME: &'static str = "automation.call_probe";
+    const CAPABILITY: &'static str = "leads.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = Req;
+    type Output = Value;
+    async fn authorize(a: &Access, _: &Req, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        Ok(a.scope)
+    }
+    async fn execute(
+        access: &Access,
+        input: Req,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Value, Vec<Event>), ActionError> {
+        let out = calls::invoke("automation", &input.0, access, tx, input.1).await?;
+        let events = out
+            .events
+            .iter()
+            .map(|e| Event {
+                kind: e.kind,
+                subject: e.subject,
+            })
+            .collect();
+        Ok((out.value, events))
+    }
+}
+
+fn set_follow_up(lead: u128, on: &str) -> Req {
+    Req(
+        "leads.followup_set_automated".into(),
+        json!({ "lead": Uuid::from_u128(lead), "next_follow_up_on": on }),
+    )
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_rule_moves_the_follow_up_of_an_open_lead_the_creator_covers(pool: PgPool) {
+    setup(&pool, "own").await;
+    sqlx::query(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+         VALUES (gen_random_uuid(),$1,'automation',true)",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    put(&pool, 0x1, OWNER, "447700900123", None).await;
+    put(&pool, 0x2, MATE, "447700900124", None).await;
+    put(&pool, 0x3, OWNER, "447700900125", Some(0x1)).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    run::<RuleProbe>(&c, set_follow_up(0x1, "2999-01-01"))
+        .await
+        .unwrap();
+    // The same date again is harmless.
+    run::<RuleProbe>(&c, set_follow_up(0x1, "2999-01-01"))
+        .await
+        .unwrap();
+    let on: String = sqlx::query_scalar(
+        "SELECT to_char(next_follow_up_on,'YYYY-MM-DD') FROM leads_lead WHERE id=$1",
+    )
+    .bind(Uuid::from_u128(0x1))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(on, "2999-01-01");
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='followup.set' AND subject=$1")
+            .bind(Uuid::from_u128(0x1))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 2);
+    // Another person's lead is out of scope, a merged lead is a record only, a past date and
+    // an unknown lead are refused, and nothing changes.
+    for (req, wanted) in [
+        (set_follow_up(0x2, "2999-01-01"), ActionError::Denied),
+        (set_follow_up(0x3, "2999-01-01"), ActionError::Conflict),
+        (set_follow_up(0x1, "2000-01-01"), ActionError::Invalid),
+        (set_follow_up(0x9, "2999-01-01"), ActionError::NotFound),
+    ] {
+        assert_eq!(run::<RuleProbe>(&c, req).await.err(), Some(wanted));
+    }
+    // Only the automation plugin is on the list, and the grant is the creator's own.
+    assert!(
+        run::<Probe>(&ctx(&pool, &OWNER_HASH), set_follow_up(0x1, "2999-01-01"))
+            .await
+            .is_err()
+    );
+    assert!(
+        run::<RuleProbe>(
+            &ctx(&pool, &OUTSIDER_HASH),
+            set_follow_up(0x1, "2999-01-01")
+        )
+        .await
+        .is_err()
+    );
+}

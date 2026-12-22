@@ -463,6 +463,69 @@ async fn people_see_only_the_rules_and_runs_their_scope_covers(pool: PgPool) {
     );
 }
 
+fn lead_rule(days: i64) -> Draft {
+    Draft {
+        name: "Follow up".into(),
+        trigger: on("lead.created"),
+        conditions: vec![],
+        steps: vec![Step::SetLeadFollowUp { in_days: days }],
+    }
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_lead_rule_moves_the_follow_up_of_the_lead_the_event_is_about(pool: PgPool) {
+    let app = fixture(&pool).await;
+    save(&app, lead_rule(2), true).await.unwrap();
+    let lead = Uuid::from_u128(0xabc1);
+    let done = deliver(&pool, &app, "lead.created", lead).await;
+    assert_eq!((done[0].ran, done[0].failed), (1, 0));
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT lead, to_char(due_on,'YYYY-MM-DD') FROM stub_follow_up")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, lead);
+    let two_days = count(
+        &pool,
+        "SELECT count(*) FROM stub_follow_up WHERE due_on = current_date + 2",
+    )
+    .await;
+    assert_eq!(two_days, 1);
+    // A lead the creator may not cover fails alone and is listed as not finished.
+    let done = deliver(&pool, &app, "lead.created", Uuid::from_u128(0xabff)).await;
+    assert_eq!((done[0].ran, done[0].failed), (0, 1));
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_dead_letter").await,
+        1
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_lead_step_needs_a_lead_event_and_the_creators_grant(pool: PgPool) {
+    let app = fixture(&pool).await;
+    // No lead to act on: a timer, or an event about something else.
+    let mut timer = lead_rule(1);
+    timer.trigger = Trigger::Schedule(Interval::Daily);
+    assert_eq!(save(&app, timer, true).await, Err(ActionError::Invalid));
+    let mut task = lead_rule(1);
+    task.trigger = on("task.overdue");
+    assert_eq!(save(&app, task, true).await, Err(ActionError::Invalid));
+    assert_eq!(
+        save(&app, lead_rule(366), true).await,
+        Err(ActionError::Invalid)
+    );
+    // The saver must hold leads.edit now.
+    sqlx::query("DELETE FROM person_grant WHERE capability='leads.edit'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        save(&app, lead_rule(1), true).await,
+        Err(ActionError::Denied)
+    );
+}
+
 #[sqlx::test(migrations = "../../../migrations/core")]
 async fn a_company_past_the_run_cap_stops_before_writing_and_says_so(pool: PgPool) {
     let app = fixture(&pool).await;

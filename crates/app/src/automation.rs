@@ -380,7 +380,14 @@ pub fn act<'a>(
             }
             "rule_edit" => {
                 let me = current_person(ctx).await?;
-                let id = run::<SaveRule>(ctx, edit_input(form, me)?).await?;
+                let input = edit_input(form, me)?;
+                // This form only knows task steps; saving over another kind would drop it.
+                if let Some(id) = input.id
+                    && !only_task_steps(&rule_draft(ctx, id).await?.0)
+                {
+                    return Err(ActionError::Invalid);
+                }
+                let id = run::<SaveRule>(ctx, input).await?;
                 Ok(id.to_string())
             }
             "rule_switch" => {
@@ -476,11 +483,33 @@ fn slot(prefix: &str, n: usize, part: &str) -> &'static str {
     names[n - 1]
 }
 
+/// The form builds task steps only.
+fn only_task_steps(draft: &Draft) -> bool {
+    draft
+        .steps
+        .iter()
+        .all(|s| matches!(s, Step::CreateTask { .. }))
+}
+
 async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> {
     let existing = match id {
         Some(id) => Some(rule_draft(ctx, id).await?),
         None => None,
     };
+    if let Some((draft, _)) = &existing
+        && !only_task_steps(draft)
+    {
+        return Ok(Screen {
+            title: "automation-build-title",
+            blocks: vec![
+                Block::Text("automation-edit-unsupported"),
+                Block::Link {
+                    label: "automation-title",
+                    to: String::new(),
+                },
+            ],
+        });
+    }
     let (draft, enabled) = match &existing {
         Some((d, e)) => (Some(d), *e),
         None => (None, false),
@@ -571,7 +600,8 @@ async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> 
                 due_in_days,
                 ..
             }) => (project.to_string(), title.clone(), due_in_days.to_string()),
-            None => Default::default(),
+            // The editor stops before it gets here for rules with other steps.
+            Some(Step::SetLeadFollowUp { .. }) | None => Default::default(),
         };
         fields.push(field(
             slot("s", n, "project"),

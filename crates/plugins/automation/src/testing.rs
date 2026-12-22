@@ -42,13 +42,32 @@ fn create<'a, 'b>(_: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> CallFuture
     })
 }
 
+/// Stands in for `leads.followup_set_automated`: records the lead and date it was asked for,
+/// and refuses a lead whose id ends in `ff`, as a lead the creator cannot cover would be.
+fn follow_up<'a, 'b>(_: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> CallFuture<'a> {
+    Box::pin(async move {
+        let lead = input["lead"].as_str().and_then(|k| k.parse::<Uuid>().ok());
+        if lead.is_some_and(|l| l.as_u128() & 0xff == 0xff) {
+            return Err(ActionError::Denied);
+        }
+        sqlx::query("INSERT INTO stub_follow_up (lead, due_on) VALUES ($1,$2::text::date)")
+            .bind(lead)
+            .bind(input["next_follow_up_on"].as_str())
+            .execute(&mut **tx)
+            .await?;
+        Ok(CallOutput::default())
+    })
+}
+
 /// OWNER may edit rules and projects. MATE may only look at rules. Both are in one team.
 pub async fn fixture(pool: &PgPool) -> PgPool {
     crate::migrate(pool).await.unwrap();
     calls::register("projects.task_create_automated", create).unwrap();
+    calls::register("leads.followup_set_automated", follow_up).unwrap();
     sqlx::raw_sql(
         r#"
         CREATE TABLE stub_task (id uuid PRIMARY KEY, title text, due_on date);
+        CREATE TABLE stub_follow_up (lead uuid, due_on date);
         INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
         VALUES ('00000000-0000-0000-0000-0000000000a1','00000000-0000-0000-0000-000000000011','One','UTC','GBP',1,'GB');
         INSERT INTO person (id,company_id,created_by,name,email,status) VALUES
@@ -64,11 +83,13 @@ pub async fn fixture(pool: &PgPool) -> PgPool {
         INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','automation',true),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','projects',true),
-          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','my_work',true);
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','my_work',true),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','leads',true);
         INSERT INTO person_grant (id,created_by,person_id,capability,scope) VALUES
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','automation.view','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','automation.edit','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','projects.edit','all'),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.edit','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000012','automation.view','own');
         "#,
     )
@@ -76,7 +97,7 @@ pub async fn fixture(pool: &PgPool) -> PgPool {
     .await
     .unwrap();
     let app = as_app(pool).await;
-    sqlx::raw_sql("GRANT ALL ON stub_task TO app")
+    sqlx::raw_sql("GRANT ALL ON stub_task, stub_follow_up TO app")
         .execute(pool)
         .await
         .unwrap();
