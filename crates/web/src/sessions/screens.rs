@@ -2557,6 +2557,7 @@ pub(super) async fn plugin_upload(
             status = match error {
                 backbone_core::upload::UploadError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
                 backbone_core::upload::UploadError::UnsupportedType
+                | backbone_core::upload::UploadError::InvalidSignature
                 | backbone_core::upload::UploadError::TypeMismatch => {
                     StatusCode::UNSUPPORTED_MEDIA_TYPE
                 }
@@ -2566,7 +2567,10 @@ pub(super) async fn plugin_upload(
         }
         match writer.finish() {
             Ok(done) => staged = Some(done),
-            Err(backbone_core::upload::UploadError::UnsupportedType) => {
+            Err(
+                backbone_core::upload::UploadError::UnsupportedType
+                | backbone_core::upload::UploadError::InvalidSignature,
+            ) => {
                 status = StatusCode::UNSUPPORTED_MEDIA_TYPE;
                 break;
             }
