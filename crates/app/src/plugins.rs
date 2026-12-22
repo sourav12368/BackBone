@@ -45,7 +45,10 @@ pub fn register_screens() {
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::screen,
     );
-    backbone_core::screens::register(backbone_plugin_my_work::ID, backbone::my_work::screen::screen);
+    backbone_core::screens::register(
+        backbone_plugin_my_work::ID,
+        backbone::my_work::screen::screen,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,

@@ -2,9 +2,7 @@
 //! through the real events and the real worker handler, shows first for its assignee and in
 //! its manager's team view, stays out of a peer's view, and goes when the task is done.
 use crate::plugins::{event_registry, migrate_all};
-use backbone::my_work::{
-    PersonalTaskQuery, TeamTaskQuery, personal_task_groups, team_task_groups,
-};
+use backbone::my_work::{PersonalTaskQuery, TeamTaskQuery, personal_task_groups, team_task_groups};
 use backbone_core::actions::{Ctx, run};
 use backbone_plugin_projects::actions::board::{Column, Move, MoveInput};
 use backbone_plugin_projects::actions::tasks::{TaskInput, TaskSave};
@@ -95,11 +93,10 @@ async fn a_task_overdue_by_one_day_shows_first_and_to_the_manager_and_goes_when_
     .execute(&pool)
     .await
     .unwrap();
-    let yesterday: String =
-        sqlx::query_scalar("SELECT to_char(now()::date - 1, 'YYYY-MM-DD')")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let yesterday: String = sqlx::query_scalar("SELECT to_char(now()::date - 1, 'YYYY-MM-DD')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let today: String = sqlx::query_scalar("SELECT to_char(now()::date, 'YYYY-MM-DD')")
         .fetch_one(&pool)
         .await
@@ -155,7 +152,10 @@ async fn a_task_overdue_by_one_day_shows_first_and_to_the_manager_and_goes_when_
         .await
         .unwrap();
     let text = format!("{page:?}");
-    assert!(text.contains("Late by a day") && text.contains("Mate"), "{text}");
+    assert!(
+        text.contains("Late by a day") && text.contains("Mate"),
+        "{text}"
+    );
     assert!(
         backbone::my_work::screen::screen(&ctx(&pool, &PEER_HASH), "team")
             .await

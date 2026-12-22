@@ -1220,7 +1220,9 @@ async fn reconciliation_maps_current_rows_including_completed_tasks_and_revision
     let rendered = format!("{page:?}");
     assert!(!rendered.contains("Secret"));
     assert_eq!(
-        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens,
         ["task.created", "task.updated", "task.moved"]
     );
 
@@ -2169,7 +2171,9 @@ async fn reconcile_page_applies_multiple_pages_completed_tasks_company_isolation
         assert!(!rendered.contains(forbidden), "leaked {forbidden}");
     }
     assert_eq!(
-        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens,
         ["task.created", "task.updated", "task.moved"]
     );
 }
@@ -3366,7 +3370,9 @@ async fn personal_task_groups_orders_yesterday_first_across_boundaries_and_exclu
     // Read-only composition never leaks titles, activates projection listeners, or writes to DB.
     assert!(!format!("{page:?}").contains("Secret"));
     assert_eq!(
-        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens,
         ["task.created", "task.updated", "task.moved"]
     );
     let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
@@ -4439,7 +4445,9 @@ async fn team_tasks_returns_only_managed_staff_live_visible_tasks_and_drops_reas
     assert_eq!(event_after, event_before);
     assert_eq!(projection_after, projection_before);
     assert_eq!(
-        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens,
         ["task.created", "task.updated", "task.moved"]
     );
 
@@ -5896,7 +5904,9 @@ async fn leased_task_snapshot_refuses_invalid_expired_mismatched_foreign_and_una
     // 5. `my_work/plugin.toml` listens to the three Projects task kinds: live and legacy leases
     //    resolve, malformed payloads are invalid, and a switched-off plugin is refused.
     assert_eq!(
-        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        backbone_core::plugin::registry().unwrap()["my_work"]
+            .events
+            .listens,
         ["task.created", "task.updated", "task.moved"]
     );
     for d in [&d_updated, &d_moved, &d_legacy] {

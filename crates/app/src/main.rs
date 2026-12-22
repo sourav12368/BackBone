@@ -1,9 +1,9 @@
 use backbone_core::db;
+#[cfg(test)]
+mod overdue_flow_tests;
 mod plugins;
 #[cfg(test)]
 mod scheduled_duties_tests;
-#[cfg(test)]
-mod overdue_flow_tests;
 use tokio::net::TcpListener;
 
 #[tokio::main]

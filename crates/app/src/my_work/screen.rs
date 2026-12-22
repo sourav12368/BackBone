@@ -19,7 +19,10 @@ const GROUPS: [&str; 4] = [
 
 /// Titles of the given tasks, for those the caller can see. An id that is not visible is
 /// simply missing, and the row shows no title.
-async fn titles(ctx: &Ctx<'_>, tasks: &[&TaskReference]) -> Result<HashMap<Uuid, String>, ActionError> {
+async fn titles(
+    ctx: &Ctx<'_>,
+    tasks: &[&TaskReference],
+) -> Result<HashMap<Uuid, String>, ActionError> {
     if tasks.is_empty() {
         return Ok(HashMap::new());
     }
@@ -56,7 +59,9 @@ fn table(
     let rows = tasks
         .iter()
         .map(|task| {
-            let mut row = vec![Cell::Text(titles.get(&task.id).cloned().unwrap_or_default())];
+            let mut row = vec![Cell::Text(
+                titles.get(&task.id).cloned().unwrap_or_default(),
+            )];
             if let Some(names) = names {
                 row.push(Cell::Text(
                     names.get(&task.assignee).cloned().unwrap_or_default(),
