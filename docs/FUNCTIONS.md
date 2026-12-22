@@ -113,7 +113,7 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `leads.pipeline_save` | `leads.edit` | Create or edit a pipeline and replace its stages in order. Company-wide scope only. The first stage is open, and there is at least one won and one lost stage. Names are unique per company. A stage that still holds leads cannot be removed | `pipeline.created`, `pipeline.updated` |
 | --- | --- | --- | --- |
 | `leads.source_save` | `leads.edit` | Create or rename a lead source. Company-wide scope only. Names are unique per company | `source.created`, `source.updated` |
-| `leads.lead_capture` | `leads.edit` | Add a lead in the first stage of a pipeline with a name, an email or phone, and a required next follow-up (today or later in the company's time zone). The owner is the caller unless another person inside the caller's scope is named | `lead.created` |
+| `leads.lead_capture` | `leads.edit` | Add a lead in the first stage of a pipeline with a name, an email or phone, and a required next follow-up (today or later in the company's time zone). The owner is the caller unless another person inside the caller's scope is named, or `round_robin` hands it to the next eligible person in turn (company-wide scope only; eligible means active, holds `leads.edit`, not switched off) | `lead.created` |
 | `leads.ingest_meta` | system (webhook, signature verified) | Fetch lead from Meta by id, dedupe, assign | `lead.created` |
 | `leads.ingest_form` | system (signed source token) | Web form or CSV import, dedupe, assign | `lead.created` |
 | `leads.stage_move` | `leads.edit` (Own/Team/All) | Moves stage; requires next follow-up unless closed | `lead.stage_changed` |

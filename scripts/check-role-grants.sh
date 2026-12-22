@@ -224,7 +224,7 @@ verify_leads_grants() {
     run_app_sql "INSERT INTO leads_stage (id, created_by, pipeline_id, name, position, kind)
                  VALUES ('$stage_id', '$person_id', '$pipeline_id', 'New', 1, 'open');" >/dev/null
     run_app_sql "UPDATE leads_stage SET name = 'Enquiry', position = 1, updated_at = now() WHERE id = '$stage_id';" >/dev/null
-    run_app_sql "UPDATE leads_pipeline SET name = 'Weddings 2027', updated_at = now() WHERE id = '$pipeline_id';" >/dev/null
+    run_app_sql "UPDATE leads_pipeline SET name = 'Weddings 2027', last_assigned_to = '$person_id', updated_at = now() WHERE id = '$pipeline_id';" >/dev/null
     expect_app_denied "pipeline DELETE" "DELETE FROM leads_pipeline WHERE id = '$pipeline_id';"
     expect_app_denied "pipeline TRUNCATE" "TRUNCATE leads_pipeline;"
     expect_app_denied "pipeline UPDATE company" "UPDATE leads_pipeline SET company_id = company_id WHERE id = '$pipeline_id';"

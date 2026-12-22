@@ -51,6 +51,7 @@ fn input(pipeline: Uuid, follow_up: String) -> CaptureInput {
         phone: Some("+44 20 7946 0018".into()),
         next_follow_up_on: follow_up,
         owner: None,
+        round_robin: false,
     }
 }
 

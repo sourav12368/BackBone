@@ -215,9 +215,9 @@ DO $$
 BEGIN
     IF to_regclass('public.leads_pipeline') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON leads_pipeline FROM app';
-        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, created_at, updated_at) ON leads_pipeline TO app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, last_assigned_to, created_at, updated_at) ON leads_pipeline TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, name) ON leads_pipeline TO app';
-        EXECUTE 'GRANT UPDATE (name, updated_at) ON leads_pipeline TO app';
+        EXECUTE 'GRANT UPDATE (name, last_assigned_to, updated_at) ON leads_pipeline TO app';
     END IF;
     IF to_regclass('public.leads_stage') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON leads_stage FROM app';

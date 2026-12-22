@@ -116,8 +116,11 @@ pub struct CaptureInput {
     pub phone: Option<String>,
     /// `YYYY-MM-DD`, today or later in the company's time zone. Required.
     pub next_follow_up_on: String,
-    /// The person who will work the lead. `None` means the caller.
+    /// The person who will work the lead. `None` means the caller, unless `round_robin` is set.
     pub owner: Option<Uuid>,
+    /// Hand the lead to the next eligible person in turn. Needs company-wide scope and no `owner`.
+    #[serde(default)]
+    pub round_robin: bool,
 }
 
 impl Validate for CaptureInput {
@@ -135,6 +138,7 @@ impl Validate for CaptureInput {
             || self.pipeline.is_nil()
             || self.source.is_some_and(|s| s.is_nil())
             || self.owner.is_some_and(|o| o.is_nil())
+            || (self.round_robin && self.owner.is_some())
         {
             return Err(ActionError::Invalid);
         }
@@ -189,6 +193,14 @@ impl Action for Capture {
             .await?
             .ok_or(ActionError::NotFound)?;
         }
+        if input.round_robin {
+            // Whoever is next in turn may be outside a narrower scope.
+            return if access.scope == Scope::All {
+                Ok(access.scope)
+            } else {
+                Err(ActionError::Denied)
+            };
+        }
         let owner = input.owner.unwrap_or(access.actor);
         let active = sqlx::query_scalar!(
             r#"SELECT EXISTS(SELECT 1 FROM person
@@ -222,6 +234,11 @@ impl Action for Capture {
         .await?;
         let email = input.email.as_deref().filter(|t| !t.trim().is_empty());
         let phone = input.phone.as_deref().filter(|t| !t.trim().is_empty());
+        let owner = if input.round_robin {
+            crate::assign::next_owner(company, input.pipeline, tx).await?
+        } else {
+            input.owner.unwrap_or(access.actor)
+        };
         let id = Uuid::now_v7();
         sqlx::query!(
             "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, source_id,
@@ -233,7 +250,7 @@ impl Action for Capture {
             input.pipeline,
             stage,
             input.source,
-            input.owner.unwrap_or(access.actor),
+            owner,
             clean_name(&input.name)?,
             email.map(str::trim),
             phone.map(str::trim),

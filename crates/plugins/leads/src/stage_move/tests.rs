@@ -47,6 +47,7 @@ async fn setup(pool: &PgPool) -> (Uuid, Vec<(String, Uuid)>) {
             phone: None,
             next_follow_up_on: later(pool, 1).await,
             owner: Some(MATE),
+            round_robin: false,
         },
     )
     .await
@@ -100,7 +101,10 @@ async fn moving_on_with_a_new_follow_up_updates_the_lead(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(status, "open");
-    assert_eq!(state(&pool, lead).await, ("Quoted".into(), "open".into(), Some(day)));
+    assert_eq!(
+        state(&pool, lead).await,
+        ("Quoted".into(), "open".into(), Some(day))
+    );
     assert_eq!(counts(&pool).await, (1, 1));
     let subject: Uuid =
         sqlx::query_scalar("SELECT subject FROM event WHERE kind='lead.stage_changed'")
@@ -172,7 +176,10 @@ async fn closing_clears_the_follow_up_and_reopening_needs_one(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(status, "won");
-    assert_eq!(state(&pool, lead).await, ("Booked".into(), "won".into(), None));
+    assert_eq!(
+        state(&pool, lead).await,
+        ("Booked".into(), "won".into(), None)
+    );
     let reopen = run::<Move>(
         &c,
         MoveInput {
