@@ -175,7 +175,13 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 
 ## reports
 
+Counts come from the core `event` table by kind, for a company-local day, week or month ([decision 0046](decisions/0046-whatsapp-and-reports.md)). Own counts events the person created, team counts people who share an active team with them, all counts the company. The company always comes from the caller. The counted kinds are the `KINDS` list in `crates/plugins/reports/src/queries.rs`; a kind with no plain-words label is not shown.
+
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `reports.digest_schedule` | `reports.edit` | Daily, weekly, monthly owner summary by email or WhatsApp | — |
-| `reports.dashboard` | `reports.view` | Role dashboard | — |
+| `reports.digest_schedule` | `reports.edit` | Create, change or switch off one summary schedule: person, daily, weekly or monthly, email or WhatsApp, local time of day. One per person, frequency and channel. Own schedules need only the capability; setting one for someone else needs All scope and a person in the same company. A schedule's person never changes | `digest.scheduled` |
+| `reports.digest_build` | `reports.edit` (own schedule, or All scope for another person's) | Builds the latest finished period of one schedule exactly once and queues it; returns the digest id, or nothing when it was already built, is not due yet (before the send time, switched off, or the period ended before the schedule existed). Counts follow the schedule person's own `reports.view` scope; a person who lost it gets a `skipped` row. Runs under a session because decision 0033 gives this plugin no scheduled authority; `deliver::build_due` calls it for every schedule the caller may act for | `digest.built` |
+| `reports.digest_whatsapp_send` | `reports.edit` (same rule as build) | Hands one queued WhatsApp digest to the call `whatsapp.digest_send`, which sends to a number that has opted in and refuses any other, then marks it sent in the same transaction | `digest.sent` |
+| `reports.dashboard` (read) | `reports.view` (own, team, all) | Counts of the listed event kinds for today, this week and this month. Role dashboards are this one screen at `/app/reports`, which also lists the caller's schedules | none |
+
+Delivery lives in `deliver.rs`: `render_email` (plain words from the brand kit's labels and name, counts only), `due_digests`, `send_email`/`deliver_emails` (any `lettre` transport, so tests use the stub), `deliver_queued`, and `mark_sent`/`mark_failed`. The app sends queued email digests every minute through the same SMTP relay settings as password reset. Known gaps: `mark_sent` and `mark_failed` change only a digest's status from the worker, outside the action runner, until core has a scheduled authority for this plugin; nothing builds digests without a session for the same reason; and screens have no form block yet, so schedules are shown but set through the action.

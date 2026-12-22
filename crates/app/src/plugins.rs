@@ -122,6 +122,38 @@ pub fn start_scheduler(pool: PgPool) {
     });
 }
 
+/// Send queued email digests once a minute through the SMTP relay the worker uses for
+/// password resets, when `SMTP_RELAY` and `SMTP_FROM` are set. Digests are queued by
+/// `reports.digest_build`, which needs a session (see `deliver.rs`), so today they are
+/// queued only when a person runs it; this loop never builds one itself.
+pub fn start_digest_delivery(pool: PgPool) -> std::io::Result<()> {
+    use lettre::{AsyncSmtpTransport, Tokio1Executor, message::Mailbox};
+    let host = std::env::var("SMTP_RELAY").unwrap_or_default();
+    let from = std::env::var("SMTP_FROM").unwrap_or_default();
+    if host.is_empty() || from.is_empty() {
+        return Ok(());
+    }
+    let bad = || std::io::Error::other("mail.config");
+    let from: Mailbox = from.parse().map_err(|_| bad())?;
+    let kit = backbone_web::load_kit().map_err(|_| bad())?;
+    let relay = AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
+        .map_err(|_| bad())?
+        .timeout(Some(std::time::Duration::from_secs(10)))
+        .build();
+    tokio::spawn(async move {
+        loop {
+            if backbone_plugin_reports::deliver::deliver_emails(&pool, &relay, &from, &kit)
+                .await
+                .is_err()
+            {
+                eprintln!("digest.delivery_failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
