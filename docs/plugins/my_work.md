@@ -69,3 +69,7 @@ Scheduled authority (decision 0037): runs as the person who gave the go-ahead, o
 - `/app/my_work` groups the caller's open tasks as Overdue, Today, This week and This month, with overdue first and the oldest first inside a group, in the company's timezone and week start. `/app/my_work/team` shows the same groups for the people the caller manages (`my_work.team`); a person who does not manage anyone is refused.
 - Titles and names are read live for the tasks and people the caller may already see, never stored in the projection. A task whose title the caller cannot read shows an empty title rather than disappearing. Each group shows at most one page of 100 candidates; paging controls are not built yet.
 - Tested end to end through the real events, worker handler and screens: a task overdue by one day shows first for its assignee and to the manager, stays out of a peer's views, and goes when moved to done.
+
+### Paging the My Work screens (#146)
+
+`/app/my_work` and `/app/my_work/team` show one window of candidates (100) split into Overdue, Today, This week and This month. Later windows are at `/app/my_work/page/<n>` and `/app/my_work/team/page/<n>`; the screen links "Earlier tasks" and "Later tasks" only when such a page exists. The candidate cursors are opaque, so page `n` is reached by walking `n` windows from the start; `n` is limited to 50. Page numbers must be canonical (`1`, not `01` or `0`) or the path is invalid, and a page past the end is not found rather than empty.
