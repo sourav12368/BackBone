@@ -213,6 +213,7 @@ struct Dirs {
     _objects_tmp: TempDir,
     staging: PrivateStagingDir,
     objects: PrivateObjectDir,
+    staging_path: std::path::PathBuf,
 }
 
 fn dirs() -> Dirs {
@@ -220,7 +221,9 @@ fn dirs() -> Dirs {
     let objects_tmp = TempDir::new_private();
     let staging = PrivateStagingDir::open(staging_tmp.path()).unwrap();
     let objects = PrivateObjectDir::open(objects_tmp.path()).unwrap();
+    let staging_path = staging_tmp.path().to_path_buf();
     Dirs {
+        staging_path,
         _staging_tmp: staging_tmp,
         _objects_tmp: objects_tmp,
         staging,
@@ -279,7 +282,10 @@ async fn a_file_is_ready_only_after_a_clean_scan_and_a_no_replace_move(pool: PgP
         .unwrap();
     assert_eq!(state(&pool, id).await, "quarantined");
     // Without a scanner nothing moves and the staged bytes stay where they are.
-    assert_eq!(files::scan_staged(), ScanResult::Unavailable);
+    assert_eq!(
+        files::scan(d.staging.open_staged(&staged.key).unwrap()).await,
+        ScanResult::Unavailable
+    );
     for scan in [ScanResult::Unavailable, ScanResult::Infected] {
         assert_eq!(
             files::promote_bytes(&d.staging, &d.objects, &staged, &key, scan).err(),
@@ -559,4 +565,131 @@ async fn failing_a_quarantined_file_releases_its_quota_and_keeps_its_key(pool: P
     assert_eq!(state(&pool, id).await, "failed");
     // The quota came back.
     reserve(&pool, 40).await.unwrap();
+}
+
+/// A stand-in scanner that answers every INSTREAM with `reply`, after reading the whole stream.
+async fn fake_scanner(
+    path: &std::path::Path,
+    reply: &'static [u8],
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut command = [0u8; 10];
+        conn.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command, b"zINSTREAM\0");
+        let mut received = Vec::new();
+        loop {
+            let mut len = [0u8; 4];
+            conn.read_exact(&mut len).await.unwrap();
+            let len = u32::from_be_bytes(len) as usize;
+            if len == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; len];
+            conn.read_exact(&mut chunk).await.unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        conn.write_all(reply).await.unwrap();
+        received
+    })
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("bb-scan-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_file(&dir);
+    dir
+}
+
+#[tokio::test]
+async fn the_scanner_client_sends_every_byte_and_maps_the_answer() {
+    let d = dirs();
+    let staged = stage(&d, 150_000);
+    for (reply, want) in [
+        (&b"stream: OK\0"[..], ScanResult::Clean),
+        (
+            &b"stream: Eicar-Test-Signature FOUND\0"[..],
+            ScanResult::Infected,
+        ),
+        (
+            &b"INSTREAM size limit exceeded. ERROR\0"[..],
+            ScanResult::Unavailable,
+        ),
+        (&b"garbage"[..], ScanResult::Unavailable),
+        (&b""[..], ScanResult::Unavailable),
+    ] {
+        let socket = scratch("reply");
+        let server = fake_scanner(&socket, Box::leak(reply.to_vec().into_boxed_slice())).await;
+        let got = files::scan_at(
+            &socket,
+            d.staging.open_staged(&staged.key).unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got, want, "{reply:?}");
+        assert_eq!(server.await.unwrap().len() as u64, staged.byte_count);
+        let _ = std::fs::remove_file(&socket);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_a_silent_or_a_hung_up_scanner_is_unavailable() {
+    use tokio::io::AsyncReadExt;
+    let d = dirs();
+    let staged = stage(&d, 64);
+    let open = || d.staging.open_staged(&staged.key).unwrap();
+    let t = std::time::Duration::from_millis(300);
+    // Nothing listening.
+    assert_eq!(
+        files::scan_at(&scratch("none"), open(), t).await,
+        ScanResult::Unavailable
+    );
+    // Accepts and never answers: the timeout turns it into Unavailable.
+    let socket = scratch("silent");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let hold = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut sink = Vec::new();
+        let _ = conn.read_to_end(&mut sink).await;
+    });
+    assert_eq!(
+        files::scan_at(&socket, open(), t).await,
+        ScanResult::Unavailable
+    );
+    hold.abort();
+    // Unset: Unavailable without connecting anywhere.
+    assert_eq!(files::scan(open()).await, ScanResult::Unavailable);
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn adopting_re_verifies_what_is_on_disk() {
+    let d = dirs();
+    let staged = stage(&d, 64);
+    let again = d.staging.adopt(&staged.key).unwrap();
+    assert_eq!(
+        (again.kind, again.byte_count, again.identity),
+        (staged.kind, staged.byte_count, staged.identity)
+    );
+    // A key nothing was staged under, and a staged file that is not a PNG/JPEG/PDF.
+    assert!(
+        d.staging
+            .adopt(&crate::upload::StagingKey::generate())
+            .is_err()
+    );
+    let key = crate::upload::StagingKey::generate();
+    let path = d.staging_path.join(key.as_str());
+    std::fs::write(&path, b"not an allowed type at all").unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    assert!(d.staging.adopt(&key).is_err());
+    // An object is adopted only with its exact size.
+    let object = ObjectKey::generate();
+    let moved =
+        files::promote_bytes(&d.staging, &d.objects, &staged, &object, ScanResult::Clean).unwrap();
+    assert!(d.objects.adopt(&object, staged.byte_count).is_ok());
+    assert!(d.objects.adopt(&object, staged.byte_count + 1).is_err());
+    assert_eq!(moved.byte_count, staged.byte_count);
+    assert!(d.objects.open_object(&object).is_ok());
+    assert!(d.objects.open_object(&ObjectKey::generate()).is_err());
 }

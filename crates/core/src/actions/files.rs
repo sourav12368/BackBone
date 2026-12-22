@@ -19,11 +19,63 @@ pub enum ScanResult {
     Unavailable,
 }
 
-/// Scans staged bytes with the scanner named by `SCAN_SOCKET` (decision 0038). The socket
-/// client has its own review and is not built yet, so this fails closed whether or not the
-/// setting exists: nothing can become `ready` through the real path until it lands.
-pub fn scan_staged() -> ScanResult {
-    ScanResult::Unavailable
+/// How long the whole scan may take before it counts as unavailable.
+const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Scans a staged file with the scanner at the socket named by `SCAN_SOCKET` (decision 0038).
+/// With the setting unset, or the scanner failing, refusing or timing out, the answer is
+/// `Unavailable` and the file stays where it is.
+pub async fn scan(file: std::fs::File) -> ScanResult {
+    match std::env::var_os("SCAN_SOCKET") {
+        Some(path) if !path.is_empty() => {
+            scan_at(std::path::Path::new(&path), file, SCAN_TIMEOUT).await
+        }
+        _ => ScanResult::Unavailable,
+    }
+}
+
+/// The clamd `INSTREAM` exchange: the bytes go in length-prefixed chunks, a zero length ends
+/// them, and the answer is `stream: OK`, `stream: <name> FOUND` or an error. Anything else, and
+/// any I/O failure, is `Unavailable`: a file is only clean if the scanner said so.
+pub async fn scan_at(
+    socket: &std::path::Path,
+    file: std::fs::File,
+    timeout: std::time::Duration,
+) -> ScanResult {
+    match tokio::time::timeout(timeout, instream(socket, file)).await {
+        Ok(Ok(result)) => result,
+        _ => ScanResult::Unavailable,
+    }
+}
+
+async fn instream(socket: &std::path::Path, file: std::fs::File) -> std::io::Result<ScanResult> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket).await?;
+    stream.write_all(b"zINSTREAM\0").await?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&(n as u32).to_be_bytes()).await?;
+        stream.write_all(&buf[..n]).await?;
+    }
+    stream.write_all(&0u32.to_be_bytes()).await?;
+    stream.flush().await?;
+    let mut answer = Vec::new();
+    // The reply is short; bound it so a misbehaving peer cannot make us buffer without end.
+    stream.take(4096).read_to_end(&mut answer).await?;
+    let text = String::from_utf8_lossy(&answer);
+    let text = text.trim_end_matches(['\0', '\n']);
+    Ok(if text == "stream: OK" {
+        ScanResult::Clean
+    } else if text.ends_with(" FOUND") {
+        ScanResult::Infected
+    } else {
+        ScanResult::Unavailable
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -177,6 +177,40 @@ impl PrivateStagingDir {
         writer.finish()
     }
 
+    /// Re-verify a staged file that an earlier request wrote and describe it again: it must be
+    /// an owner-only regular file with one link, inside the size bound, with a valid PNG, JPEG
+    /// or PDF signature. Nothing is trusted from the caller but the opaque key.
+    pub fn adopt(&self, key: &StagingKey) -> Result<StagedUpload, UploadError> {
+        self.dir.verify()?;
+        let fd = self.dir.open_read_nofollow(key.as_str())?;
+        let identity = verify_owner_only_regular_file(&fd, &self.dir, key.as_str(), None)?;
+        let validated = super::validate_stream(
+            File::from(fd),
+            io::sink(),
+            super::MAX_UPLOAD_BYTES,
+            DeclaredType::default(),
+        )?;
+        if validated.byte_count != identity.byte_count {
+            return Err(UploadError::IdentityMismatch);
+        }
+        Ok(StagedUpload {
+            key: key.clone(),
+            kind: validated.kind,
+            byte_count: validated.byte_count,
+            state: QuarantineState::Quarantined,
+            identity,
+        })
+    }
+
+    /// Open a staged file for reading, for the scanner. Refuses symlinks and anything that is
+    /// not an owner-only regular file.
+    pub fn open_staged(&self, key: &StagingKey) -> Result<File, UploadError> {
+        self.dir.verify()?;
+        let fd = self.dir.open_read_nofollow(key.as_str())?;
+        verify_owner_only_regular_file(&fd, &self.dir, key.as_str(), None)?;
+        Ok(File::from(fd))
+    }
+
     /// Delete a previously staged quarantined object by its opaque key.
     ///
     /// Refuses symlinks, directories, or an untrusted staging directory.
