@@ -16,10 +16,11 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 
 ## `projects.task_save`
 
-- Table `projects_task` (migration `0002_tasks.sql`): project, assignee, title, due date, status (`todo`, `doing`, `done`; the status only changes through the board and completion actions).
+- Table `projects_task` (migrations `0002_tasks.sql` and `0006_task_revision.sql`): project, assignee, title, due date, status (`todo`, `doing`, `done`; the status only changes through the board and completion actions), and server-owned monotonic `revision` (`bigint NOT NULL DEFAULT 1 CHECK (revision >= 1)`).
 - Capability `projects.edit`. The caller must be a member of the project or have the project owner inside their scope, and the assignee inside their scope.
 - The assignee must be a member of the project, otherwise the input is refused. A task never moves to another project.
-- Events: `task.created` or `task.updated`, one audit entry per call.
+- Creates start at `revision = 1`; edits increment `revision` under the task `FOR UPDATE` row lock.
+- Events: `task.created` or `task.updated` emitted through the typed `ActionEvent::task_v1` path with only the server-derived `company_id` and `revision` (never titles or personal text), one audit entry per call. Legacy empty task events (`{}`) remain readable.
 
 ## `projects.checklist_add` and `projects.checklist_complete`
 
@@ -45,7 +46,7 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 
 - Moves a task between the board columns `todo`, `doing` and `done` (the task's `status`). Capability `projects.edit`; the caller must be a member of the project or have its owner inside their scope.
 - The action returns the column the card is in afterwards, so the board screen can update without a page reload. The drag-and-drop screen itself is not part of this change.
-- Event `task.moved` only when the column actually changed; one audit entry per call either way.
+- Moving to a different column increments `projects_task.revision` under the task `FOR UPDATE` row lock and emits `task.moved` with the typed version-1 payload (`company_id` and `revision`, never titles). Dropping a card where it already is leaves `revision` unchanged and publishes no event. One audit entry is recorded per call either way.
 
 ## `projects::queries::list_tasks`
 
@@ -58,3 +59,31 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - A read for one month (`YYYY-MM`). It returns only the days that have tasks, earliest first, with the same scope rules as `list_tasks`, and `today` as the date in the company's timezone (not the server's or browser's) so the screen can mark it. Up to 2000 tasks per month. A malformed month is refused.
 - `TaskFilter` also takes `due_from` and `due_to` (`YYYY-MM-DD`).
 - The calendar screen is not part of this change.
+
+## `projects::queries::task_references`
+
+- A pure paged read for legacy task reconciliation (ADR 0031), with no events, no audit entry, and no automatic backfill.
+- Requires a live authorised session with `projects.view` and `all` scope (`own` and `team` scopes and `role_deny` overrides are denied). Re-checks plugin state, scope, active company binding, and cursor visibility on every page.
+- Keyset pagination ordered by `projects_task.id ASC` with exclusive cursor `after` and bounded `limit` (`1..=200`, defaulting to `100`).
+- Includes completed (`done`) tasks and returns only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status`, never titles or names.
+
+## `projects::queries::visible_task_references`
+
+- A pure bounded read for personal and team task projections (ADR 0031), with no events and no audit entry.
+- Requires a live authorised session with `projects.view` (`own`, `team`, or `all` scope; `role_deny` overrides and inactive or erased callers are denied). Re-checks plugin state, active company binding, and visibility in SQL using `list_tasks` semantics.
+- Takes `task_ids` (`0..=200` non-nil UUIDs; exceeding `200` or passing a nil UUID is refused as invalid).
+- Silently omits tasks that are missing, belong to another company, or fall outside the caller's current scope (no hidden ID oracle). Returns only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status` (including `done` tasks), ordered by `projects_task.id ASC`, never titles or names.
+
+## `projects::queries::leased_task_reference`
+
+- A pure read-only consumer lookup for resolving a current task from a verified Projects event lease (ADRs 0031 and 0032), with no events and no audit entry.
+- Authorizes the caller-supplied `ConsumerLease` in the same transaction via `core::actions::deliveries::authorize_consumer_read` for reader plugin `projects` and accepts only the registered `my_work` subscriber with event kinds `task.created`, `task.updated`, and `task.moved`.
+- Never accepts a caller-supplied task ID or company ID; derives `id` and `company_id` solely from the verified stored event subject and company.
+- Returns `Ok(Some(TaskReference))` (including `done` tasks, or `Ok(None)` when the task no longer exists in that company) with only `id`, `company_id`, `revision`, `assignee`, `due_on`, and `status`, never titles or names. While `my_work` has no activated `listens` entries in `plugin.toml`, `authorize_consumer_read` rejects `my_work` task deliveries as `ActionError::Denied`.
+
+## `projects::attachments` (`authorize_task_upload`, `authorize_task_download`, `authorize_task_unlink`)
+
+- Pure read-only authorization checks (no file storage, routes, metadata, events, or audit entries) executed inside the caller's transaction before upload byte intake/publish, download, and unlink (ADR 0034).
+- Requires a live authorised session, active non-erased caller bound to a live company, enabled `projects` plugin (`ActionError::PluginDisabled` when missing or disabled), and capability (`projects.view` for download, `projects.edit` for upload and unlink; `role_deny` overrides are denied).
+- Always requires current `projects_member` membership on the task's project for every operation even when the caller holds `team` or `all` scope. Locks the company-scoped task and project rows `FOR SHARE` (serializing against `projects.project_save` membership edits) before checking `projects_member` in a subsequent statement so membership revocation cannot race publication.
+- Returns `ActionError::NotFound` uniformly for absent, cross-company, and inaccessible tasks (including non-members under `team` or `all` scope and after membership revocation), and `ActionError::Invalid` for nil task IDs.

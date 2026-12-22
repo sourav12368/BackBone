@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE event_delivery\n                SET lease_token = NULL,\n                    lease_expires_at = NULL,\n                    next_attempt_at = clock_timestamp() + ($5::bigint * interval '1 millisecond'),\n                    error_code = $6,\n                    updated_at = clock_timestamp()\n                WHERE id = $1\n                  AND company_id = $2\n                  AND status = 'pending'\n                  AND lease_token = $3\n                  AND lease_expires_at > clock_timestamp()\n                  AND attempts < $4\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int2",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fa1153b0c39503c0c708759ff9b3eaef7f560f30374406165084450fe5d3959c"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS \"present!\"\n               FROM projects_task t\n               JOIN projects_project p ON p.id = t.project_id\n               WHERE t.id = $1 AND p.company_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "present!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "682ce0da9061d8d86f982ba1a4b847cc81111ff301e28d84f6394bbc28f92d50"
+}

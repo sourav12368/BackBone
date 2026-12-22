@@ -50,7 +50,7 @@ impl LocalDate {
     }
 
     // Howard Hinnant's civil-from/to-days mapping, anchored at 1970-01-01 (day 0, Thursday).
-    fn days_since_epoch(self) -> i64 {
+    pub(crate) fn days_since_epoch(self) -> i64 {
         let y = i64::from(self.year) - if self.month <= 2 { 1 } else { 0 };
         let era = y.div_euclid(400);
         let yoe = y.rem_euclid(400);
@@ -60,7 +60,7 @@ impl LocalDate {
         era * 146_097 + doe - 719_468
     }
 
-    fn from_days_since_epoch(days: i64) -> Option<Self> {
+    pub(crate) fn from_days_since_epoch(days: i64) -> Option<Self> {
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
         let doe = z.rem_euclid(146_097);
@@ -211,7 +211,7 @@ impl DutySchedule {
     }
 }
 
-fn days_in_month(year: u16, month: u8) -> u8 {
+pub(crate) fn days_in_month(year: u16, month: u8) -> u8 {
     let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,

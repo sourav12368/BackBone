@@ -62,7 +62,7 @@ For features built outside this repo, plugins will be loadable as sandboxed WebA
 
 | Plugin | Depends on | Publishes |
 | --- | --- | --- |
-| `my_work` | core | `task.completed`, `task.overdue` |
+| `my_work` | core | `task.completed`, `task.overdue`, `task.reconciled` |
 | `projects` | core, my_work | `project.created`, `task.created` |
 | `leads` | core, my_work | `lead.created`, `lead.stage_changed`, `followup.due`, `followup.missed` |
 | `people` | core | `employee.joined`, `employee.left`, `attendance.marked`, `leave.requested`, `leave.decided` |

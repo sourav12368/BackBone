@@ -3,6 +3,7 @@ use backbone_core::actions::Ctx;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub const COMPANY: Uuid = Uuid::from_u128(0xa1);
 pub const OWNER: Uuid = Uuid::from_u128(0x11);
 pub const MATE: Uuid = Uuid::from_u128(0x12);
 pub const OUTSIDER: Uuid = Uuid::from_u128(0x13);
@@ -55,6 +56,44 @@ pub fn ctx<'a>(pool: &'a PgPool, hash: &'static [u8; 32]) -> Ctx<'a> {
 pub static OWNER_HASH: [u8; 32] = [0x11; 32];
 pub static MATE_HASH: [u8; 32] = [0x12; 32];
 pub static OUTSIDER_HASH: [u8; 32] = [0x13; 32];
+
+/// Apply `deploy/init-app.sh` verbatim and return a pool whose every connection runs as `SET ROLE app`.
+pub async fn as_app(pool: &PgPool) -> PgPool {
+    let script = include_str!("../../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    let grants: String = body
+        .lines()
+        .filter(|l| {
+            !l.contains("\\getenv") && !l.contains("\\gexec") && !l.contains("ALTER ROLE app")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app LOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
 
 pub const FOREIGN: Uuid = Uuid::from_u128(0x21);
 pub const FOREIGN_PROJECT: Uuid = Uuid::from_u128(0xe1);

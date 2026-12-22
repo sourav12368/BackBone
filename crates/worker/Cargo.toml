@@ -12,6 +12,8 @@ zeroize.workspace = true
 hex.workspace = true
 fluent-bundle.workspace = true
 unic-langid.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true

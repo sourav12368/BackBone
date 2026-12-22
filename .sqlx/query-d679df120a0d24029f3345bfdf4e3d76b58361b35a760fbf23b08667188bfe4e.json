@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id, p.company_id, t.revision, t.assignee_id, t.due_on::text AS \"due_on!\", t.status\n           FROM projects_task t\n           JOIN projects_project p ON p.id = t.project_id\n           WHERE p.company_id = $2\n             AND t.id = ANY($4::uuid[])\n             AND ($3 = 'all'\n               OR EXISTS (\n                   SELECT 1\n                   FROM projects_member m\n                   WHERE m.project_id = t.project_id AND m.person_id = $1\n               )\n               OR ($3 = 'team' AND EXISTS (\n                   SELECT 1\n                   FROM active_team_member a\n                   JOIN active_team_member b USING (team_id)\n                   WHERE a.person_id = $1 AND b.person_id IN (p.owner_id, t.assignee_id)\n               )))\n           ORDER BY t.id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "projects_task",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "company_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "projects_project",
+            "name": "company_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects_task",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "assignee_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "projects_task",
+            "name": "assignee_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "due_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects_task",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "d679df120a0d24029f3345bfdf4e3d76b58361b35a760fbf23b08667188bfe4e"
+}
