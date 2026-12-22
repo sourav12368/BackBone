@@ -575,6 +575,7 @@ projects-time-new-on = Day worked
 projects-time-new-minutes = Minutes worked
 projects-time-new-help = A whole number from 1 to 1440.
 projects-time-add = Log time
+projects-time-assignee-only = Only the person this task is assigned to can log time on it.
 projects-files-title = Files
 projects-files-empty = No files on this task yet.
 projects-files-add = Add a file

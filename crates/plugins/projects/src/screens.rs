@@ -536,26 +536,32 @@ async fn task_page(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
             empty: "projects-time-empty",
         });
     }
-    blocks.push(Block::Form {
-        action: "time_log",
-        back: back.clone(),
-        fields: vec![
-            hidden("task", detail.id),
-            field(
-                "worked_on",
-                "projects-time-new-on",
-                None,
-                FieldKind::Date(String::new()),
-            ),
-            field(
-                "minutes",
-                "projects-time-new-minutes",
-                Some("projects-time-new-help"),
-                FieldKind::Text(String::new()),
-            ),
-        ],
-        submit: "projects-time-add",
-    });
+    // Only the person a task is assigned to may log time on it (the action refuses anyone
+    // else), so only they are offered the form.
+    if backbone_core::actions::current_person(ctx).await? == detail.assignee {
+        blocks.push(Block::Form {
+            action: "time_log",
+            back: back.clone(),
+            fields: vec![
+                hidden("task", detail.id),
+                field(
+                    "worked_on",
+                    "projects-time-new-on",
+                    None,
+                    FieldKind::Date(String::new()),
+                ),
+                field(
+                    "minutes",
+                    "projects-time-new-minutes",
+                    Some("projects-time-new-help"),
+                    FieldKind::Text(String::new()),
+                ),
+            ],
+            submit: "projects-time-add",
+        });
+    } else {
+        blocks.push(Block::Text("projects-time-assignee-only"));
+    }
     blocks.push(Block::Heading("projects-files-title"));
     blocks.push(Block::Files {
         field: "task",
