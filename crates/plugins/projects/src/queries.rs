@@ -33,6 +33,10 @@ pub struct TaskFilter {
     pub due_from: Option<String>,
     /// `YYYY-MM-DD`, last due day to include.
     pub due_to: Option<String>,
+    /// Only these tasks, and only those the caller may already see: an id they cannot see
+    /// is simply absent. At most 200 are used.
+    #[serde(default)]
+    pub ids: Option<Vec<Uuid>>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -99,6 +103,7 @@ async fn fetch(
              AND (NOT $5 OR (t.status <> 'done' AND t.due_on < (now() AT TIME ZONE c.timezone)::date))
              AND ($8::text IS NULL OR t.due_on >= $8::text::date)
              AND ($9::text IS NULL OR t.due_on <= $9::text::date)
+             AND ($10::uuid[] IS NULL OR t.id = ANY($10))
              AND ($6 = 'all'
                OR EXISTS (SELECT 1 FROM projects_member m WHERE m.project_id = t.project_id AND m.person_id = $1)
                OR ($6 = 'team' AND EXISTS (
@@ -114,7 +119,8 @@ async fn fetch(
         scope,
         limit,
         filter.due_from,
-        filter.due_to
+        filter.due_to,
+        filter.ids.as_deref().map(|ids| &ids[..ids.len().min(200)])
     )
     .fetch_all(&mut **tx)
     .await?;

@@ -1216,14 +1216,12 @@ async fn reconciliation_maps_current_rows_including_completed_tasks_and_revision
         ]
     );
 
-    // Output never carries titles or project names, and My Work event listeners stay unactivated.
+    // Output never carries titles or project names, and My Work listens only to the three Projects task kinds.
     let rendered = format!("{page:?}");
     assert!(!rendered.contains("Secret"));
-    assert!(
-        backbone_core::plugin::registry().unwrap()["my_work"]
-            .events
-            .listens
-            .is_empty()
+    assert_eq!(
+        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        ["task.created", "task.updated", "task.moved"]
     );
 
     // Pure read performs zero database writes.
@@ -2170,11 +2168,9 @@ async fn reconcile_page_applies_multiple_pages_completed_tasks_company_isolation
     ] {
         assert!(!rendered.contains(forbidden), "leaked {forbidden}");
     }
-    assert!(
-        backbone_core::plugin::registry().unwrap()["my_work"]
-            .events
-            .listens
-            .is_empty()
+    assert_eq!(
+        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        ["task.created", "task.updated", "task.moved"]
     );
 }
 
@@ -3369,11 +3365,9 @@ async fn personal_task_groups_orders_yesterday_first_across_boundaries_and_exclu
 
     // Read-only composition never leaks titles, activates projection listeners, or writes to DB.
     assert!(!format!("{page:?}").contains("Secret"));
-    assert!(
-        backbone_core::plugin::registry().unwrap()["my_work"]
-            .events
-            .listens
-            .is_empty()
+    assert_eq!(
+        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        ["task.created", "task.updated", "task.moved"]
     );
     let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_entry")
         .fetch_one(&pool)
@@ -4444,11 +4438,9 @@ async fn team_tasks_returns_only_managed_staff_live_visible_tasks_and_drops_reas
     assert_eq!(audit_after, audit_before);
     assert_eq!(event_after, event_before);
     assert_eq!(projection_after, projection_before);
-    assert!(
-        backbone_core::plugin::registry().unwrap()["my_work"]
-            .events
-            .listens
-            .is_empty()
+    assert_eq!(
+        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        ["task.created", "task.updated", "task.moved"]
     );
 
     // Scoped `projects.view = own` + `my_work.team = team` hides t_bob_only_proj (Alice not member).
@@ -5633,21 +5625,26 @@ async fn leased_task_snapshot_refuses_invalid_expired_mismatched_foreign_and_una
         subject: Uuid,
         kind: &str,
     ) -> ClaimedDelivery {
-        let delivery_id = Uuid::now_v7();
         let lease_token = Uuid::now_v7();
-        sqlx::query(
+        // My Work listens to task events now, so the fan-out may already have made this
+        // delivery: take it over with a fresh lease instead of adding a second one.
+        let delivery_id: Uuid = sqlx::query_scalar(
             "INSERT INTO event_delivery
                 (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '60 seconds', 1)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '60 seconds', 1)
+             ON CONFLICT (event_id, subscriber) DO UPDATE
+               SET lease_token = EXCLUDED.lease_token,
+                   lease_expires_at = EXCLUDED.lease_expires_at, attempts = 1
+             RETURNING id",
         )
-        .bind(delivery_id)
+        .bind(Uuid::now_v7())
         .bind(ALICE)
         .bind(company_id)
         .bind(event_id)
         .bind(subscriber)
         .bind(plugin)
         .bind(lease_token)
-        .execute(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
         ClaimedDelivery {
@@ -5896,25 +5893,19 @@ async fn leased_task_snapshot_refuses_invalid_expired_mismatched_foreign_and_una
         Err(ActionError::Conflict)
     );
 
-    // 5. While `my_work/plugin.toml` has `listens = []` (no manifest activation and no test bypass),
-    //    live, legacy, and malformed `my_work` leases fail closed as `Denied`, including when plugins are disabled.
-    assert!(
-        backbone_core::plugin::registry().unwrap()["my_work"]
-            .events
-            .listens
-            .is_empty()
+    // 5. `my_work/plugin.toml` listens to the three Projects task kinds: live and legacy leases
+    //    resolve, malformed payloads are invalid, and a switched-off plugin is refused.
+    assert_eq!(
+        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        ["task.created", "task.updated", "task.moved"]
     );
-    for d in [
-        &d_updated,
-        &d_moved,
-        &d_legacy,
-        &d_bad_title,
-        &d_unknown_version,
-        &d_bad_shape,
-    ] {
+    for d in [&d_updated, &d_moved, &d_legacy] {
+        assert!(leased_task_snapshot(&app, &d.lease()).await.is_ok());
+    }
+    for d in [&d_bad_title, &d_unknown_version, &d_bad_shape] {
         assert_eq!(
             leased_task_snapshot(&app, &d.lease()).await,
-            Err(ActionError::Denied)
+            Err(ActionError::Invalid)
         );
     }
 
@@ -5954,7 +5945,7 @@ async fn leased_task_snapshot_refuses_invalid_expired_mismatched_foreign_and_una
             .unwrap();
         assert_eq!(
             leased_task_snapshot(&app, &d_updated.lease()).await,
-            Err(ActionError::Denied)
+            Err(ActionError::PluginDisabled)
         );
         sqlx::query("UPDATE plugin_state SET enabled = true WHERE plugin = $1")
             .bind(plugin)

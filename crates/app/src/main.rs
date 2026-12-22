@@ -2,6 +2,8 @@ use backbone_core::db;
 mod plugins;
 #[cfg(test)]
 mod scheduled_duties_tests;
+#[cfg(test)]
+mod overdue_flow_tests;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -43,7 +45,11 @@ async fn start() -> std::io::Result<()> {
     plugins::register_screens();
     plugins::register_calls()?;
     let routes = backbone_web::router(pool.clone())?;
-    backbone_worker::start(pool.clone())?;
+    backbone_worker::events::start_with(
+        pool.clone(),
+        plugins::event_registry()?,
+        backbone_worker::events::WorkerConfig::default(),
+    )?;
     plugins::start_scheduler(pool);
     axum::serve(
         listener,

@@ -686,11 +686,9 @@ async fn e2e_public_actions_reconcile_orders_one_day_overdue_for_manager_vs_peer
         .unwrap();
     assert_eq!(audit_after_reads, audit_before_reads);
     assert_eq!(event_after_reads, event_before_reads);
-    assert!(
-        backbone_core::plugin::registry().unwrap()["my_work"]
-            .events
-            .listens
-            .is_empty()
+    assert_eq!(
+        backbone_core::plugin::registry().unwrap()["my_work"].events.listens,
+        ["task.created", "task.updated", "task.moved"]
     );
 }
 
