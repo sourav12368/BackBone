@@ -555,6 +555,15 @@ pub(crate) async fn self_actor(ctx: &Ctx<'_>, tx: &mut Tx<'_>) -> Result<Uuid, A
     .ok_or(ActionError::Denied)
 }
 
+/// The signed-in person's own id, for screens that fill a form for "me". `Denied` without a
+/// live session.
+pub async fn current_person(ctx: &Ctx<'_>) -> Result<Uuid, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let id = self_actor(ctx, &mut tx).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 pub async fn run<A: Action>(ctx: &Ctx<'_>, input: A::Input) -> Result<A::Output, ActionError>
 where
     A::Input: DeserializeOwned,
