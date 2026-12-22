@@ -161,8 +161,19 @@ async fn a_rule_added_from_a_form_creates_a_real_task_and_shows_in_the_history(p
     );
     let history = screen(&c, "history").await.unwrap();
     assert!(matches!(&history.blocks[1], Block::Table { rows, .. } if rows.len() == 1));
-    // Switching it off from its page stops it for the next event.
+    // Switching it off from its page stops it for the next event, and the page says so.
+    let says = |page: &backbone_core::screens::Screen| {
+        page.blocks.iter().find_map(|b| match b {
+            Block::Text(key) if key.starts_with("automation-rule-is-") => Some(*key),
+            _ => None,
+        })
+    };
+    let rule_id: Uuid = id.parse().unwrap();
+    let on = screen(&c, &format!("rule/{rule_id}")).await.unwrap();
+    assert_eq!(says(&on), Some("automation-rule-is-on"));
     act(&c, "rule_switch", &form(&[("id", &id)])).await.unwrap();
+    let off = screen(&c, &format!("rule/{rule_id}")).await.unwrap();
+    assert_eq!(says(&off), Some("automation-rule-is-off"));
     overdue_event(&pool).await;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM projects_task")
