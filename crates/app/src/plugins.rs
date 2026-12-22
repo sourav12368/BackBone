@@ -49,6 +49,10 @@ pub fn register_screens() {
         backbone_plugin_my_work::ID,
         backbone::my_work::screen::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_finance::ID,
+        backbone_plugin_finance::screens::screen,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
@@ -105,6 +109,40 @@ pub fn start_scheduler(pool: PgPool) {
                 eprintln!("scheduler.pass_failed");
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+}
+
+/// Send queued finance emails every 30 seconds, when `SMTP_RELAY` and `SMTP_FROM` are set
+/// (the same settings as password-reset mail). Without them nothing is sent and queued rows
+/// wait. A failed pass is reported by code only and tried again on the next tick.
+pub fn start_finance_mail(pool: PgPool) {
+    use lettre::{AsyncSmtpTransport, Tokio1Executor, message::Mailbox};
+    let host = std::env::var("SMTP_RELAY").unwrap_or_default();
+    let from = std::env::var("SMTP_FROM").unwrap_or_default();
+    let (Ok(from), false, Ok(kit)) = (
+        from.parse::<Mailbox>(),
+        host.is_empty(),
+        backbone_web::load_kit(),
+    ) else {
+        return;
+    };
+    let Ok(builder) = AsyncSmtpTransport::<Tokio1Executor>::relay(&host) else {
+        eprintln!("finance.mail_config");
+        return;
+    };
+    let relay = builder
+        .timeout(Some(std::time::Duration::from_secs(10)))
+        .build();
+    tokio::spawn(async move {
+        loop {
+            if backbone_plugin_finance::mail::deliver_queued(&pool, &relay, from.clone(), &kit)
+                .await
+                .is_err()
+            {
+                eprintln!("finance.mail_pass_failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
 }

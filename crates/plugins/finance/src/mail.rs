@@ -2,7 +2,7 @@
 //! invoice, which is final, so what is sent is always what the customer was billed.
 //!
 //! Neither the address nor the message is ever logged; a failure leaves only a short code.
-use crate::pdf::{InvoiceDoc, Labels, money, one_line};
+use crate::pdf::{InvoiceDoc, money, one_line};
 use crate::queries::{brand_for, invoice_company, load_doc, render};
 use backbone_core::actions::ActionError;
 use backbone_core::brand::Kit;
@@ -15,41 +15,33 @@ use uuid::Uuid;
 /// Rows settled by one call, so a long queue never holds a job forever.
 const BATCH: usize = 100;
 
-/// The words of the email, in one place.
-struct Words {
-    subject: &'static str,
-    body: &'static str,
-}
-
-const WORDS: Words = Words {
-    subject: "{title} {number} from {brand}",
-    body: "Hello,\r\n\r\nPlease find {title} {number} from {brand} attached as a PDF.\r\n\
-           The total is {total}.\r\n\r\nThank you,\r\n{brand}\r\n",
-};
-
-fn fill(template: &str, title: &str, doc: &InvoiceDoc, brand: &str) -> String {
-    template
-        .replace("{title}", title)
-        .replace("{number}", &one_line(&doc.number))
-        .replace("{brand}", &one_line(brand))
-        .replace("{total}", &money(doc.gross_minor, doc.currency))
-}
-
 /// Build the message: plain words, the PDF attached, and a message id we keep.
 pub(crate) fn build_message(
     from: &Mailbox,
     to: &str,
     doc: &InvoiceDoc,
     brand: &str,
+    kit: &Kit,
     pdf: Vec<u8>,
     message_id: &str,
 ) -> Result<Message, ActionError> {
-    let labels = Labels::default();
-    let title = if doc.credit {
-        labels.credit_title
-    } else {
-        labels.invoice_title
+    let text = |key: &str| {
+        let number = one_line(&doc.number);
+        let brand = one_line(brand);
+        let total = money(doc.gross_minor, doc.currency);
+        kit.text_with(
+            key,
+            &[
+                ("kind", if doc.credit { "credit" } else { "invoice" }),
+                ("number", &number),
+                ("brand", &brand),
+                ("total", &total),
+            ],
+        )
+        .map_err(|_| ActionError::Storage)
     };
+    let subject = text("finance-email-subject")?;
+    let body = text("finance-email-body")?.replace('\n', "\r\n");
     let to: Address = to.parse().map_err(|_| ActionError::Invalid)?;
     let pdf_type = ContentType::parse("application/pdf").map_err(|_| ActionError::Storage)?;
     let filename = format!(
@@ -63,15 +55,10 @@ pub(crate) fn build_message(
         .from(from.clone())
         .to(Mailbox::new(None, to))
         .message_id(Some(message_id.to_owned()))
-        .subject(fill(WORDS.subject, &title, doc, brand))
+        .subject(subject)
         .multipart(
             MultiPart::mixed()
-                .singlepart(SinglePart::plain(fill(
-                    WORDS.body,
-                    &title.to_lowercase(),
-                    doc,
-                    brand,
-                )))
+                .singlepart(SinglePart::plain(body))
                 .singlepart(Attachment::new(filename).body(pdf, pdf_type)),
         )
         .map_err(|_| ActionError::Invalid)
@@ -115,7 +102,7 @@ where
             let pdf = render(doc.clone(), brand)
                 .await
                 .map_err(|_| "finance.mail_render")?;
-            let message = build_message(&from, &to, &doc, &name, pdf, &message_id)
+            let message = build_message(&from, &to, &doc, &name, kit, pdf, &message_id)
                 .map_err(|_| "finance.mail_address")?;
             transport
                 .send(message)

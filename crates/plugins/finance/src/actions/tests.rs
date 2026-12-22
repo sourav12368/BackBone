@@ -530,6 +530,8 @@ async fn the_flow_works_with_the_least_privilege_app_role(pool: PgPool) {
         "DELETE FROM finance_invoice",
         "UPDATE finance_invoice SET net_minor = 0",
         "UPDATE finance_number_counter SET kind = 'credit'",
+        "UPDATE finance_number_counter SET next_value = 1",
+        "INSERT INTO finance_number_counter (company_id, kind) VALUES (gen_random_uuid(), 'invoice')",
     ] {
         assert!(sqlx::query(sql).execute(&app).await.is_err(), "{sql}");
     }

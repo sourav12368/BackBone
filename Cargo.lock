@@ -225,6 +225,7 @@ dependencies = [
  "backbone-plugin-projects",
  "backbone-web",
  "backbone-worker",
+ "lettre",
  "sqlx",
  "tokio",
  "uuid",

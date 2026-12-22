@@ -288,3 +288,27 @@ async fn queue_send_and_pdf_work_with_the_least_privilege_app_role(pool: PgPool)
         assert!(sqlx::query(sql).execute(&app).await.is_err(), "{sql}");
     }
 }
+
+#[test]
+fn the_words_come_from_the_kit_without_stray_marks() {
+    let kit = kit();
+    let labels = crate::pdf::Labels::from_kit(&kit).unwrap();
+    assert_eq!(labels.page, "Page {page} of {total}");
+    assert_eq!(labels.credit_title, "Credit note");
+    let vars = [
+        ("kind", "credit"),
+        ("number", "CN-000001"),
+        ("brand", "Example Co"),
+        ("total", "£1.00"),
+    ];
+    assert_eq!(
+        kit.text_with("finance-email-subject", &vars).unwrap(),
+        "Credit note CN-000001 from Example Co"
+    );
+    let body = kit.text_with("finance-email-body", &vars).unwrap();
+    assert!(
+        body.contains("Please find your credit note CN-000001 from Example Co attached as a PDF."),
+        "{body:?}"
+    );
+    assert!(!body.contains('\u{2068}'));
+}

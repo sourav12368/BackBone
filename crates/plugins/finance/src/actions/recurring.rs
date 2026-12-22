@@ -173,7 +173,7 @@ impl Action for Save {
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RunInput {
-    /// Generate everything due up to and including this day (`YYYY-MM-DD`).
+    /// Generate everything due up to and including this day (`YYYY-MM-DD`), today or earlier.
     /// Defaults to today in the company's timezone.
     #[serde(default)]
     pub on: Option<String>,
@@ -240,9 +240,12 @@ impl Action for Run {
         tx: &mut Tx<'_>,
     ) -> Result<(u32, Vec<Event>), ActionError> {
         let company = actor_company(access.actor, tx).await?;
+        let today = access.company_dates(tx).await?.today;
+        // A run may look back but never ahead: no drafts for dates that have not come yet.
         let run_date = match input.on {
+            Some(day) if day.as_str() > today.as_str() => return Err(ActionError::Invalid),
             Some(day) => day,
-            None => access.company_dates(tx).await?.today,
+            None => today,
         };
         // Rows another run holds are being handled by that run: skip them, never wait.
         let rows: Vec<TemplateRow> = sqlx::query_as(

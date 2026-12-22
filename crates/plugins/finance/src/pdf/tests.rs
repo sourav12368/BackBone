@@ -9,6 +9,7 @@ fn brand() -> Brand {
             rule_dark: [0, 91, 80],
             rule_light: [220, 220, 220],
         },
+        labels: Labels::default(),
     }
 }
 

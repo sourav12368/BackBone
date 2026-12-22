@@ -1,6 +1,6 @@
 //! Reads. Every query resolves the caller's scope first and filters in SQL.
 //! Status and balance are worked out here from the invoice and its payments, never stored.
-use crate::pdf::{Brand, DocLine, InvoiceDoc, render_invoice};
+use crate::pdf::{Brand, DocLine, InvoiceDoc, Labels, render_invoice};
 use crate::totals::Currency;
 use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
 use backbone_core::brand::Kit;
@@ -109,7 +109,11 @@ pub(crate) async fn brand_for(
     } else {
         name
     };
-    Ok(Brand { name, palette })
+    Ok(Brand {
+        name,
+        palette,
+        labels: Labels::from_kit(kit)?,
+    })
 }
 
 /// Render in a blocking task so a large document never stalls the async runtime.
@@ -304,6 +308,47 @@ async fn fetch(
                 status: r.try_get("status")?,
                 issued_on: r.try_get("issued_on")?,
                 due_on: r.try_get("due_on")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(Into::into)
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CustomerRow {
+    pub id: Uuid,
+    pub name: String,
+    pub email: Option<String>,
+    pub country: String,
+    pub reverse_charge: bool,
+}
+
+/// Customers the caller may see (own, team or all by the customer's owner), by name, at most 200.
+pub async fn list_customers(ctx: &Ctx<'_>) -> Result<Vec<CustomerRow>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let rows = sqlx::query(
+        "SELECT i.id, i.name, i.email, i.country, i.reverse_charge
+         FROM finance_customer i JOIN person me ON me.id = $1 AND me.company_id = i.company_id
+         WHERE ($2 = 'all' OR i.owner_id = $1
+           OR ($2 = 'team' AND EXISTS (
+                SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                WHERE a.person_id = $1 AND b.person_id = i.owner_id)))
+         ORDER BY lower(i.name), i.id LIMIT 200",
+    )
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(CustomerRow {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                email: r.try_get("email")?,
+                country: r.try_get("country")?,
+                reverse_charge: r.try_get("reverse_charge")?,
             })
         })
         .collect::<Result<_, sqlx::Error>>()
