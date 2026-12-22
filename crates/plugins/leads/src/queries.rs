@@ -185,15 +185,21 @@ pub async fn sources(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> 
     Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
-/// Active people of the company, for choosing an owner. Whether the caller may hand a lead
-/// to one of them is decided by the action.
+/// Active people the caller's scope covers (themselves, their teams, or the company), for
+/// choosing an owner. The action still decides whether the hand-over is allowed.
 pub async fn people(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
-    let (mut tx, _, company) = read(ctx).await?;
+    let (mut tx, access, company) = read(ctx).await?;
     let rows = sqlx::query!(
-        "SELECT id, name FROM person
-         WHERE company_id=$1 AND status='active' AND anonymized_at IS NULL
-         ORDER BY lower(name), id",
-        company
+        "SELECT p.id, p.name FROM person p
+         WHERE p.company_id=$2 AND p.status='active' AND p.anonymized_at IS NULL
+           AND ($3='all' OR p.id=$1
+                OR ($3='team' AND EXISTS (
+                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                    WHERE a.person_id=$1 AND b.person_id=p.id)))
+         ORDER BY lower(p.name), p.id",
+        access.actor,
+        company,
+        scope_name(&access)
     )
     .fetch_all(&mut *tx)
     .await?;

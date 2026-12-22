@@ -272,7 +272,7 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
     let text = blocks_text(&shown);
     assert!(text.contains("/intake/leads/"));
     // Take the id and secret the page offered and post them back.
-    let (id, secret) = {
+    let (id, secret, tag) = {
         let Some(Block::Form { fields, .. }) = shown.blocks.last() else {
             panic!("no form");
         };
@@ -280,7 +280,7 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
             Some(FieldKind::Hidden(v)) => v.clone(),
             _ => panic!("no {name}"),
         };
-        (value("id"), value("secret"))
+        (value("id"), value("secret"), value("tag"))
     };
     let pipeline = pipeline.to_string();
     act(
@@ -289,6 +289,7 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
         &post(&[
             ("id", &id),
             ("secret", &secret),
+            ("tag", &tag),
             ("name", "Website"),
             ("pipeline", &pipeline),
             ("source", ""),
@@ -305,6 +306,22 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
     act(&c, "intake_revoke", &post(&[("id", &id)]))
         .await
         .unwrap();
+    // A secret the person chose, even with a real tag, is refused: only server-made ones count.
+    let guessable = "00".repeat(32);
+    let forged = act(
+        &c,
+        "connect_form",
+        &post(&[
+            ("id", &id),
+            ("secret", &guessable),
+            ("tag", &tag),
+            ("name", "Forged"),
+            ("pipeline", &pipeline),
+            ("source", ""),
+        ]),
+    )
+    .await;
+    assert!(matches!(forged, Err(ActionError::Invalid)));
     // A bad secret is refused and nothing is connected.
     let refused = act(
         &c,
@@ -401,4 +418,25 @@ async fn a_pipelines_stages_can_be_renamed_added_and_removed_from_the_setup_page
     let c = ctx(&pool, &MATE_HASH);
     let denied = act(&c, "pipeline_edit", &post(&[("id", &pid), ("name", "X")])).await;
     assert!(denied.is_err());
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_people_offered_are_only_those_the_callers_scope_covers(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let all = queries::people(&ctx(&pool, &OWNER_HASH)).await.unwrap();
+    assert!(all.iter().any(|(id, _)| *id == MATE));
+    sqlx::query("UPDATE person_grant SET scope='own' WHERE capability='leads.view'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let own = queries::people(&ctx(&pool, &MATE_HASH)).await.unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].0, MATE);
+    sqlx::query("UPDATE person_grant SET scope='team' WHERE capability='leads.view'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let team = queries::people(&ctx(&pool, &MATE_HASH)).await.unwrap();
+    let ids: Vec<Uuid> = team.iter().map(|(id, _)| *id).collect();
+    assert!(ids.contains(&MATE) && ids.contains(&OWNER) && !ids.contains(&OUTSIDER));
 }

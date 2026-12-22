@@ -36,3 +36,23 @@ async fn a_malformed_signature_is_refused_before_any_database_read(pool: PgPool)
         assert!(matches!(got, Err(ActionError::Denied)), "{bad}");
     }
 }
+
+#[test]
+fn an_offer_verifies_only_for_its_own_id_and_secret() {
+    let key = FieldKey::for_tests();
+    let offer = new_secret(&key).unwrap();
+    let tag = hex::decode(&offer.tag).unwrap();
+    let bytes = offer_bytes(offer.id, &offer.secret);
+    assert!(key.hmac_matches("intake.offer", &bytes, &tag));
+    assert!(!key.hmac_matches(
+        "intake.offer",
+        &offer_bytes(offer.id, &"00".repeat(32)),
+        &tag
+    ));
+    assert!(!key.hmac_matches(
+        "intake.offer",
+        &offer_bytes(Uuid::from_u128(1), &offer.secret),
+        &tag
+    ));
+    assert!(!key.hmac_matches("whatsapp.phone", &bytes, &tag));
+}

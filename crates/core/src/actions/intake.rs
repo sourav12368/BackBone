@@ -79,6 +79,15 @@ impl FieldKey {
             .map_err(|_| ActionError::Denied)
     }
 
+    /// Whether `tag` is [`FieldKey::hmac`] of `purpose` and `bytes`, compared in constant time.
+    pub fn hmac_matches(&self, purpose: &str, bytes: &[u8], tag: &[u8]) -> bool {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*self.0).expect("any key length");
+        mac.update(purpose.as_bytes());
+        mac.update(&[0]);
+        mac.update(bytes);
+        mac.verify_slice(tag).is_ok()
+    }
+
     /// A keyed hash of `bytes` for one purpose (for example matching an identifier without
     /// storing it). The same purpose and bytes always give the same digest; another purpose
     /// gives an unrelated one.
@@ -382,24 +391,55 @@ pub fn installed_field_key() -> Option<&'static FieldKey> {
     INSTALLED.get()
 }
 
-/// A fresh source id and secret (as hex) for a form that shows the secret before it is saved
-/// with [`connect_with`]. The secret is not stored anywhere until then.
-pub fn new_secret() -> Result<(Uuid, Zeroizing<String>), ActionError> {
-    let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
-    getrandom::fill(secret.as_mut()).map_err(|_| ActionError::Storage)?;
-    Ok((Uuid::now_v7(), Zeroizing::new(hex::encode(secret.as_ref()))))
+/// What a connect form offers back: a fresh source id, a secret (as hex), and a tag that
+/// proves the server made them. The secret is not stored anywhere until [`connect_with`].
+pub struct Offer {
+    pub id: Uuid,
+    pub secret: Zeroizing<String>,
+    pub tag: String,
 }
 
-/// Connect a source with an id and secret made by [`new_secret`].
+fn offer_bytes(id: Uuid, secret_hex: &str) -> Vec<u8> {
+    [id.as_bytes().as_slice(), secret_hex.as_bytes()].concat()
+}
+
+/// Make an [`Offer`] for a form that shows the secret before it is saved. Only a secret the
+/// server made can be saved, so a person cannot choose a guessable one.
+pub fn new_secret(key: &FieldKey) -> Result<Offer, ActionError> {
+    let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
+    getrandom::fill(secret.as_mut()).map_err(|_| ActionError::Storage)?;
+    let id = Uuid::now_v7();
+    let secret = Zeroizing::new(hex::encode(secret.as_ref()));
+    let tag = hex::encode(key.hmac("intake.offer", &offer_bytes(id, &secret)));
+    Ok(Offer { id, secret, tag })
+}
+
+/// An [`Offer`] as it came back from the form.
+pub struct Posted<'a> {
+    pub id: Uuid,
+    pub secret_hex: &'a str,
+    pub tag: &'a str,
+}
+
+/// Connect a source with an id and secret made by [`new_secret`]; the tag must be the one
+/// that came with them.
 pub async fn connect_with(
     ctx: &Ctx<'_>,
     key: &FieldKey,
     plugin: &str,
     kind: &str,
     name: &str,
-    id: Uuid,
-    secret_hex: &str,
+    posted: Posted<'_>,
 ) -> Result<(), ActionError> {
+    let Posted {
+        id,
+        secret_hex,
+        tag,
+    } = posted;
+    let given = hex::decode(tag.trim()).map_err(|_| ActionError::Invalid)?;
+    if !key.hmac_matches("intake.offer", &offer_bytes(id, secret_hex.trim()), &given) {
+        return Err(ActionError::Invalid);
+    }
     let mut secret = Zeroizing::new(vec![0u8; SECRET_BYTES]);
     hex::decode_to_slice(secret_hex.trim().as_bytes(), secret.as_mut())
         .map_err(|_| ActionError::Invalid)?;

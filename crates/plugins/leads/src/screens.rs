@@ -630,7 +630,9 @@ async fn connect(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
     let sources = queries::sources(ctx).await?;
     // The secret is made here and sealed when the form is posted; this page is the only
     // place it is shown.
-    let (id, secret) = intake::new_secret()?;
+    let key = intake::installed_field_key().ok_or(ActionError::Storage)?;
+    let offer = intake::new_secret(key)?;
+    let (id, secret) = (offer.id, offer.secret);
     Ok(Screen {
         title: "leads-connect",
         blocks: vec![
@@ -656,6 +658,7 @@ async fn connect(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
                 vec![
                     hidden("id", id),
                     hidden("secret", secret.as_str()),
+                    hidden("tag", &offer.tag),
                     text("name", "leads-connect-name", ""),
                     choice(
                         "pipeline",
@@ -941,8 +944,11 @@ pub fn act<'a>(
                     "leads",
                     "web_form",
                     f.one("name")?,
-                    id,
-                    f.one("secret")?,
+                    intake::Posted {
+                        id,
+                        secret_hex: f.one("secret")?,
+                        tag: f.one("tag")?,
+                    },
                 )
                 .await?;
                 run::<TargetSave>(
