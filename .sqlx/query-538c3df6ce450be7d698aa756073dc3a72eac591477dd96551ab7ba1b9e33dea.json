@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE file_object SET state='failed' WHERE id=$1 AND company_id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "538c3df6ce450be7d698aa756073dc3a72eac591477dd96551ab7ba1b9e33dea"
+}

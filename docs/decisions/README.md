@@ -46,5 +46,6 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0038](0038-attachment-quarantine.md) | Attachment metadata, quota and scan gate | Accepted |
 | [0039](0039-plugin-screens.md) | Plugin screens as a declared model | Accepted |
 | [0040](0040-claude-audits-and-integrates.md) | Claude audits and integrates issue PRs | Accepted |
+| [0041](0041-cross-plugin-calls.md) | Cross-plugin calls through a core registry | Accepted |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.

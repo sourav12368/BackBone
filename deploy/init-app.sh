@@ -121,6 +121,17 @@ GRANT INSERT (
     id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id
 ) ON scheduler_delegation TO app;
 GRANT UPDATE (revoked_at) ON scheduler_delegation TO app;
+-- Attachment metadata (decisions 0034 and 0038): the app reserves, stages and marks ready,
+-- never deletes a row and never rewrites who owns it, how big it is or when it was made.
+REVOKE ALL ON file_object FROM app;
+GRANT SELECT (
+    id, created_at, created_by, company_id, size_bytes, detected_type, state, storage_key,
+    ready_at
+) ON file_object TO app;
+GRANT INSERT (id, created_by, company_id, size_bytes) ON file_object TO app;
+GRANT UPDATE (detected_type, state, storage_key, ready_at) ON file_object TO app;
+REVOKE UPDATE (file_quota_bytes) ON company FROM app;
+GRANT SELECT (file_quota_bytes) ON company TO app;
 -- Audit rows carry references only. The app role can insert the reference
 -- columns and nothing else: `before` and `after` stay out of reach, and rows
 -- cannot be changed or removed. See decision 0027.
@@ -208,6 +219,18 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, created_at, updated_at) ON my_work_duty TO app';
         EXECUTE 'GRANT INSERT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on) ON my_work_duty TO app';
         EXECUTE 'GRANT UPDATE (assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, updated_at) ON my_work_duty TO app';
+        -- Destination and revision arrive with the third my_work migration (decision 0036).
+        IF EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema='public' AND table_name='my_work_duty' AND column_name='revision') THEN
+            EXECUTE 'GRANT SELECT (project_id, revision) ON my_work_duty TO app';
+            EXECUTE 'GRANT INSERT (project_id) ON my_work_duty TO app';
+            EXECUTE 'GRANT UPDATE (project_id, revision) ON my_work_duty TO app';
+        END IF;
+    END IF;
+    IF to_regclass('public.my_work_occurrence') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON my_work_occurrence FROM app';
+        EXECUTE 'GRANT SELECT (duty_id, local_date, duty_revision, task_id, created_at) ON my_work_occurrence TO app';
+        EXECUTE 'GRANT INSERT (duty_id, local_date, duty_revision, task_id) ON my_work_occurrence TO app';
     END IF;
     IF to_regclass('public.my_work_task_projection') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON my_work_task_projection FROM app';

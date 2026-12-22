@@ -150,6 +150,18 @@ pub struct Calendar {
 /// The caller's tasks due in one month (`YYYY-MM`), grouped by due day. Days and "today"
 /// follow the company's timezone, not the browser's or the server's.
 pub async fn calendar(ctx: &Ctx<'_>, month: &str) -> Result<Calendar, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
+    // The caller's own company decides "today", even in a month with no tasks.
+    let today = sqlx::query_scalar!(
+        r#"SELECT (now() AT TIME ZONE c.timezone)::date::text AS "today!"
+           FROM person me JOIN company c ON c.id = me.company_id WHERE me.id = $1"#,
+        access.actor
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    // An empty month means the company's current one.
+    let month = if month.is_empty() { &today[..7] } else { month };
     let first = format!("{month}-01");
     let (year, number, _) = dates::parse(&first).ok_or(ActionError::Invalid)?;
     let last_day = (28..=31)
@@ -161,17 +173,7 @@ pub async fn calendar(ctx: &Ctx<'_>, month: &str) -> Result<Calendar, ActionErro
         due_to: Some(format!("{year:04}-{number:02}-{last_day}")),
         ..Default::default()
     };
-    let mut tx = ctx.pool.begin().await?;
-    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
     let tasks = fetch(&access, &mut tx, filter, 2000).await?;
-    // The caller's own company decides "today", even in a month with no tasks.
-    let today = sqlx::query_scalar!(
-        r#"SELECT (now() AT TIME ZONE c.timezone)::date::text AS "today!"
-           FROM person me JOIN company c ON c.id = me.company_id WHERE me.id = $1"#,
-        access.actor
-    )
-    .fetch_one(&mut *tx)
-    .await?;
     tx.commit().await?;
     let mut days: Vec<CalendarDay> = Vec::new();
     for task in tasks {

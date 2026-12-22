@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (assignee_id IS DISTINCT FROM $2 OR cadence IS DISTINCT FROM $3\n                    OR weekday IS DISTINCT FROM $4 OR month_day IS DISTINCT FROM $5\n                    OR starts_on IS DISTINCT FROM $6::text::date\n                    OR ends_on IS DISTINCT FROM $7::text::date\n                    OR project_id IS DISTINCT FROM $8) AS \"changed!\"\n                   FROM my_work_duty WHERE id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "changed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int2",
+        "Int2",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3fe68ed3e2863f70b804d29e6a780f9a5a65ddb67dd06ced7f4bdff05ba7e8ff"
+}

@@ -145,6 +145,24 @@ verify_scheduler_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM scheduler_delegation;" >/dev/null
 }
 
+verify_file_grants() {
+    local id="00000000-0000-4000-8000-0000000000e1"
+    run_app_sql "INSERT INTO file_object (id, created_by, company_id, size_bytes)
+                 VALUES ('$id', '$person_id', '$company_id', 10);" >/dev/null
+    test "$(run_app_sql "SELECT state FROM file_object WHERE id = '$id';")" = "reserved"
+    run_app_sql "UPDATE file_object SET state = 'quarantined', detected_type = 'png', storage_key = repeat('a', 64) WHERE id = '$id';" >/dev/null
+    test "$(run_app_sql "SELECT file_quota_bytes FROM company WHERE id = '$company_id';")" = "1073741824"
+    expect_app_denied "file DELETE" "DELETE FROM file_object WHERE id = '$id';"
+    expect_app_denied "file TRUNCATE" "TRUNCATE file_object;"
+    expect_app_denied "file UPDATE size" "UPDATE file_object SET size_bytes = 5 WHERE id = '$id';"
+    expect_app_denied "file UPDATE company" "UPDATE file_object SET company_id = company_id WHERE id = '$id';"
+    expect_app_denied "file UPDATE created_by" "UPDATE file_object SET created_by = created_by WHERE id = '$id';"
+    expect_app_denied "file INSERT state" \
+        "INSERT INTO file_object (id, created_by, company_id, size_bytes, state) VALUES (gen_random_uuid(), '$person_id', '$company_id', 10, 'reserved');"
+    expect_app_denied "quota UPDATE" "UPDATE company SET file_quota_bytes = 1 WHERE id = '$company_id';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM file_object;" >/dev/null
+}
+
 verify_role_deny_grants() {
     test "$(run_app_sql "SELECT inet_server_addr() IS NULL AND inet_server_port() IS NULL;")" = "t"
 
@@ -272,6 +290,25 @@ verify_duty_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM my_work_duty;" >/dev/null
 }
 
+verify_occurrence_grants() {
+    local duty_id="00000000-0000-4000-8000-000000000031" task_id="00000000-0000-4000-8000-000000000032"
+    run_app_sql "INSERT INTO my_work_duty (id, created_by, assignee_id, title, cadence, starts_on, project_id)
+                 VALUES ('$duty_id', '$person_id', '$person_id', 'Open the till', 'daily', '2027-01-04', '$task_id');" >/dev/null
+    run_app_sql "UPDATE my_work_duty SET revision = revision + 1, project_id = NULL WHERE id = '$duty_id';" >/dev/null
+    test "$(run_app_sql "SELECT revision FROM my_work_duty WHERE id = '$duty_id';")" = "2"
+    run_app_sql "INSERT INTO my_work_occurrence (duty_id, local_date, duty_revision, task_id)
+                 VALUES ('$duty_id', '2027-01-04', 2, '$task_id');" >/dev/null
+    test "$(run_app_sql "SELECT task_id FROM my_work_occurrence WHERE duty_id = '$duty_id';")" = "$task_id"
+    expect_app_denied "occurrence DELETE" "DELETE FROM my_work_occurrence WHERE duty_id = '$duty_id';"
+    expect_app_denied "occurrence TRUNCATE" "TRUNCATE my_work_occurrence;"
+    expect_app_denied "occurrence UPDATE" "UPDATE my_work_occurrence SET task_id = duty_id WHERE duty_id = '$duty_id';"
+    expect_app_denied "occurrence INSERT created_at" \
+        "INSERT INTO my_work_occurrence (duty_id, local_date, duty_revision, task_id, created_at) VALUES ('$duty_id', '2027-01-05', 2, '$task_id', now());"
+    expect_app_denied "duty INSERT revision" \
+        "INSERT INTO my_work_duty (id, created_by, assignee_id, title, cadence, starts_on, revision) VALUES (gen_random_uuid(), '$person_id', '$person_id', 'x', 'daily', '2027-01-04', 9);"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM my_work_occurrence; DELETE FROM my_work_duty;" >/dev/null
+}
+
 verify_task_projection_grants() {
     local proj_id_1="00000000-0000-4000-8000-000000000041"
     local proj_id_2="00000000-0000-4000-8000-000000000042"
@@ -360,6 +397,7 @@ apply_plugin_migrations() {
 run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
+verify_file_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
 run_init_app
@@ -372,19 +410,26 @@ verify_duty_grants
 run_init_app
 verify_duty_grants
 verify_task_projection_grants
+"$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0003_duty_destination.sql >/dev/null
+run_init_app
+verify_duty_grants
+verify_occurrence_grants
 
 # Repeated grants for upgrades must revoke broader privileges and stay idempotent
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
-GRANT ALL ON my_work_duty, my_work_task_projection, scheduler_delegation TO app;
+GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
+GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
 run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
+verify_file_grants
 verify_duty_grants
+verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object and projects grants on fresh install and upgrade."

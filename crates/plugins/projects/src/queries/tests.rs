@@ -285,7 +285,6 @@ async fn the_calendar_respects_scope_and_rejects_a_bad_month(pool: PgPool) {
         "31-03",
         "2031-3",
         "2031-03-01",
-        "",
     ] {
         assert_eq!(
             calendar(&ctx(&pool, &OWNER_HASH), bad).await,
@@ -2205,4 +2204,22 @@ async fn fetch_leased_task_reference_resolves_verified_subject_without_titles_un
         Err(ActionError::Invalid)
     );
     tx.commit().await.unwrap();
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn an_empty_month_means_the_companys_current_month(pool: PgPool) {
+    fixture(&pool, "all").await;
+    view_grant(&pool, OWNER, "all").await;
+    let p = project(&pool, &OWNER_HASH, "Mine", vec![]).await;
+    let today = days(&pool, 0).await;
+    task(&pool, &OWNER_HASH, p, "Today", OWNER, &today).await;
+    let current = calendar(&ctx(&pool, &OWNER_HASH), "").await.unwrap();
+    assert_eq!(current.today, today);
+    assert_eq!(
+        current,
+        calendar(&ctx(&pool, &OWNER_HASH), &today[..7])
+            .await
+            .unwrap()
+    );
+    assert_eq!(current.days.len(), 1);
 }

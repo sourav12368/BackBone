@@ -18,6 +18,8 @@ mod staging;
 mod storage;
 mod sys;
 
+#[cfg(test)]
+pub(crate) use staging::test_util;
 pub use staging::{PrivateStagingDir, QuarantineState, StagedUpload, StagedWriter, StagingKey};
 pub use storage::{MovedObject, ObjectKey, PrivateObjectDir};
 pub use sys::ObjectIdentity;
