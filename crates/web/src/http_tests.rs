@@ -4776,8 +4776,8 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-static UPLOADS: std::sync::Mutex<Vec<(String, i64, Vec<(String, String)>)>> =
-    std::sync::Mutex::new(Vec::new());
+type Seen = (String, i64, Vec<(String, String)>);
+static UPLOADS: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
 
 fn stub_upload<'a>(
     _: &'a backbone_core::actions::Ctx<'a>,
