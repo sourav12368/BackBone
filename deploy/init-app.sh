@@ -215,6 +215,62 @@ BEGIN
 END
 $$;
 
+-- People: each table is granted once it exists. Sealed identity columns can be written
+-- but only the actions read them; attendance, requests, links and documents are never
+-- deleted by the app, and the server sets created_at, so neither is granted.
+DO $$
+BEGIN
+    IF to_regclass('public.people_employee') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_employee FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, job_title, manager_id, country, start_date, end_date, id_number_enc, national_insurance_enc, created_at, updated_at) ON people_employee TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, job_title, manager_id, country, start_date) ON people_employee TO app';
+        EXECUTE 'GRANT UPDATE (job_title, manager_id, country, start_date, end_date, id_number_enc, national_insurance_enc, updated_at) ON people_employee TO app';
+    END IF;
+    IF to_regclass('public.people_attendance') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_attendance FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, work_date, checked_in_at, checked_out_at, created_at) ON people_attendance TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, work_date, checked_in_at) ON people_attendance TO app';
+        EXECUTE 'GRANT UPDATE (checked_out_at) ON people_attendance TO app';
+    END IF;
+    IF to_regclass('public.people_leave_type') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_leave_type FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, paid, default_days, created_at, updated_at) ON people_leave_type TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name, paid, default_days) ON people_leave_type TO app';
+        EXECUTE 'GRANT UPDATE (name, paid, default_days, updated_at) ON people_leave_type TO app';
+    END IF;
+    IF to_regclass('public.people_holiday') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_holiday FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, country, on_date, name, created_at) ON people_holiday TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, country, on_date, name) ON people_holiday TO app';
+        EXECUTE 'GRANT DELETE ON people_holiday TO app';
+    END IF;
+    IF to_regclass('public.people_leave_balance') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_leave_balance FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, leave_type_id, year, allowance_days, created_at, updated_at) ON people_leave_balance TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, leave_type_id, year, allowance_days) ON people_leave_balance TO app';
+        EXECUTE 'GRANT UPDATE (allowance_days, updated_at) ON people_leave_balance TO app';
+    END IF;
+    IF to_regclass('public.people_leave_request') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_leave_request FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days, status, decided_by, decided_at, created_at, updated_at) ON people_leave_request TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days) ON people_leave_request TO app';
+        EXECUTE 'GRANT UPDATE (status, decided_by, decided_at, updated_at) ON people_leave_request TO app';
+    END IF;
+    IF to_regclass('public.people_approval_link') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_approval_link FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, request_id, approver_id, token_hash, expires_at, used_at, used_by, created_at) ON people_approval_link TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, request_id, approver_id, token_hash, expires_at) ON people_approval_link TO app';
+        EXECUTE 'GRANT UPDATE (used_at, used_by) ON people_approval_link TO app';
+    END IF;
+    IF to_regclass('public.people_document') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_document FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, file_id, kind, name, created_at, unlinked_at, unlinked_by) ON people_document TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, file_id, kind, name) ON people_document TO app';
+        EXECUTE 'GRANT UPDATE (unlinked_at, unlinked_by) ON people_document TO app';
+    END IF;
+END
+$$;
+
 -- My Work duties and task projection: tables exist only once the my_work migrations
 -- have run, so grant on first sight and on every later run. Rows are never deleted
 -- by the app, and the server sets created_at/updated_at defaults, so neither is granted.

@@ -2,6 +2,13 @@
 use backbone_core::db;
 use sqlx::PgPool;
 
+pub mod actions;
+#[cfg(test)]
+mod app_role_tests;
+pub mod queries;
+#[cfg(test)]
+mod testing;
+
 pub const ID: &str = "people";
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../../migrations/people");

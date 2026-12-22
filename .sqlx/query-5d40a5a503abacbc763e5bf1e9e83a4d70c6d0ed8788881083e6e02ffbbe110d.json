@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM people_leave_request\n               WHERE person_id=$1 AND status IN ('pending','approved')\n                 AND starts_on <= $3::text::date AND ends_on >= $2::text::date) AS \"e!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "e!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5d40a5a503abacbc763e5bf1e9e83a4d70c6d0ed8788881083e6e02ffbbe110d"
+}
