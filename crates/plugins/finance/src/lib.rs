@@ -1,5 +1,6 @@
 //! The `finance` plugin. Its manifest is `plugin.toml`; its tables live in `migrations/finance`.
 pub mod actions;
+pub mod queries;
 #[cfg(test)]
 #[allow(dead_code)]
 mod testing;

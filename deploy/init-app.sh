@@ -249,6 +249,11 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, invoice_id, paid_on, amount_minor, method, reference, created_at) ON finance_payment TO app';
         EXECUTE 'GRANT INSERT (id, created_by, invoice_id, paid_on, amount_minor, method, reference) ON finance_payment TO app';
     END IF;
+    IF to_regclass('public.finance_invoice_overdue') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_invoice_overdue FROM app';
+        EXECUTE 'GRANT SELECT (invoice_id, noted_at, created_by) ON finance_invoice_overdue TO app';
+        EXECUTE 'GRANT INSERT (invoice_id, created_by) ON finance_invoice_overdue TO app';
+    END IF;
 END
 $$;
 
