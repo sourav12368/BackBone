@@ -48,5 +48,6 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0040](0040-claude-audits-and-integrates.md) | Claude audits and integrates issue PRs | Accepted |
 | [0041](0041-cross-plugin-calls.md) | Cross-plugin calls through a core registry | Accepted |
 | [0043](0043-signed-intake-sources.md) | Signed intake sources | Proposed |
+| [0046](0046-whatsapp-and-reports.md) | WhatsApp inbox, opt-in sending and owner digests | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.
