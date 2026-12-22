@@ -91,3 +91,13 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 ## Calls for other plugins (decision 0041)
 
 `projects.destination_check(project, person)` and `projects.task_create_scheduled(key, project, assignee, title, due_on)` are registered in core and callable only by My Work. Both run in the caller's transaction as the caller, check the caller's current `projects.edit` grant and company, and need an active member of the project whom that grant covers. The second creates the task whose id is `key` with a `task.created` event; the same key with the same destination returns the same task and writes nothing, a key that disagrees is a conflict.
+
+## Task attachments (decisions 0034 and 0038, #136)
+
+Table `projects_attachment` (migration `0007_task_attachment.sql`): the link from a task to a core `file_object`, with the display name (1 to 120 characters, no path separators or control characters). Unlinking sets `unlinked_at` and `unlinked_by`; rows are never deleted by the app, and the file stays, because removing bytes is a retention decision.
+
+- `projects.attachment_reserve` (`projects.edit`): input task, name, size. The caller must be a current member of the task's project, whatever their scope. Reserves quota in core (`core::files::reserve`, company row locked) and links the file. Event `attachment.reserved`. Refusals write nothing: bad name or size is invalid, a missing task, another company's task or a project the caller is not in is not found, an exhausted quota is a conflict.
+- `projects.attachment_download` (`projects.view`): decides that the caller may read this attachment now. Only a linked, not unlinked attachment whose file is `ready` passes; everything else is not found, the same answer as an unknown id. Returns the file id, name and size, never a path. Event `attachment.downloaded`.
+- `projects.attachment_unlink` (`projects.edit`): an unlinked or unknown attachment is not found. Event `attachment.unlinked`.
+- File names are personal data and never reach an event or audit entry.
+- Not built here: receiving the bytes, the scanner client and the download handler. They need core and web work (decision 0038 ships the scanner as its own reviewed change), and the actions above are what those handlers will call. Nothing can reach `ready` through the real path until then.
