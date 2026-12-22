@@ -110,6 +110,17 @@ GRANT INSERT (
 GRANT EXECUTE ON FUNCTION event_delivery_payload(uuid, uuid) TO app;
 GRANT INSERT (id, created_by, kind, subject) ON event TO app;
 GRANT INSERT (payload) ON event TO app;
+-- Scheduled delegations (decisions 0036 and 0037): the app records and revokes a
+-- go-ahead, never deletes one and never edits what it covers.
+REVOKE ALL ON scheduler_delegation FROM app;
+GRANT SELECT (
+    id, created_at, created_by, company_id, delegator, plugin, subject, revision,
+    project_id, assignee_id, revoked_at
+) ON scheduler_delegation TO app;
+GRANT INSERT (
+    id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id
+) ON scheduler_delegation TO app;
+GRANT UPDATE (revoked_at) ON scheduler_delegation TO app;
 -- Audit rows carry references only. The app role can insert the reference
 -- columns and nothing else: `before` and `after` stay out of reach, and rows
 -- cannot be changed or removed. See decision 0027.

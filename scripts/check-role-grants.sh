@@ -130,6 +130,21 @@ expect_app_denied() {
     fi
 }
 
+verify_scheduler_grants() {
+    local id="00000000-0000-4000-8000-0000000000d1" subject="00000000-0000-4000-8000-0000000000d2"
+    run_app_sql "INSERT INTO scheduler_delegation (id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id)
+                 VALUES ('$id', '$person_id', '$company_id', '$person_id', 'my_work', '$subject', 1, '$subject', '$person_id');" >/dev/null
+    test "$(run_app_sql "SELECT revision FROM scheduler_delegation WHERE id = '$id' AND revoked_at IS NULL;")" = "1"
+    run_app_sql "UPDATE scheduler_delegation SET revoked_at = clock_timestamp() WHERE id = '$id';" >/dev/null
+    expect_app_denied "delegation DELETE" "DELETE FROM scheduler_delegation WHERE id = '$id';"
+    expect_app_denied "delegation TRUNCATE" "TRUNCATE scheduler_delegation;"
+    expect_app_denied "delegation UPDATE revision" "UPDATE scheduler_delegation SET revision = 2 WHERE id = '$id';"
+    expect_app_denied "delegation UPDATE delegator" "UPDATE scheduler_delegation SET delegator = delegator WHERE id = '$id';"
+    expect_app_denied "delegation INSERT revoked_at" \
+        "INSERT INTO scheduler_delegation (id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id, revoked_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'my_work', '$subject', 1, '$subject', '$person_id', now());"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM scheduler_delegation;" >/dev/null
+}
+
 verify_role_deny_grants() {
     test "$(run_app_sql "SELECT inet_server_addr() IS NULL AND inet_server_port() IS NULL;")" = "t"
 
@@ -344,6 +359,7 @@ apply_plugin_migrations() {
 # Fresh install, before any plugin tables exist: the grants must still apply.
 run_init_app
 verify_role_deny_grants
+verify_scheduler_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
 run_init_app
@@ -362,12 +378,13 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
-GRANT ALL ON my_work_duty, my_work_task_projection TO app;
+GRANT ALL ON my_work_duty, my_work_task_projection, scheduler_delegation TO app;
 SQL
 run_init_app
 verify_role_deny_grants
+verify_scheduler_grants
 verify_duty_grants
 verify_task_projection_grants
 verify_projects_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation and projects grants on fresh install and upgrade."

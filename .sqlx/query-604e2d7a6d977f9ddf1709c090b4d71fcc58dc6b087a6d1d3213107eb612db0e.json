@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO scheduler_delegation\n            (id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id)\n         VALUES ($1, $2, $3, $2, $4, $5, $6, $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int4",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "604e2d7a6d977f9ddf1709c090b4d71fcc58dc6b087a6d1d3213107eb612db0e"
+}

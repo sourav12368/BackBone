@@ -22,6 +22,7 @@ pub mod reset;
 pub mod retention;
 pub mod role_plugins;
 pub mod roles;
+pub mod scheduler;
 pub mod sessions;
 pub mod view_as;
 pub use deactivate::Deactivate;
@@ -73,6 +74,8 @@ pub enum AuthorityKind {
     EventWorker,
     /// Narrow authority for a registered event consumer holding an active delivery lease.
     EventConsumer,
+    /// A recurring duty acting as the person who delegated it (decision 0037).
+    Scheduled,
     /// A person proved by a reset code and a fresh authenticator code.
     ResetVerified,
     /// First-run install for an empty company.
@@ -507,11 +510,26 @@ where
     dispatch::<A>(pool, Authority::EventConsumer(lease), input).await
 }
 
+/// Run a scheduled action as the person who delegated it. Only the operations named in
+/// [`scheduler::SCHEDULED_ACTIONS`] may run this way, and only with a delegation that is
+/// still live, unchanged and held by an active person who still holds the grant.
+pub async fn run_scheduled<A: Action>(
+    pool: &PgPool,
+    delegation: &scheduler::Delegation,
+    input: A::Input,
+) -> Result<A::Output, ActionError>
+where
+    A::Input: DeserializeOwned,
+{
+    dispatch::<A>(pool, Authority::Scheduled(delegation), input).await
+}
+
 #[derive(Clone, Copy)]
 enum Authority<'a> {
     ResetSystem,
     EventWorker,
     EventConsumer(&'a deliveries::ConsumerLease),
+    Scheduled(&'a scheduler::Delegation),
     ResetVerified(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
@@ -552,6 +570,9 @@ async fn dispatch<A: Action>(
                 session_id: None,
                 consumer: Some(lease.clone()),
             }
+        }
+        (Authority::Scheduled(delegation), AuthorityKind::Scheduled) => {
+            scheduler::authorize_dispatch(A::NAME, A::CAPABILITY, delegation, &mut tx).await?
         }
         (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
