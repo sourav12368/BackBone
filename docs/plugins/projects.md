@@ -87,3 +87,7 @@ Tables (migration `migrations/projects/0001_projects.sql`):
 - Requires a live authorised session, active non-erased caller bound to a live company, enabled `projects` plugin (`ActionError::PluginDisabled` when missing or disabled), and capability (`projects.view` for download, `projects.edit` for upload and unlink; `role_deny` overrides are denied).
 - Always requires current `projects_member` membership on the task's project for every operation even when the caller holds `team` or `all` scope. Locks the company-scoped task and project rows `FOR SHARE` (serializing against `projects.project_save` membership edits) before checking `projects_member` in a subsequent statement so membership revocation cannot race publication.
 - Returns `ActionError::NotFound` uniformly for absent, cross-company, and inaccessible tasks (including non-members under `team` or `all` scope and after membership revocation), and `ActionError::Invalid` for nil task IDs.
+
+## Calls for other plugins (decision 0041)
+
+`projects.destination_check(project, person)` and `projects.task_create_scheduled(key, project, assignee, title, due_on)` are registered in core and callable only by My Work. Both run in the caller's transaction as the caller, check the caller's current `projects.edit` grant and company, and need an active member of the project whom that grant covers. The second creates the task whose id is `key` with a `task.created` event; the same key with the same destination returns the same task and writes nothing, a key that disagrees is a conflict.

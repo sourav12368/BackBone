@@ -7,10 +7,15 @@ Table `my_work_duty` (migration `migrations/my_work/0001_duties.sql`): a recurri
 - Capability `my_work.duties`. The assignee, and for an edit the current assignee, must be inside the caller's scope: `own` is the caller only, `team` is people who share an active team, `all` is every active person.
 - An unknown duty, or an assignee who is unknown, inactive or erased, is refused as not found; one outside the scope is denied. Both leave the database unchanged.
 - Event `duty.changed`, with one audit entry from the runner.
-- Optional `project` is where the duty's tasks will go (migration `0003_duty_destination.sql`, decision 0036). Saving it grants nothing and is not yet checked against Projects: that check, and the explicit go-ahead, arrive with the cross-plugin calls of decision 0041. A duty with no project is never scheduled.
+- Optional `project` is where the duty's tasks will go (migration `0003_duty_destination.sql`, decision 0036). Saving it alone grants nothing and a duty with no project is never scheduled. `go_ahead: true` (needs a project) first runs the core call `projects.destination_check` as the person saving, so the project must be in their company, they must hold `projects.edit` on it and the assignee must be an active member they cover; only then is a go-ahead recorded for the new revision (`core::scheduler::delegate`). A refusal saves nothing.
 - `revision` starts at 1 and rises by one in the same transaction whenever the assignee, cadence, weekday, month day, start date, end date or project changes. That save also withdraws any live go-ahead the duty holds (`core::scheduler::revoke`), so a changed duty must be agreed again. A new title alone keeps both.
-- Table `my_work_occurrence(duty_id, local_date, duty_revision, task_id, created_at)` with primary key `(duty_id, local_date)` is the once-per-date record; the app role can read and insert it, never change or delete it. Nothing writes it yet.
-- Creating tasks from a duty on schedule is a separate action (#142).
+- Table `my_work_occurrence(duty_id, local_date, duty_revision, task_id, created_at)` with primary key `(duty_id, local_date)` is the once-per-date record; the app role can read and insert it, never change or delete it. 
+
+## `my_work.duty_occurrence`
+
+Scheduled authority (decision 0037): runs as the person who gave the go-ahead, only with a go-ahead that is live and matches the duty's current revision, project and assignee, and only for a due date that has arrived. It inserts the `my_work_occurrence` row first (`ON CONFLICT DO NOTHING`), then calls `projects.task_create_scheduled` with the new task id as the key (decision 0041). A second run of the same date, or a second worker, finds the row and creates nothing. The task call re-checks the delegator's live `projects.edit`, the project's company and the assignee's membership, so a lost grant, a removed member or a switched-off plugin on either side refuses the run and writes nothing. The call's `task.created` event and the one audit entry belong to this action.
+
+`scheduled::run_due(pool)` runs every scheduled duty's due dates, at most 50 per duty per pass, starting at the day the go-ahead was given (never earlier, so a duty with an old start date does not flood a project). The app calls it once a minute (`plugins::start_scheduler`). A refusal for one duty is counted and does not stop the others.
 
 ## Occurrence dates
 
