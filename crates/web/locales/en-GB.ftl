@@ -200,6 +200,7 @@ cap-payroll-run = Run monthly payroll
 cap-payroll-approve = Approve and lock payroll
 cap-whatsapp-view = Open WhatsApp
 cap-whatsapp-send = Send WhatsApp messages
+cap-whatsapp-manage = Connect WhatsApp and manage its templates
 cap-finance-view = View invoices and estimates
 cap-finance-edit = Create and issue invoices
 cap-automation-view = View automations
