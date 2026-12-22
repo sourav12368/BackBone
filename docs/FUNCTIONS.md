@@ -88,7 +88,7 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | --- | --- | --- | --- |
 | `my_work.list` | self | Today, week, month, overdue for the caller | — |
 | `my_work.team_list` | `my_work.team` (Team/All) | Done, due and overdue counts per person | — |
-| `my_work.duty_save` | `my_work.duties` | Creates or edits a daily, weekly or monthly duty. The assignee must be inside the caller's scope | `duty.changed` |
+| `my_work.duty_save` | `my_work.duties` | Creates or edits a daily, weekly or monthly duty with an optional destination project. The assignee must be inside the caller's scope. A change to what the duty does raises its revision and withdraws any go-ahead | `duty.changed` |
 | `my_work.task_complete` | owner of task | Marks done | `task.completed` |
 | `my_work.task_reconcile` | `my_work.view` (All) and `projects.view` (All) | Server-only: applies one trusted current task snapshot to `my_work_task_projection` atomically using `decide_reconciliation` and monotonic revision checks; clears assignment and due date on completion; refuses deserialized, stale, or duplicate inputs | `task.reconciled` (version 1 typed payload: `company_id`, `revision`) |
 | `my_work.task_consume` | event consumer with active `my_work` lease | Server-only (not yet manifest-activated): binds a verified active lease, company, stored task subject and source kind (`task.created`, `task.updated`, `task.moved`) to server-derived current task state; applies monotonic projection updates or removal, records `event_receipt` in the same transaction, and handles duplicate/stale deliveries without losing newer revisions | `task.reconciled` (version 1 typed payload: `company_id`, `revision`, omitted on duplicate or stale no-op) |
