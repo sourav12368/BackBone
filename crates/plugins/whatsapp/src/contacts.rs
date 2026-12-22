@@ -1,7 +1,9 @@
 //! Contacts and their permission to be messaged on WhatsApp. A contact is a number; consent
 //! lives in the core marketing tables (decision 0024), keyed by the same hash.
 use crate::phone::Number;
-use backbone_core::actions::{Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate};
+use backbone_core::actions::{
+    Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate,
+};
 use backbone_core::marketing::{self, Channel, Consent, EntityKind, SuppressionReason};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -9,8 +11,9 @@ use uuid::Uuid;
 const NOTICE_OK: fn(&str) -> bool = |v| {
     !v.is_empty()
         && v.len() <= 32
-        && v.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        && v.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
 };
 const SOURCE_OK: fn(&str) -> bool = |v| {
     !v.is_empty()
@@ -80,8 +83,10 @@ impl Validate for OptInInput {
     fn validate(&self) -> Result<(), ActionError> {
         self.number.check()?;
         clean_name(&self.display_name)?;
-        if !matches!(self.entity_kind.as_str(), "individual" | "sole_trader" | "corporate")
-            || !SOURCE_OK(&self.source)
+        if !matches!(
+            self.entity_kind.as_str(),
+            "individual" | "sole_trader" | "corporate"
+        ) || !SOURCE_OK(&self.source)
             || !NOTICE_OK(&self.notice_version)
             || self.person.is_some_and(|p| p.is_nil())
         {
@@ -246,7 +251,10 @@ pub(crate) async fn suppress_contact(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(ActionError::NotFound)?;
-    let hash: [u8; 32] = hash.as_slice().try_into().map_err(|_| ActionError::Storage)?;
+    let hash: [u8; 32] = hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| ActionError::Storage)?;
     marketing::withdraw_and_suppress(
         tx,
         actor,

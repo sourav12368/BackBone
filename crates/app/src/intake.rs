@@ -111,8 +111,14 @@ async fn whatsapp_receive(
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    match backbone_plugin_whatsapp::inbound::receive(&state.pool, &state.key, source, &body, signature)
-        .await
+    match backbone_plugin_whatsapp::inbound::receive(
+        &state.pool,
+        &state.key,
+        source,
+        &body,
+        signature,
+    )
+    .await
     {
         Ok(report) => (StatusCode::OK, axum::Json(report)).into_response(),
         Err(error) => status(&error).into_response(),

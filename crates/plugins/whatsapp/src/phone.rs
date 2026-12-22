@@ -88,7 +88,10 @@ mod tests {
 
     #[test]
     fn numbers_are_normalised_and_bad_ones_refused() {
-        assert_eq!(normalise("+44 7700 900-123").as_deref(), Some("447700900123"));
+        assert_eq!(
+            normalise("+44 7700 900-123").as_deref(),
+            Some("447700900123")
+        );
         assert_eq!(normalise("00447700900123").as_deref(), Some("447700900123"));
         for bad in ["", "12", "abc", "+44 77x", "1234567890123456"] {
             assert_eq!(normalise(bad), None, "{bad}");
@@ -104,7 +107,10 @@ mod tests {
         assert_ne!(a.sealed, b.sealed);
         assert_eq!(a.tail, "0123");
         a.check().unwrap();
-        assert_eq!(open(&key, a.id, &a.sealed).unwrap().as_str(), "447700900123");
+        assert_eq!(
+            open(&key, a.id, &a.sealed).unwrap().as_str(),
+            "447700900123"
+        );
         assert!(open(&key, b.id, &a.sealed).is_err());
     }
 }

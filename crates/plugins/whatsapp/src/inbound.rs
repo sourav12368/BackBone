@@ -62,7 +62,9 @@ impl Validate for ReceiveInput {
                     && (1..=200).contains(&provider_id.len())
                     && (7..=15).contains(&digits.len())
                     && digits.bytes().all(|b| b.is_ascii_digit())
-                    && name.as_ref().is_none_or(|n| n.chars().count() <= 120 && !n.chars().any(char::is_control))
+                    && name.as_ref().is_none_or(|n| {
+                        n.chars().count() <= 120 && !n.chars().any(char::is_control)
+                    })
                     && !text.is_empty()
                     && text.chars().count() <= TEXT_MAX
             }
@@ -212,7 +214,8 @@ impl Action for Receive {
                     subject: id,
                 }];
                 if STOP_WORDS.contains(&text.trim().to_lowercase().as_str()) {
-                    suppress_contact(tx, access.actor, company, contact, "whatsapp_inbound").await?;
+                    suppress_contact(tx, access.actor, company, contact, "whatsapp_inbound")
+                        .await?;
                     events.push(Event {
                         kind: "whatsapp.optout",
                         subject: contact,
@@ -243,7 +246,10 @@ async fn link_lead(
     let Ok(output) = found else {
         return Ok(());
     };
-    if let Some(lead) = output.value["lead"].as_str().and_then(|l| Uuid::parse_str(l).ok()) {
+    if let Some(lead) = output.value["lead"]
+        .as_str()
+        .and_then(|l| Uuid::parse_str(l).ok())
+    {
         sqlx::query!(
             "UPDATE whatsapp_contact SET lead_id=$2, updated_at=now() WHERE id=$1",
             contact,

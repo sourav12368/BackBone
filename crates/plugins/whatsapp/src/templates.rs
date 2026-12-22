@@ -1,6 +1,8 @@
 //! Message templates. WhatsApp only lets a business start a conversation with a template
 //! that Meta has approved, so the owner records each one here with its approval state.
-use backbone_core::actions::{Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate};
+use backbone_core::actions::{
+    Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -60,7 +62,10 @@ impl Validate for SaveInput {
         let body = self.body.trim();
         if !name_ok
             || !language_ok
-            || !matches!(self.category.as_str(), "marketing" | "utility" | "authentication")
+            || !matches!(
+                self.category.as_str(),
+                "marketing" | "utility" | "authentication"
+            )
             || !matches!(self.status.as_str(), "pending" | "approved" | "rejected")
             || body.is_empty()
             || body.chars().count() > BODY_MAX
@@ -146,6 +151,9 @@ mod tests {
     #[test]
     fn render_fills_each_placeholder() {
         let params = ["Ann".to_owned(), "quote".to_owned()];
-        assert_eq!(render("Hi {{1}}, your {{2}}. {{1}}!", &params), "Hi Ann, your quote. Ann!");
+        assert_eq!(
+            render("Hi {{1}}, your {{2}}. {{1}}!", &params),
+            "Hi Ann, your quote. Ann!"
+        );
     }
 }

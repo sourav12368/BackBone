@@ -51,16 +51,16 @@ async fn home(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         Block::Text(connection),
         Block::Heading("whatsapp-inbox-title"),
         Block::Table {
-                head: vec![
-                    "whatsapp-col-name",
-                    "whatsapp-col-number",
-                    "whatsapp-col-last-at",
-                    "whatsapp-col-last-message",
-                    "whatsapp-col-lead",
-                    "whatsapp-col-window",
-                ],
-                rows,
-                empty: "whatsapp-inbox-empty",
+            head: vec![
+                "whatsapp-col-name",
+                "whatsapp-col-number",
+                "whatsapp-col-last-at",
+                "whatsapp-col-last-message",
+                "whatsapp-col-lead",
+                "whatsapp-col-window",
+            ],
+            rows,
+            empty: "whatsapp-inbox-empty",
         },
     ];
     blocks.extend(links);

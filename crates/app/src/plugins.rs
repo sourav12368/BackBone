@@ -79,8 +79,7 @@ pub fn register_calls() -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("calls.register"))?;
     backbone_plugin_leads::calls::register()
         .map_err(|_| std::io::Error::other("calls.register"))?;
-    backbone_plugin_whatsapp::calls::register()
-        .map_err(|_| std::io::Error::other("calls.register"))
+    backbone_plugin_whatsapp::calls::register().map_err(|_| std::io::Error::other("calls.register"))
 }
 
 /// Hand queued WhatsApp messages to the stand-in sender, every few seconds for as long as the
@@ -220,7 +219,8 @@ mod tests {
         assert_eq!(
             seen,
             [
-                "my_work", "projects", "leads", "people", "payroll", "finance", "reports", "whatsapp"
+                "my_work", "projects", "leads", "people", "payroll", "finance", "reports",
+                "whatsapp"
             ]
         );
     }

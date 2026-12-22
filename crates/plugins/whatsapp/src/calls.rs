@@ -73,7 +73,11 @@ fn digest_send<'a, 'b>(access: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> 
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" | ");
-        let text: String = text.chars().filter(|c| !c.is_control()).take(1000).collect();
+        let text: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(1000)
+            .collect();
         if text.is_empty() {
             return Err(ActionError::Invalid);
         }

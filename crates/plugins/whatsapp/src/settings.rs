@@ -36,7 +36,10 @@ impl Validate for SaveInput {
             || !digits(&self.business_account_id, 5, 30)
             || !matches!(self.mode.as_str(), "stand_in" | "live")
             || self.token_sealed.as_ref().is_some_and(|t| t.len() <= 24)
-            || self.verify_token_hash.as_ref().is_some_and(|h| h.len() != 32)
+            || self
+                .verify_token_hash
+                .as_ref()
+                .is_some_and(|h| h.len() != 32)
             || self.intake_source.is_some_and(|s| s.is_nil())
         {
             return Err(ActionError::Invalid);

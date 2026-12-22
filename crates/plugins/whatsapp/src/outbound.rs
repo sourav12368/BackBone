@@ -49,8 +49,7 @@ pub trait Sender {
         false
     }
     /// Send one message; the provider's message id on success.
-    fn send(&self, message: &Outgoing<'_>)
-    -> impl Future<Output = Result<String, Failure>> + Send;
+    fn send(&self, message: &Outgoing<'_>) -> impl Future<Output = Result<String, Failure>> + Send;
 }
 
 /// What the stand-in was asked to send.
@@ -217,7 +216,9 @@ pub struct FinishInput {
 
 fn reason_ok(reason: &str) -> bool {
     (1..=60).contains(&reason.len())
-        && reason.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'.'))
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'.'))
 }
 
 impl Validate for FinishInput {
@@ -225,11 +226,16 @@ impl Validate for FinishInput {
         let ok = !self.id.is_nil()
             && match &self.outcome {
                 Outcome::Sent { provider_id } => {
-                    (1..=200).contains(&provider_id.len()) && !provider_id.chars().any(char::is_control)
+                    (1..=200).contains(&provider_id.len())
+                        && !provider_id.chars().any(char::is_control)
                 }
                 Outcome::Retry { reason } | Outcome::Failed { reason } => reason_ok(reason),
             };
-        if ok { Ok(()) } else { Err(ActionError::Invalid) }
+        if ok {
+            Ok(())
+        } else {
+            Err(ActionError::Invalid)
+        }
     }
 }
 
