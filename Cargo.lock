@@ -250,6 +250,7 @@ dependencies = [
  "flate2",
  "fluent-bundle",
  "hex",
+ "hmac 0.12.1",
  "krilla",
  "png",
  "rustix",

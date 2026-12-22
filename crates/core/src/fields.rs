@@ -44,8 +44,12 @@ fn cipher() -> Result<XChaCha20Poly1305, ActionError> {
     Ok(XChaCha20Poly1305::new(key.as_slice().into()))
 }
 
+/// Associated data. The layout `{purpose}:{id}` with purpose `{table}.{column}` is the same
+/// one `FieldKey::seal` in `actions::intake` uses on `milestone/M4`, so values sealed by either
+/// open with the other. When M4 merges, this module keeps its public functions and holds a
+/// `FieldKey` inside instead of its own cipher code.
 fn context(table: &str, column: &str, row: Uuid) -> String {
-    format!("field:{table}.{column}:{row}")
+    format!("{table}.{column}:{row}")
 }
 
 /// Encrypt `plain` for one column of one row.
@@ -107,6 +111,19 @@ pub fn open_text(
         .map_err(|_| ActionError::Denied)
 }
 
+/// A keyed hash of `bytes` for one purpose, for matching a value without storing it. Same
+/// construction as `FieldKey::hmac` on `milestone/M4`: HMAC-SHA256 over purpose, a zero byte, then bytes.
+pub fn hmac(purpose: &str, bytes: &[u8]) -> Result<[u8; 32], ActionError> {
+    use hmac::{Hmac, Mac};
+    let key = KEY.get().ok_or(ActionError::Storage)?;
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_slice())
+        .map_err(|_| ActionError::Storage)?;
+    mac.update(purpose.as_bytes());
+    mac.update(&[0]);
+    mac.update(bytes);
+    Ok(mac.finalize().into_bytes().into())
+}
+
 /// Install a fixed key for tests in any crate. Never call from the app.
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_test_key() {
@@ -125,19 +142,39 @@ mod tests {
         assert!(!sealed.windows(7).any(|w| w == b"2500000"));
         assert_eq!(&*open_text("t", "salary", row, &sealed).unwrap(), "2500000");
         assert_eq!(open("t", "bank", row, &sealed), Err(ActionError::Denied));
-        assert_eq!(open("t", "salary", Uuid::now_v7(), &sealed), Err(ActionError::Denied));
+        assert_eq!(
+            open("t", "salary", Uuid::now_v7(), &sealed),
+            Err(ActionError::Denied)
+        );
         let mut bad = sealed.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert_eq!(open("t", "salary", row, &bad), Err(ActionError::Denied));
-        assert_eq!(open("t", "salary", row, &sealed[..10]), Err(ActionError::Denied));
+        assert_eq!(
+            open("t", "salary", row, &sealed[..10]),
+            Err(ActionError::Denied)
+        );
+    }
+
+    #[test]
+    fn hmac_depends_on_purpose_and_bytes() {
+        install_test_key();
+        assert_eq!(hmac("a", b"x").unwrap(), hmac("a", b"x").unwrap());
+        assert_ne!(hmac("a", b"x").unwrap(), hmac("b", b"x").unwrap());
+        assert_ne!(hmac("a", b"x").unwrap(), hmac("a", b"y").unwrap());
     }
 
     #[test]
     fn two_seals_of_one_value_differ_and_the_key_cannot_change() {
         install_test_key();
         let row = Uuid::now_v7();
-        assert_ne!(seal("t", "c", row, b"x").unwrap(), seal("t", "c", row, b"x").unwrap());
+        assert_ne!(
+            seal("t", "c", row, b"x").unwrap(),
+            seal("t", "c", row, b"x").unwrap()
+        );
         assert_eq!(install(&[9u8; 32]), Err(ActionError::Invalid));
-        assert_eq!(seal("t", "c", row, &[0; MAX_PLAIN + 1]), Err(ActionError::TooLarge));
+        assert_eq!(
+            seal("t", "c", row, &[0; MAX_PLAIN + 1]),
+            Err(ActionError::TooLarge)
+        );
     }
 }
