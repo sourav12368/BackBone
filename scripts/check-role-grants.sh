@@ -217,6 +217,30 @@ verify_role_deny_grants() {
     test "$privs" = "t|f|f|t|t|t|t|f|f|t|t|t|f|f|f"
 }
 
+verify_finance_grants() {
+    # Fresh ids every time: this check runs again after the upgrade round.
+    local customer_id recurring_id
+    customer_id=$(run_app_sql "SELECT gen_random_uuid();")
+    recurring_id=$(run_app_sql "SELECT gen_random_uuid();")
+    run_app_sql "INSERT INTO finance_customer (id, created_by, company_id, owner_id, name, country)
+                 VALUES ('$customer_id', '$person_id', '$company_id', '$person_id', 'Acme ' || '$customer_id', 'GB');" >/dev/null
+    run_app_sql "INSERT INTO finance_recurring (id, created_by, company_id, owner_id, customer_id, currency, frequency, next_run_on, anchor_day)
+                 VALUES ('$recurring_id', '$person_id', '$company_id', '$person_id', '$customer_id', 'GBP', 'monthly', '2027-01-31', 31);" >/dev/null
+    run_app_sql "INSERT INTO finance_recurring_line (id, created_by, recurring_id, position, description, quantity_milli, unit_price_minor, vat_bp)
+                 VALUES (gen_random_uuid(), '$person_id', '$recurring_id', 0, 'Hosting', 1000, 1000, 2000);" >/dev/null
+    run_app_sql "UPDATE finance_recurring SET next_run_on = '2027-02-28', active = false, updated_at = now() WHERE id = '$recurring_id';" >/dev/null
+    test "$(run_app_sql "SELECT r.anchor_day FROM finance_recurring r WHERE r.id = '$recurring_id' FOR UPDATE OF r SKIP LOCKED;")" = "31"
+    run_app_sql "DELETE FROM finance_recurring_line WHERE recurring_id = '$recurring_id';" >/dev/null
+    expect_app_denied "recurring DELETE" "DELETE FROM finance_recurring WHERE id = '$recurring_id';"
+    expect_app_denied "recurring TRUNCATE" "TRUNCATE finance_recurring;"
+    expect_app_denied "recurring UPDATE owner" "UPDATE finance_recurring SET owner_id = owner_id WHERE id = '$recurring_id';"
+    expect_app_denied "recurring UPDATE company" "UPDATE finance_recurring SET company_id = company_id WHERE id = '$recurring_id';"
+    expect_app_denied "recurring INSERT created_at" \
+        "INSERT INTO finance_recurring (id, created_by, company_id, owner_id, customer_id, currency, frequency, next_run_on, anchor_day, created_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', '$customer_id', 'GBP', 'monthly', '2027-01-31', 31, now());"
+    expect_app_denied "recurring line UPDATE" "UPDATE finance_recurring_line SET description = description;"
+    expect_app_denied "recurring line TRUNCATE" "TRUNCATE finance_recurring_line;"
+}
+
 verify_projects_grants() {
     local project_id="00000000-0000-4000-8000-000000000031" member_id="00000000-0000-4000-8000-000000000032"
     run_app_sql "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on)
@@ -415,6 +439,10 @@ verify_file_grants
 apply_plugin_migrations projects
 run_init_app
 verify_projects_grants
+# The finance migrations arrive later too (0003 adds the recurring templates).
+apply_plugin_migrations finance
+run_init_app
+verify_finance_grants
 # The my_work migrations arrive step by step (0001 duties then 0002 projection upgrade).
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0001_duties.sql >/dev/null
 run_init_app
@@ -432,6 +460,7 @@ verify_occurrence_grants
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
+GRANT ALL ON finance_recurring, finance_recurring_line TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
@@ -444,5 +473,6 @@ verify_duty_grants
 verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
+verify_finance_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object projects and finance recurring grants on fresh install and upgrade."

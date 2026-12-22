@@ -231,12 +231,22 @@ BEGIN
     IF to_regclass('public.finance_invoice') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON finance_invoice FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, customer_id, kind, status, estimate_id, credits_invoice_id, recurring_id, period_on, number, currency, reverse_charge, issued_on, due_on, note, bill_to, net_minor, vat_minor, gross_minor, created_at, updated_at) ON finance_invoice TO app';
-        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, customer_id, kind, estimate_id, credits_invoice_id, recurring_id, period_on, currency, reverse_charge, note, net_minor, vat_minor, gross_minor) ON finance_invoice TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, customer_id, kind, estimate_id, credits_invoice_id, recurring_id, period_on, currency, reverse_charge, due_on, note, net_minor, vat_minor, gross_minor) ON finance_invoice TO app';
         EXECUTE 'GRANT UPDATE (status, number, issued_on, due_on, note, bill_to, net_minor, vat_minor, gross_minor, updated_at) ON finance_invoice TO app';
         EXECUTE 'REVOKE ALL ON finance_invoice_line FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, invoice_id, position, description, quantity_milli, unit_price_minor, vat_bp, net_minor, vat_minor, created_at) ON finance_invoice_line TO app';
         EXECUTE 'GRANT INSERT (id, created_by, invoice_id, position, description, quantity_milli, unit_price_minor, vat_bp, net_minor, vat_minor) ON finance_invoice_line TO app';
         EXECUTE 'GRANT DELETE ON finance_invoice_line TO app';
+    END IF;
+    IF to_regclass('public.finance_recurring') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_recurring FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, customer_id, currency, frequency, next_run_on, anchor_day, ends_on, active, due_in_days, note, created_at, updated_at) ON finance_recurring TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, customer_id, currency, frequency, next_run_on, anchor_day, ends_on, active, due_in_days, note) ON finance_recurring TO app';
+        EXECUTE 'GRANT UPDATE (customer_id, currency, frequency, next_run_on, anchor_day, ends_on, active, due_in_days, note, updated_at) ON finance_recurring TO app';
+        EXECUTE 'REVOKE ALL ON finance_recurring_line FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, recurring_id, position, description, quantity_milli, unit_price_minor, vat_bp, created_at) ON finance_recurring_line TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, recurring_id, position, description, quantity_milli, unit_price_minor, vat_bp) ON finance_recurring_line TO app';
+        EXECUTE 'GRANT DELETE ON finance_recurring_line TO app';
     END IF;
     IF to_regclass('public.finance_number_counter') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON finance_number_counter FROM app';
