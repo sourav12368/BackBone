@@ -166,6 +166,15 @@ async fn a_task_overdue_by_one_day_shows_first_and_to_the_manager_and_goes_when_
         Err(backbone_core::actions::ActionError::NotFound)
     ));
 
+    // The duties pages are routed. This person holds no duties grant here, so they are refused
+    // rather than told the page does not exist.
+    for path in ["duties", "duties/new"] {
+        assert!(matches!(
+            backbone::my_work::screen::screen(&ctx(&pool, &MATE_HASH), path).await,
+            Err(backbone_core::actions::ActionError::Denied)
+        ));
+    }
+
     // A peer outside the manager's team sees nothing of it, in either view.
     let peer = personal_task_groups(&ctx(&pool, &PEER_HASH), PersonalTaskQuery::default())
         .await
