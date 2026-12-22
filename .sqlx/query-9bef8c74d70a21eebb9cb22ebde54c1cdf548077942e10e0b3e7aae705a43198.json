@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT file_quota_bytes FROM company WHERE id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "file_quota_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "company",
+            "name": "file_quota_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9bef8c74d70a21eebb9cb22ebde54c1cdf548077942e10e0b3e7aae705a43198"
+}

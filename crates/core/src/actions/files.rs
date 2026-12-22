@@ -1,0 +1,282 @@
+//! Private attachment metadata, quota and the scan gate (decisions 0034 and 0038).
+//!
+//! A plugin's own authorised action calls these inside its transaction, after it has checked
+//! the person's current permission, scope and membership. Every function binds to the
+//! caller's company, so another company's file is `NotFound`, the same as a missing one.
+//! Bytes never pass through here: `PrivateStagingDir` and `PrivateObjectDir` hold them.
+
+use super::*;
+use crate::upload::{
+    MovedObject, ObjectKey, PrivateObjectDir, PrivateStagingDir, StagedUpload, UploadKind,
+};
+
+/// What the scan gate decided about staged bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanResult {
+    Clean,
+    Infected,
+    /// No scanner, or it failed or timed out. Treated as "not clean": the file stays put.
+    Unavailable,
+}
+
+/// Scans staged bytes with the scanner named by `SCAN_SOCKET` (decision 0038). The socket
+/// client has its own review and is not built yet, so this fails closed whether or not the
+/// setting exists: nothing can become `ready` through the real path until it lands.
+pub fn scan_staged() -> ScanResult {
+    ScanResult::Unavailable
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileState {
+    Reserved,
+    Quarantined,
+    Ready,
+    Failed,
+}
+
+impl FileState {
+    fn parse(raw: &str) -> Result<Self, ActionError> {
+        match raw {
+            "reserved" => Ok(Self::Reserved),
+            "quarantined" => Ok(Self::Quarantined),
+            "ready" => Ok(Self::Ready),
+            "failed" => Ok(Self::Failed),
+            _ => Err(ActionError::Storage),
+        }
+    }
+}
+
+/// Only metadata: no path, no handle, no name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub id: Uuid,
+    pub size_bytes: i64,
+    pub state: FileState,
+}
+
+fn session_only(access: &Access) -> Result<(), ActionError> {
+    if access.session_id.is_none() || access.consumer.is_some() || access.actor.is_nil() {
+        return Err(ActionError::Denied);
+    }
+    Ok(())
+}
+
+fn kind_name(kind: UploadKind) -> &'static str {
+    match kind {
+        UploadKind::Pdf => "pdf",
+        UploadKind::Png => "png",
+        UploadKind::Jpeg => "jpeg",
+    }
+}
+
+/// Hold quota for a file of `size_bytes`. The company row is locked first, so reservations
+/// for one company queue behind each other and cannot both pass the check.
+pub async fn reserve(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    size_bytes: i64,
+) -> Result<Uuid, ActionError> {
+    session_only(access)?;
+    if !(1..=crate::upload::MAX_UPLOAD_BYTES as i64).contains(&size_bytes) {
+        return Err(ActionError::Invalid);
+    }
+    let company = access.company_id(tx).await?;
+    let quota = sqlx::query_scalar!(
+        "SELECT file_quota_bytes FROM company WHERE id = $1 FOR UPDATE",
+        company
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let held = sqlx::query_scalar!(
+        r#"SELECT COALESCE(sum(size_bytes), 0)::bigint AS "held!" FROM file_object
+           WHERE company_id = $1 AND state IN ('reserved', 'quarantined', 'ready')"#,
+        company
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if held.saturating_add(size_bytes) > quota {
+        return Err(ActionError::Conflict);
+    }
+    let id = Uuid::now_v7();
+    sqlx::query!(
+        "INSERT INTO file_object (id, created_by, company_id, size_bytes) VALUES ($1, $2, $3, $4)",
+        id,
+        access.actor,
+        company,
+        size_bytes
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(id)
+}
+
+/// The staged bytes exist and match the reservation: record their type and final key and
+/// keep them quarantined. Repeating it with the same key does nothing.
+pub async fn quarantine(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    staged: &StagedUpload,
+    key: &ObjectKey,
+) -> Result<(), ActionError> {
+    session_only(access)?;
+    let company = access.company_id(tx).await?;
+    let row = lock(tx, id, company).await?;
+    let size = i64::try_from(staged.byte_count).map_err(|_| ActionError::Invalid)?;
+    if row.size_bytes != size {
+        return Err(ActionError::Invalid);
+    }
+    match row.state {
+        FileState::Reserved => {}
+        FileState::Quarantined if row.storage_key.as_deref() == Some(key.as_str()) => {
+            return Ok(());
+        }
+        _ => return Err(ActionError::Conflict),
+    }
+    sqlx::query!(
+        "UPDATE file_object SET state='quarantined', detected_type=$2, storage_key=$3
+         WHERE id=$1 AND company_id=$4",
+        id,
+        kind_name(staged.kind),
+        key.as_str(),
+        company
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Mark a quarantined file `ready`, only for the key the bytes were moved to, and only once
+/// the caller holds the result of a move that succeeded. Repeating it does nothing.
+pub async fn mark_ready(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    moved: &MovedObject,
+) -> Result<(), ActionError> {
+    session_only(access)?;
+    let company = access.company_id(tx).await?;
+    let row = lock(tx, id, company).await?;
+    if row.storage_key.as_deref() != Some(moved.key.as_str()) {
+        return Err(ActionError::Conflict);
+    }
+    match row.state {
+        FileState::Ready => return Ok(()),
+        FileState::Quarantined => {}
+        _ => return Err(ActionError::Conflict),
+    }
+    sqlx::query!(
+        "UPDATE file_object SET state='ready', ready_at=clock_timestamp()
+         WHERE id=$1 AND company_id=$2",
+        id,
+        company
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Give up on a file that is not `ready` and release its quota. A `ready` file is never
+/// failed here: unlinking one is a retention decision. Repeating it does nothing.
+pub async fn fail(access: &Access, tx: &mut Tx<'_>, id: Uuid) -> Result<(), ActionError> {
+    session_only(access)?;
+    let company = access.company_id(tx).await?;
+    let row = lock(tx, id, company).await?;
+    match row.state {
+        FileState::Failed => return Ok(()),
+        FileState::Ready => return Err(ActionError::Conflict),
+        _ => {}
+    }
+    sqlx::query!(
+        "UPDATE file_object SET state='failed' WHERE id=$1 AND company_id=$2",
+        id,
+        company
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Fail reservations of the caller's company older than `max_age_secs` that never got their
+/// bytes staged, so their quota comes back. Returns how many were released.
+pub async fn expire_reserved(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    max_age_secs: i64,
+) -> Result<u64, ActionError> {
+    session_only(access)?;
+    if max_age_secs < 60 {
+        return Err(ActionError::Invalid);
+    }
+    let company = access.company_id(tx).await?;
+    let released = sqlx::query!(
+        "UPDATE file_object SET state='failed'
+         WHERE company_id=$1 AND state='reserved'
+           AND created_at < clock_timestamp() - make_interval(secs => $2::double precision)",
+        company,
+        max_age_secs as f64
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(released.rows_affected())
+}
+
+/// The file's metadata, or `NotFound` whether it is missing or belongs to another company.
+pub async fn info(access: &Access, tx: &mut Tx<'_>, id: Uuid) -> Result<FileInfo, ActionError> {
+    session_only(access)?;
+    let company = access.company_id(tx).await?;
+    let row = sqlx::query!(
+        "SELECT size_bytes, state FROM file_object WHERE id=$1 AND company_id=$2",
+        id,
+        company
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    Ok(FileInfo {
+        id,
+        size_bytes: row.size_bytes,
+        state: FileState::parse(&row.state)?,
+    })
+}
+
+/// Move quarantined bytes to their final key if, and only if, the scan was clean. Any other
+/// result, or a failed move, leaves the staged bytes where they are. Touches no database:
+/// call it between the two transactions, then pass its result to [`mark_ready`].
+pub fn promote_bytes(
+    staging: &PrivateStagingDir,
+    objects: &PrivateObjectDir,
+    staged: &StagedUpload,
+    key: &ObjectKey,
+    scan: ScanResult,
+) -> Result<MovedObject, ActionError> {
+    if scan != ScanResult::Clean {
+        return Err(ActionError::Denied);
+    }
+    objects
+        .move_staged(staging, staged, key)
+        .map_err(|_| ActionError::Conflict)
+}
+
+struct Locked {
+    size_bytes: i64,
+    state: FileState,
+    storage_key: Option<String>,
+}
+
+async fn lock(tx: &mut Tx<'_>, id: Uuid, company: Uuid) -> Result<Locked, ActionError> {
+    let row = sqlx::query!(
+        "SELECT size_bytes, state, storage_key FROM file_object
+         WHERE id=$1 AND company_id=$2 FOR UPDATE",
+        id,
+        company
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    Ok(Locked {
+        size_bytes: row.size_bytes,
+        state: FileState::parse(&row.state)?,
+        storage_key: row.storage_key,
+    })
+}

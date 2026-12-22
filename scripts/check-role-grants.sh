@@ -145,6 +145,24 @@ verify_scheduler_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM scheduler_delegation;" >/dev/null
 }
 
+verify_file_grants() {
+    local id="00000000-0000-4000-8000-0000000000e1"
+    run_app_sql "INSERT INTO file_object (id, created_by, company_id, size_bytes)
+                 VALUES ('$id', '$person_id', '$company_id', 10);" >/dev/null
+    test "$(run_app_sql "SELECT state FROM file_object WHERE id = '$id';")" = "reserved"
+    run_app_sql "UPDATE file_object SET state = 'quarantined', detected_type = 'png', storage_key = repeat('a', 64) WHERE id = '$id';" >/dev/null
+    test "$(run_app_sql "SELECT file_quota_bytes FROM company WHERE id = '$company_id';")" = "1073741824"
+    expect_app_denied "file DELETE" "DELETE FROM file_object WHERE id = '$id';"
+    expect_app_denied "file TRUNCATE" "TRUNCATE file_object;"
+    expect_app_denied "file UPDATE size" "UPDATE file_object SET size_bytes = 5 WHERE id = '$id';"
+    expect_app_denied "file UPDATE company" "UPDATE file_object SET company_id = company_id WHERE id = '$id';"
+    expect_app_denied "file UPDATE created_by" "UPDATE file_object SET created_by = created_by WHERE id = '$id';"
+    expect_app_denied "file INSERT state" \
+        "INSERT INTO file_object (id, created_by, company_id, size_bytes, state) VALUES (gen_random_uuid(), '$person_id', '$company_id', 10, 'reserved');"
+    expect_app_denied "quota UPDATE" "UPDATE company SET file_quota_bytes = 1 WHERE id = '$company_id';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM file_object;" >/dev/null
+}
+
 verify_role_deny_grants() {
     test "$(run_app_sql "SELECT inet_server_addr() IS NULL AND inet_server_port() IS NULL;")" = "t"
 
@@ -360,6 +378,7 @@ apply_plugin_migrations() {
 run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
+verify_file_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
 run_init_app
@@ -378,13 +397,15 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
-GRANT ALL ON my_work_duty, my_work_task_projection, scheduler_delegation TO app;
+GRANT ALL ON my_work_duty, my_work_task_projection, scheduler_delegation, file_object TO app;
+GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
 run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
+verify_file_grants
 verify_duty_grants
 verify_task_projection_grants
 verify_projects_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object and projects grants on fresh install and upgrade."

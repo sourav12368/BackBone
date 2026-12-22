@@ -121,6 +121,17 @@ GRANT INSERT (
     id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id
 ) ON scheduler_delegation TO app;
 GRANT UPDATE (revoked_at) ON scheduler_delegation TO app;
+-- Attachment metadata (decisions 0034 and 0038): the app reserves, stages and marks ready,
+-- never deletes a row and never rewrites who owns it, how big it is or when it was made.
+REVOKE ALL ON file_object FROM app;
+GRANT SELECT (
+    id, created_at, created_by, company_id, size_bytes, detected_type, state, storage_key,
+    ready_at
+) ON file_object TO app;
+GRANT INSERT (id, created_by, company_id, size_bytes) ON file_object TO app;
+GRANT UPDATE (detected_type, state, storage_key, ready_at) ON file_object TO app;
+REVOKE UPDATE (file_quota_bytes) ON company FROM app;
+GRANT SELECT (file_quota_bytes) ON company TO app;
 -- Audit rows carry references only. The app role can insert the reference
 -- columns and nothing else: `before` and `after` stay out of reach, and rows
 -- cannot be changed or removed. See decision 0027.
