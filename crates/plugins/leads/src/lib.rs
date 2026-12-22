@@ -5,6 +5,7 @@ pub mod contact;
 pub mod contact_log;
 pub mod duplicates;
 pub mod lead;
+pub mod merge;
 pub mod pipeline;
 pub mod radar;
 pub mod stage_move;

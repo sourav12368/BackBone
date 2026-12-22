@@ -236,6 +236,8 @@ verify_leads_grants() {
     run_app_sql "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, email_norm, next_follow_up_on)
                  VALUES ('$lead_id', '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$source_id', '$person_id', 'Ann Example', 'Ann@Example.invalid', 'ann@example.invalid', '2027-01-15');" >/dev/null
     run_app_sql "UPDATE leads_lead SET status = 'won', next_follow_up_on = NULL, updated_at = now() WHERE id = '$lead_id';" >/dev/null
+    expect_app_denied "lead INSERT merged" \
+        "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, owner_id, name, email_norm, status, merged_into) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$person_id', 'x', 'x@example.invalid', 'merged', '$lead_id');"
     expect_app_denied "lead DELETE" "DELETE FROM leads_lead WHERE id = '$lead_id';"
     expect_app_denied "lead TRUNCATE" "TRUNCATE leads_lead;"
     expect_app_denied "lead UPDATE company" "UPDATE leads_lead SET company_id = company_id WHERE id = '$lead_id';"

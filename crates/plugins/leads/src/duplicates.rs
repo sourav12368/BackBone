@@ -19,7 +19,7 @@ pub(crate) async fn flag(
         (
             "email",
             sqlx::query_scalar!(
-                "SELECT id FROM leads_lead WHERE company_id=$1 AND id<>$2 AND email_norm=$3",
+                "SELECT id FROM leads_lead WHERE company_id=$1 AND id<>$2 AND email_norm=$3 AND status<>'merged'",
                 company,
                 lead,
                 email
@@ -30,7 +30,7 @@ pub(crate) async fn flag(
         (
             "phone",
             sqlx::query_scalar!(
-                "SELECT id FROM leads_lead WHERE company_id=$1 AND id<>$2 AND phone_norm=$3",
+                "SELECT id FROM leads_lead WHERE company_id=$1 AND id<>$2 AND phone_norm=$3 AND status<>'merged'",
                 company,
                 lead,
                 phone
