@@ -7,7 +7,7 @@ How this repo is protected and how changes reach `main`. File placement rules ar
 | Branch | Purpose |
 | --- | --- |
 | `main` | Always releasable. Only Claude merges milestone PRs here (via merge commit), plus exceptional owner-approved workflow PRs |
-| `milestone/M<n>` | Integration branch per milestone. Codex merges audited issue PRs here; stacked `milestone/M<n+1>` branches from its head |
+| `milestone/M<n>` | Integration branch per milestone. Claude merges audited issue PRs here; stacked `milestone/M<n+1>` branches from its head |
 | `issue-<n>-<slug>` | One branch per issue (own worktree), written by an `agy` lane, `opencode` (`bug`/`fix`), or a human; draft PR targets `milestone/M<n>` |
 | `claude/<topic>` | Docs and planning changes from Claude |
 
@@ -40,9 +40,9 @@ Note: rulesets and branch protection on a **private** repository need a paid Git
 
 1. Draft PR targets `milestone/M<n>` before audit and merge (existing stacked PRs must be retargeted to `milestone/M<n>` and merged in dependency order) using `.github/pull_request_template.md`.
 2. Author runs the local gate on the head commit (`scripts/check-layout.sh`, `cargo fmt --check`, `cargo build --locked`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, `SQLX_OFFLINE=false cargo test --workspace`, `cargo sqlx prepare --workspace --check -- --all-targets`, `target/debug/backbone brand check`) and pastes step exit codes and output tails in the PR body.
-3. Codex independently reruns the local gate on the reviewed head commit and completes the audit (bugs, security, nine rules, `FUNCTIONS.md`, glossary, brand kit); every finding answered.
+3. Claude independently reruns the local gate on the reviewed head commit and completes the audit (bugs, security, nine rules, `FUNCTIONS.md`, glossary, brand kit); every finding answered.
 4. For conflicts on unpublished issue work, ask the later author to rebase their unpublished work onto a fresh branch from the updated target and regenerate `Cargo.lock` (`cargo build`) and `.sqlx/` (`cargo sqlx prepare --workspace -- --all-targets`); never force-push or rewrite shared history.
-5. Codex merges into `milestone/M<n>`.
+5. Claude merges into `milestone/M<n>`.
 
 ### Milestone PR (`milestone/M<n>` → `main`)
 
