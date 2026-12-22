@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM scheduler_delegation\n               WHERE plugin='my_work' AND subject=$1 AND revoked_at IS NULL AND delegator=$2\n                 AND revision=$3 AND project_id=$4 AND assignee_id=$5) AS \"e!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "e!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fe8e997eb099029218024f54436ea0bd1e157a767ff641f0d105bd0f0b4aee46"
+}

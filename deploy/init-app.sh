@@ -206,6 +206,12 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, task_id, person_id, worked_on, minutes, created_at) ON projects_time_log TO app';
         EXECUTE 'GRANT INSERT (id, created_by, task_id, person_id, worked_on, minutes) ON projects_time_log TO app';
     END IF;
+    IF to_regclass('public.projects_attachment') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON projects_attachment FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, task_id, file_id, name, created_at, unlinked_at, unlinked_by) ON projects_attachment TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, task_id, file_id, name) ON projects_attachment TO app';
+        EXECUTE 'GRANT UPDATE (unlinked_at, unlinked_by) ON projects_attachment TO app';
+    END IF;
 END
 $$;
 

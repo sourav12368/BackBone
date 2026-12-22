@@ -12,7 +12,7 @@ pub enum Column {
 }
 
 impl Column {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Todo => "todo",
             Self::Doing => "doing",

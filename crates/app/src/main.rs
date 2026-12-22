@@ -1,5 +1,7 @@
 use backbone_core::db;
 mod plugins;
+#[cfg(test)]
+mod scheduled_duties_tests;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -39,8 +41,10 @@ async fn start() -> std::io::Result<()> {
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(addr).await?;
     plugins::register_screens();
+    plugins::register_calls()?;
     let routes = backbone_web::router(pool.clone())?;
-    backbone_worker::start(pool)?;
+    backbone_worker::start(pool.clone())?;
+    plugins::start_scheduler(pool);
     axum::serve(
         listener,
         routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),

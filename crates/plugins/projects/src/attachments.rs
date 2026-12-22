@@ -6,7 +6,7 @@
 //! tasks all return `ActionError::NotFound` to avoid an existence oracle.
 use crate::ID;
 use crate::actions::tasks::is_member;
-use backbone_core::actions::{ActionError, Ctx, Scope, Tx, authorize_read};
+use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
 use std::fmt;
 use uuid::Uuid;
 
@@ -75,6 +75,20 @@ pub async fn authorize_task_attachment(
     }
 
     let access = authorize_read(ctx, ID, operation.capability(), tx).await?;
+    check_task(&access, task_id, tx).await
+}
+
+/// The task checks of [`authorize_task_attachment`] for a caller that already holds an
+/// [`Access`], as an action does. Nothing is looked up until the task is known to be in the
+/// caller's company and the caller is a current member of its project.
+pub(crate) async fn check_task(
+    access: &Access,
+    task_id: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<TaskAttachmentAccess, ActionError> {
+    if task_id.is_nil() {
+        return Err(ActionError::Invalid);
+    }
     let company_id = access.company_id(tx).await?;
 
     // Lock only within the caller's live company so foreign tasks are never locked.
