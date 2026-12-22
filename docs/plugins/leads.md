@@ -9,7 +9,7 @@ Pipelines with client-named stages, leads, sources, round-robin assignment, dupl
 - Round-robin gives a new lead to the next person holding `leads.edit` (the pipeline row is locked while it picks). Someone with no explicit `leads.edit` grant, such as a superadmin, is skipped.
 - Duplicates by normalised email or phone are flagged, never blocked or merged automatically.
 - Intake (web form, Meta lead ads) arrives through signed sources (decision 0043). The lead is fetched from Meta by id; nothing in a webhook body is filed.
-- Other plugins reach Leads only through registered calls (decision 0041): `leads.lead_find_by_phone` for `whatsapp`.
+- Other plugins reach Leads only through registered calls (decision 0041): `leads.lead_find_by_phone` for `whatsapp` and `leads.followup_set_automated` for `automation`.
 - Screens (`/app/leads`): Radar and open leads; add a lead (`new`); a lead page (`lead/<id>`) to move a stage (a date is required to stay open and refused when closing), change the follow-up, log a contact, hand over, merge a flagged duplicate and erase; CSV import (`import`, pasted text, 1,000 rows); setup (`setup`: pipelines with their stages, sources, connected forms with revoke); connect a web form (`connect`, shows the secret once). Every post runs the same action as any other caller, so scope and refusals are the server's.
 - My Work shows the owner's due follow-ups (`leads::followups::due`).
 

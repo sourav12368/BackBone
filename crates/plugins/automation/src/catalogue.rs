@@ -20,6 +20,9 @@ pub enum Step {
         title: String,
         due_in_days: i64,
     },
+    /// Move the next follow-up of the lead the event is about, to some days after the run.
+    /// Only for rules that start on a lead event, so there is a lead to move.
+    SetLeadFollowUp { in_days: i64 },
 }
 
 /// What the catalogue knows about an entry, for the builder dropdown and for the checks.
@@ -35,18 +38,36 @@ pub struct Entry {
     pub emits: &'static [&'static str],
 }
 
-pub const ENTRIES: [Entry; 1] = [Entry {
-    id: "create_task",
-    label: "automation-step-create-task",
-    call: "projects.task_create_automated",
-    capability: "projects.edit",
-    emits: &["task.created"],
-}];
+pub const ENTRIES: [Entry; 2] = [
+    Entry {
+        id: "create_task",
+        label: "automation-step-create-task",
+        call: "projects.task_create_automated",
+        capability: "projects.edit",
+        emits: &["task.created"],
+    },
+    Entry {
+        id: "set_lead_follow_up",
+        label: "automation-step-set-lead-follow-up",
+        call: "leads.followup_set_automated",
+        capability: "leads.edit",
+        emits: &["followup.set"],
+    },
+];
+
+/// Events whose subject is a lead, so a step that acts on "the lead" may start from them.
+pub const LEAD_EVENTS: [&str; 4] = [
+    "lead.created",
+    "lead.stage_changed",
+    "followup.due",
+    "followup.missed",
+];
 
 impl Step {
     pub fn entry(&self) -> &'static Entry {
         match self {
             Step::CreateTask { .. } => &ENTRIES[0],
+            Step::SetLeadFollowUp { .. } => &ENTRIES[1],
         }
     }
 
@@ -70,13 +91,27 @@ impl Step {
                 }
                 Ok(())
             }
+            Step::SetLeadFollowUp { in_days } => {
+                if (0..=DUE_DAYS_MAX).contains(in_days) {
+                    Ok(())
+                } else {
+                    Err(ActionError::Invalid)
+                }
+            }
         }
     }
 
     /// The call input for run `run` and step number `index`. The task key comes from the run,
     /// so doing the same step again for the same run creates nothing twice.
-    pub fn call_input(&self, run: Uuid, index: usize, due_on: &str) -> Value {
-        match self {
+    /// `subject` is what the starting event was about; steps that need one refuse without it.
+    pub fn call_input(
+        &self,
+        run: Uuid,
+        index: usize,
+        due_on: &str,
+        subject: Option<Uuid>,
+    ) -> Result<Value, ActionError> {
+        Ok(match self {
             Step::CreateTask {
                 project,
                 assignee,
@@ -89,12 +124,17 @@ impl Step {
                 "title": title.trim(),
                 "due_on": due_on,
             }),
-        }
+            Step::SetLeadFollowUp { .. } => json!({
+                "lead": subject.filter(|s| !s.is_nil()).ok_or(ActionError::Invalid)?,
+                "next_follow_up_on": due_on,
+            }),
+        })
     }
 
     pub fn due_in_days(&self) -> i64 {
         match self {
             Step::CreateTask { due_in_days, .. } => *due_in_days,
+            Step::SetLeadFollowUp { in_days } => *in_days,
         }
     }
 }

@@ -137,6 +137,16 @@ impl Draft {
         for step in &self.steps {
             step.validate()?;
         }
+        // "The lead" needs an event about a lead to start from.
+        if self
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::SetLeadFollowUp { .. }))
+            && !matches!(&self.trigger, Trigger::Event(kind)
+                if crate::catalogue::LEAD_EVENTS.contains(&kind.as_str()))
+        {
+            return Err(ActionError::Invalid);
+        }
         // A rule must not start on what its own steps write, or it would feed itself.
         if let Trigger::Event(kind) = &self.trigger {
             let feeds_itself = self

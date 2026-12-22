@@ -34,6 +34,9 @@ A rule may not start on an event its own steps write (`task.created` for `create
 | Step | Call | Needs |
 | --- | --- | --- |
 | `create_task` | `projects.task_create_automated` | `projects.edit` for the owner, who must work on the project and cover the assignee |
+| `set_lead_follow_up` | `leads.followup_set_automated` | `leads.edit` for the owner, an open lead their scope covers; only on a rule that starts on `lead.created`, `lead.stage_changed`, `followup.due` or `followup.missed`, because it acts on the lead the event is about |
+
+A rule with a lead step cannot be changed in the rule form yet (the form builds task steps only); it can be switched on or off. New ones come from the saved-rule action, not from the form or a template.
 
 ## Templates
 
@@ -41,9 +44,9 @@ A rule may not start on an event its own steps write (`task.created` for `create
 
 ## What waits on other milestones
 
-- Steps for Leads (follow-up), WhatsApp (send an approved template to an opted-in number), Finance (remind about an invoice) and People (notify a manager): each needs the owning plugin to publish a call in `core::calls` and a catalogue entry.
+- More Leads steps (stage move, reassign), WhatsApp (send an approved template to an opted-in number), Finance (remind about an invoice) and People (notify a manager): each needs the owning plugin to publish a call in `core::calls` and a catalogue entry.
 - Conditions on record fields (lead stage, invoice total, task priority) need a read call from the owning plugin. Today conditions see the weekday and hour in company time only.
-- Triggers on `lead.created`, `invoice.*`, `employee.joined` and the like are accepted and delivered, but nothing publishes them yet.
+- Triggers on `invoice.*`, `employee.joined` and the like are accepted and delivered, but nothing publishes them yet.
 - `rule.run_finished` is declared but not written: a worker-authority event has no company, so it cannot be delivered. It needs a company-bound payload variant in core.
 - Steps other than "create a task", and conditions on anything but weekday and hour (see above). The editor has three condition rows and three step rows; a repeating-rows field kind in `core::screens` is not needed.
 - Reassigning rules of a person who left.

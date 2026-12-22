@@ -73,7 +73,16 @@ impl Action for RunForEvent {
         let rules = event_rules(company, &event.kind, tx).await?;
         let local = Local::load(company, tx).await?;
         let key = event.event_id.to_string();
-        let (summary, events) = run_rules(access, company, rules, &key, &local, tx).await?;
+        let (summary, events) = run_rules(
+            access,
+            company,
+            rules,
+            &key,
+            &local,
+            Some(event.subject),
+            tx,
+        )
+        .await?;
         save_receipt_in_tx(
             tx,
             access.actor,
@@ -186,7 +195,7 @@ impl Action for RunSchedule {
             Some(interval) => format!("schedule:{}", local.period(interval)?),
             None => format!("schedule:{}", local.period(crate::model::Interval::Daily)?),
         };
-        run_rules(access, input.company, vec![rule], &key, &local, tx).await
+        run_rules(access, input.company, vec![rule], &key, &local, None, tx).await
     }
 }
 
