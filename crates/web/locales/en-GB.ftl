@@ -482,6 +482,19 @@ loading-title = Loading
 loading-text = Getting this page ready.
 back-to-menu = Back to menu
 
+my-work-title = My Work
+my-work-intro = Your tasks, with what is overdue first.
+my-work-overdue = Overdue
+my-work-today = Today
+my-work-this-week = This week
+my-work-this-month = This month
+my-work-empty = Nothing here.
+my-work-col-task = Task
+my-work-col-person = Assigned to
+my-work-col-due = Due
+my-work-team-title = Team
+my-work-team-intro = Tasks of the people you manage, with what is overdue first.
+
 projects-tasks-title = Tasks
 projects-tasks-intro = Tasks on the projects you can see, earliest due first.
 projects-tasks-empty = No tasks yet. Ask a project owner to add one.

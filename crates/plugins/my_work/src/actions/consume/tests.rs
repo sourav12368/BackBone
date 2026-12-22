@@ -272,21 +272,26 @@ async fn insert_active_delivery(
     subject: Uuid,
     kind: &str,
 ) -> ClaimedDelivery {
-    let delivery_id = Uuid::now_v7();
     let lease_token = Uuid::now_v7();
-    sqlx::query(
+    // My Work listens to task events now, so the fan-out may already have made this delivery:
+    // take it over with a fresh lease instead of adding a second one.
+    let delivery_id: Uuid = sqlx::query_scalar(
         "INSERT INTO event_delivery
             (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '60 seconds', 1)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '60 seconds', 1)
+         ON CONFLICT (event_id, subscriber) DO UPDATE
+           SET lease_token = EXCLUDED.lease_token,
+               lease_expires_at = EXCLUDED.lease_expires_at, attempts = 1
+         RETURNING id",
     )
-    .bind(delivery_id)
+    .bind(Uuid::now_v7())
     .bind(ALICE)
     .bind(company_id)
     .bind(event_id)
     .bind(subscriber)
     .bind(plugin)
     .bind(lease_token)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     ClaimedDelivery {
@@ -434,7 +439,10 @@ async fn run_consumer_refuses_unactivated_and_invalid_authority_leases_and_deser
             .iter()
             .any(|k| k == "task.reconciled")
     );
-    assert!(my_work_manifest.events.listens.is_empty());
+    assert_eq!(
+        my_work_manifest.events.listens,
+        ["task.created", "task.updated", "task.moved"]
+    );
 
     assert!(is_supported_source_kind("task.created"));
     assert!(is_supported_source_kind("task.updated"));
@@ -587,13 +595,8 @@ async fn run_consumer_refuses_unactivated_and_invalid_authority_leases_and_deser
         Err(ActionError::Denied)
     );
 
-    // 5. While `my_work` has `listens = []` (no early manifest activation or registration bypass),
-    //    `run_consumer` fails closed at `verify_registered_subscription` with Denied.
-    assert_eq!(
-        run_consumer::<ConsumeTask>(&app, &d_my_work.lease(), valid_input).await,
-        Err(ActionError::Denied)
-    );
-
+    // 5. The accepted path is covered end to end in the app crate; here every refusal above must
+    //    leave the database untouched, including for an expired lease.
     sqlx::query(
         "UPDATE event_delivery SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
     )

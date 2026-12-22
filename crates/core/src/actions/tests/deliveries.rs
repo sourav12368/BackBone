@@ -2997,8 +2997,8 @@ async fn authorized_consumer_read_verifies_lease_stored_event_registration_switc
             "whatsapp",
         ),
         (
-            "my_work",
-            "my_work",
+            "payroll",
+            "payroll",
             "task.updated",
             json!({"version": 1, "company_id": company, "revision": 1}),
             "projects",
@@ -3459,10 +3459,12 @@ async fn authorized_consumer_read_with_payload_verifies_typed_legacy_switches_le
     assert_eq!(wa_sub_ref, wa_ref);
     assert_eq!(wa_sub_payload, EventPayload::Empty);
 
-    // Without manifest registration, production `authorize_consumer_read_with_payload` still fails closed.
-    assert_eq!(
-        run_authorized_read_with_payload(&app, &d_task_typed.lease(), "projects").await,
-        Err(ActionError::Denied)
+    // My Work's manifest now lists the task kinds it consumes, so the production check accepts
+    // this lease; a subscriber that listens to nothing is still refused (case 6 above).
+    assert!(
+        run_authorized_read_with_payload(&app, &d_task_typed.lease(), "projects")
+            .await
+            .is_ok()
     );
 
     // 2. Typed V1 and legacy `{}` task payloads decode together inside the transaction under deployed `app` grants.

@@ -45,6 +45,10 @@ pub fn register_screens() {
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_my_work::ID,
+        backbone::my_work::screen::screen,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
@@ -54,6 +58,39 @@ pub fn register_screens() {
 /// Hand each linked plugin's cross-plugin calls to core (decision 0041). Call once at start-up.
 pub fn register_calls() -> std::io::Result<()> {
     backbone_plugin_projects::calls::register().map_err(|_| std::io::Error::other("calls.register"))
+}
+
+/// The event handlers the worker runs (decisions 0031 and 0032): My Work keeps its task
+/// projection current from the three Projects task events it listens to.
+pub fn event_registry() -> std::io::Result<backbone_worker::events::HandlerRegistry> {
+    use backbone_core::actions::run_consumer;
+    use backbone_plugin_my_work::actions::consume::{ConsumeTask, ConsumeTaskInput};
+    use backbone_worker::events::{HandlerFn, HandlerRegistry};
+    let handler: HandlerFn = std::sync::Arc::new(|pool, envelope| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            let snapshot = backbone::my_work::leased_task_snapshot(&pool, &envelope.lease).await?;
+            run_consumer::<ConsumeTask>(
+                &pool,
+                &envelope.lease,
+                ConsumeTaskInput::from_current(snapshot.current()),
+            )
+            .await?;
+            Ok(())
+        })
+    });
+    let mut registry = HandlerRegistry::new();
+    for kind in ["task.created", "task.updated", "task.moved"] {
+        registry
+            .register(
+                backbone_plugin_my_work::ID,
+                backbone_plugin_my_work::ID,
+                kind,
+                handler.clone(),
+            )
+            .map_err(|_| std::io::Error::other("events.register"))?;
+    }
+    Ok(registry)
 }
 
 /// Create due scheduled duty tasks once a minute, for as long as the process runs. A failed

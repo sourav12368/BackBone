@@ -1775,21 +1775,26 @@ async fn leased_task_reference_refuses_unsupported_expired_mismatched_foreign_an
         subject: Uuid,
         kind: &str,
     ) -> ClaimedDelivery {
-        let delivery_id = Uuid::now_v7();
         let lease_token = Uuid::now_v7();
-        sqlx::query(
+        // My Work listens to task events now, so the fan-out may already have made this
+        // delivery: take it over with a fresh lease instead of adding a second one.
+        let delivery_id: Uuid = sqlx::query_scalar(
             "INSERT INTO event_delivery
                 (id, created_by, company_id, event_id, subscriber, plugin, lease_token, lease_expires_at, attempts)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 seconds',1)",
+             VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 seconds',1)
+             ON CONFLICT (event_id, subscriber) DO UPDATE
+               SET lease_token = EXCLUDED.lease_token,
+                   lease_expires_at = EXCLUDED.lease_expires_at, attempts = 1
+             RETURNING id",
         )
-        .bind(delivery_id)
+        .bind(Uuid::now_v7())
         .bind(OWNER)
         .bind(company_id)
         .bind(event_id)
         .bind(subscriber)
         .bind(plugin)
         .bind(lease_token)
-        .execute(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
         ClaimedDelivery {
@@ -1996,14 +2001,14 @@ async fn leased_task_reference_refuses_unsupported_expired_mismatched_foreign_an
         Err(ActionError::Conflict)
     );
 
-    // 6. While `my_work` has no activated `listens` entries in `plugin.toml` (no early manifest
-    //    activation and no test-only production bypass), active `my_work` leases for
-    //    `task.created`/`task.updated`/`task.moved` fail closed at `verify_registered_subscription`
-    //    with Denied, including when `projects` or `my_work` is disabled.
+    // 6. `my_work` lists `task.created`/`task.updated`/`task.moved` in `plugin.toml`, so its
+    //    active leases for them resolve; a switched-off plugin on either side is refused.
     for d in [&d_created_active, &d_updated, &d_moved] {
-        assert_eq!(
-            leased_task_reference(&app, &d.lease()).await,
-            Err(ActionError::Denied)
+        assert!(
+            leased_task_reference(&app, &d.lease())
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 
@@ -2013,7 +2018,7 @@ async fn leased_task_reference_refuses_unsupported_expired_mismatched_foreign_an
         .unwrap();
     assert_eq!(
         leased_task_reference(&app, &d_updated.lease()).await,
-        Err(ActionError::Denied)
+        Err(ActionError::PluginDisabled)
     );
     sqlx::raw_sql(
         "UPDATE plugin_state SET enabled = true WHERE plugin = 'projects';
@@ -2024,7 +2029,7 @@ async fn leased_task_reference_refuses_unsupported_expired_mismatched_foreign_an
     .unwrap();
     assert_eq!(
         leased_task_reference(&app, &d_moved.lease()).await,
-        Err(ActionError::Denied)
+        Err(ActionError::PluginDisabled)
     );
 
     // Pure read: no events or audit entries created.
