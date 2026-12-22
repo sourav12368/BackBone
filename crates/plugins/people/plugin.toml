@@ -30,5 +30,5 @@ section = "plugin-people"
 icon = "people"
 
 [events]
-publishes = ["employee.joined","employee.updated","employee.left","identity.changed","identity.revealed","attendance.marked","leave.requested","leave.decided","leave_type.saved","leave_balance.set","holiday.added","holiday.removed","approval_link.issued","document.reserved","document.downloaded","document.unlinked"]
+publishes = ["employee.joined","employee.updated","employee.left","identity.changed","identity.revealed","attendance.marked","leave.requested","leave.decided","leave_type.saved","leave_balance.set","holiday.added","holiday.removed","approval_link.issued","document.reserved","document.downloaded","document.staged","document.published","document.abandoned","document.unlinked"]
 listens = []

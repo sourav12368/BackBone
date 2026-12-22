@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.title, d.assignee_id, d.cadence, d.weekday, d.month_day,\n                  d.starts_on::text AS \"starts_on!\", d.ends_on::text AS ends_on, d.project_id,\n                  (SELECT sd.created_at::date::text FROM scheduler_delegation sd\n                   WHERE sd.plugin = 'my_work' AND sd.subject = d.id AND sd.revoked_at IS NULL\n                     AND sd.revision = d.revision LIMIT 1) AS go_ahead_on\n           FROM my_work_duty d\n           JOIN person a ON a.id = d.assignee_id\n           JOIN person me ON me.id = $1 AND me.company_id = a.company_id\n           WHERE ($2 = 'all' OR d.assignee_id = $1\n               OR ($2 = 'team' AND EXISTS (\n                    SELECT 1 FROM active_team_member x JOIN active_team_member y USING (team_id)\n                    WHERE x.person_id = $1 AND y.person_id = d.assignee_id)))\n           ORDER BY d.updated_at DESC, d.id\n           LIMIT 200",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "assignee_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "assignee_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "cadence",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "cadence"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "weekday",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "weekday"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "month_day",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "month_day"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "starts_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "ends_on",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "project_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "go_ahead_on",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      null,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "ee7f0ef3cdd57c61066195d544a0740b3c2e4cbfb3cc0295c4a34629e02ffb4c"
+}

@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.name AS person, l.worked_on::text AS \"worked_on!\", l.minutes\n           FROM projects_time_log l JOIN person p ON p.id = l.person_id\n           WHERE l.task_id=$1 ORDER BY l.worked_on DESC, l.created_at DESC, l.id LIMIT 100",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "worked_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "minutes",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "projects_time_log",
+            "name": "minutes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "68aeeab4c5cd914c6efc0a0dd4eb8832da407543ac6eda3f6010421c47c4c342"
+}

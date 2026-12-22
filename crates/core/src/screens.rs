@@ -11,6 +11,12 @@ use std::sync::{LazyLock, RwLock};
 pub enum Cell {
     Label(&'static str),
     Text(String),
+    /// Text that links to another page of the same plugin (`to` is the part after
+    /// `/app/{id}/`).
+    Link {
+        text: String,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +45,66 @@ pub enum Block {
         column_field: &'static str,
         columns: Vec<BoardColumn>,
     },
+    /// A form that posts its fields to the plugin action `action`
+    /// (`POST /app/{id}/do/{action}`); after success the browser returns to `back`.
+    Form {
+        action: &'static str,
+        back: String,
+        fields: Vec<FormField>,
+        submit: &'static str,
+    },
+    /// The files on one item, each a download link, and a form to add one. The form posts
+    /// multipart to `/app/{id}/upload` with `field` set to `item` and the file in `file`;
+    /// the server decides who may.
+    Files {
+        field: &'static str,
+        item: String,
+        /// Shown on the page the upload returns to (the part after `/app/{id}/`).
+        back: String,
+        items: Vec<FileRow>,
+        empty: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormField {
+    pub name: &'static str,
+    /// Label key. Hidden fields have none shown.
+    pub label: &'static str,
+    /// Optional help text, as a label key.
+    pub help: Option<&'static str>,
+    pub kind: FieldKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldKind {
+    Text(String),
+    /// `YYYY-MM-DD`
+    Date(String),
+    /// A single choice. `options` are `(value, shown text)`; an empty value means "none".
+    Choice {
+        value: String,
+        options: Vec<(String, Cell)>,
+    },
+    /// Posts `on` when ticked and nothing when not.
+    Check(bool),
+    Hidden(String),
+    /// Several choices at once; each ticked option is posted under the same field name.
+    Many {
+        values: Vec<String>,
+        options: Vec<(String, Cell)>,
+    },
+    /// Longer text with line breaks.
+    Area(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    pub name: String,
+    /// Already formatted, such as `1.2 MB`.
+    pub size: String,
+    /// The part after `/app/{id}/`, such as `download/<id>`.
+    pub to: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +156,55 @@ pub fn register_actions(plugin: &'static str, act: ScreenActionFn) {
 
 pub fn lookup_actions(plugin: &str) -> Option<ScreenActionFn> {
     SCREEN_ACTIONS.read().ok()?.get(plugin).copied()
+}
+
+/// A file that arrived in staging, for a plugin to store.
+#[derive(Debug, Clone)]
+pub struct PendingUpload {
+    /// The name the person's browser gave it, to be checked by the plugin.
+    pub name: String,
+    pub staging_key: crate::upload::StagingKey,
+    pub size_bytes: i64,
+}
+
+/// A ready file opened for reading.
+#[derive(Debug)]
+pub struct DownloadFile {
+    pub name: String,
+    pub content_type: &'static str,
+    pub size_bytes: u64,
+    pub file: std::fs::File,
+}
+
+pub type UploadFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ActionError>> + Send + 'a>>;
+pub type DownloadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<DownloadFile, ActionError>> + Send + 'a>>;
+
+/// Stores one upload for the fields posted with it (the item the file belongs to).
+pub type UploadFn =
+    for<'a> fn(&'a Ctx<'a>, &'a [(String, String)], PendingUpload) -> UploadFuture<'a>;
+/// Opens one download by the id in the link.
+pub type DownloadFn = for<'a> fn(&'a Ctx<'a>, &'a str) -> DownloadFuture<'a>;
+
+#[derive(Clone, Copy)]
+pub struct FileHooks {
+    pub upload: UploadFn,
+    pub download: DownloadFn,
+}
+
+static FILE_HOOKS: LazyLock<RwLock<HashMap<&'static str, FileHooks>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Called once at start-up. The web layer only calls these after checking origin, session,
+/// size and that the plugin is switched on.
+pub fn register_files(plugin: &'static str, hooks: FileHooks) {
+    if let Ok(mut all) = FILE_HOOKS.write() {
+        all.insert(plugin, hooks);
+    }
+}
+
+pub fn lookup_files(plugin: &str) -> Option<FileHooks> {
+    FILE_HOOKS.read().ok()?.get(plugin).copied()
 }
 
 static SCREENS: LazyLock<RwLock<HashMap<&'static str, ScreenFn>>> =

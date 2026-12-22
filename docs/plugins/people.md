@@ -22,4 +22,20 @@ Capabilities (scope own, team or all): `people.view` reads profiles and download
 
 ## Decisions and approval links (#169)
 
-`people.leave_decide` needs `people.approve` over the requester, never over oneself. `0004_approval_link.sql` stores `people_approval_link` with the SHA-256 of a random 32-byte token, one named approver, an expiry and `used_at`. Using a link needs the approver to be signed in and to hold authority right now; the token is spent by one conditional `UPDATE ... RETURNING` inside the decision's transaction, so a refused decision leaves it unspent. Delivering the link (email) is not part of this plugin yet.
+`people.leave_decide` needs `people.approve` over the requester, never over oneself. `0004_approval_link.sql` stores `people_approval_link` with the SHA-256 of a random 32-byte token, one named approver, an expiry and `used_at`. Using a link needs the approver to be signed in and to hold authority right now; the token is spent by one conditional `UPDATE ... RETURNING` inside the decision's transaction, so a refused decision leaves it unspent. Delivering the link (email) and showing it once on screen are not built: both need core work, see [decision 0045](../decisions/0045-approval-link-delivery.md). Until then people decide from the pending list.
+
+## Screens (#164 to #169)
+
+`crates/plugins/people/src/screens.rs`, registered in `crates/app/src/plugins.rs` (screens, posted actions and file hooks). Every word is a `people-` key in `crates/web/locales/en-GB.ftl`; a test checks that every key the screens use exists. All pages are the shared blocks of decision 0039, so they work as plain forms without script and as cards at 360 px.
+
+| Path under `/app/people/` | What it shows | Needs |
+| --- | --- | --- |
+| (home) | Links to the pages the caller holds a capability for | any |
+| `staff`, `staff/new`, `staff/<person>`, `staff/<person>/edit` | Staff list (scope applied), add, profile and change forms. The profile shows masked ID numbers only to `people.identity` holders, with a link to the full number | `people.view`, `people.edit` |
+| `staff/<person>/reveal/<id_number or national_insurance>` | Runs `people.identity_reveal` (audited) and shows the number. It is a page, not a form, because a plain form cannot show a result (decision 0045); cookies are `SameSite=Strict` and pages are never cached | `people.identity` |
+| `staff/<person>/attendance[/n]`, `attendance[/n]` | Recent attendance, 20 a page; own page has the check-in or check-out button | `people.attend` (own), `people.view` (others) |
+| `leave[/n]` | Own balance, request form, own requests (paged) | `people.leave` |
+| `leave/approvals[/n]` | Pending requests inside the caller's `people.approve` scope, never their own, each with Approve and Decline | `people.approve` |
+| `leave/settings[/n]`, `leave/settings/type/<id or new>`, `leave/settings/holiday/<id>` | Leave types and public holidays (paged) | `people.configure` |
+
+Staff documents are on the profile as a Files block: the upload form posts to `/app/people/upload` and goes through `reserve`, `stage`, scan and move, then `publish`, the same steps as project attachments; any failure runs `abandon`, which returns the quota. Downloads call `people.document_download` (scope checked, audited). Uploaded documents get the kind "other"; the Files block has no kind choice yet. The Files block's words (add a file, size hint) are the shared `projects-files-*` labels.

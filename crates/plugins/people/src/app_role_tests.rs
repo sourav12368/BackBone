@@ -162,9 +162,10 @@ async fn the_whole_flow_runs_with_the_apps_least_privilege_grants(pool: PgPool) 
     .unwrap();
     sqlx::query(
         "UPDATE file_object SET state='ready', detected_type='pdf',
-         storage_key=replace(id::text,'-',''), ready_at=now() WHERE id=$1",
+         storage_key=$2, ready_at=now() WHERE id=$1",
     )
     .bind(got.file)
+    .bind(backbone_core::upload::ObjectKey::generate().as_str())
     .execute(&pool)
     .await
     .unwrap();

@@ -49,15 +49,56 @@ pub fn register_screens() {
         backbone_plugin_my_work::ID,
         backbone::my_work::screen::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::screen,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::act,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_my_work::ID,
+        backbone::my_work::duties::act,
+    );
+    backbone_core::screens::register_files(
+        backbone_plugin_projects::ID,
+        backbone_plugin_projects::screens::FILE_HOOKS,
+    );
+    backbone_core::screens::register_files(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::FILE_HOOKS,
     );
 }
 
 /// Hand each linked plugin's cross-plugin calls to core (decision 0041). Call once at start-up.
 pub fn register_calls() -> std::io::Result<()> {
     backbone_plugin_projects::calls::register().map_err(|_| std::io::Error::other("calls.register"))
+}
+
+/// Open the file stores named by `FILES_DIR` (uploads are off when it is unset) and, every ten
+/// minutes, release reservations that never received their bytes after an hour.
+pub fn start_files(pool: PgPool) -> Result<(), backbone_core::actions::ActionError> {
+    let Some(stores) = backbone_core::actions::files::FileStores::from_env()? else {
+        return Ok(());
+    };
+    stores.install();
+    tokio::spawn(async move {
+        loop {
+            if backbone_core::actions::files::expire_all_reserved(&pool, 3600)
+                .await
+                .is_err()
+            {
+                eprintln!("files.expire_failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        }
+    });
+    Ok(())
 }
 
 /// The event handlers the worker runs (decisions 0031 and 0032): My Work keeps its task

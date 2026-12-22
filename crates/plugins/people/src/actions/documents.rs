@@ -6,6 +6,7 @@
 //! reach the audit trail.
 use super::*;
 use backbone_core::actions::files::{self, FileState};
+use backbone_core::upload::{ObjectKey, StagingKey};
 use serde::Serialize;
 
 const NAME_MAX: usize = 120;
@@ -167,6 +168,10 @@ pub struct Download {
     pub file: Uuid,
     pub name: String,
     pub size_bytes: i64,
+    pub content_type: &'static str,
+    /// Where the bytes are. Server side only: never serialised, so it cannot reach a client.
+    #[serde(skip)]
+    pub key: Option<ObjectKey>,
 }
 
 /// Decides that a person may download this document now, and records it. A file that is not
@@ -201,11 +206,14 @@ impl Action for Fetch {
         if info.state != FileState::Ready {
             return Err(ActionError::NotFound);
         }
+        let (key, content_type) = files::ready_object(access, tx, file).await?;
         Ok((
             Download {
                 file,
                 name,
                 size_bytes: info.size_bytes,
+                content_type,
+                key: Some(key),
             },
             vec![Event {
                 kind: "document.downloaded",
@@ -252,6 +260,150 @@ impl Action for Unlink {
             (),
             vec![Event {
                 kind: "document.unlinked",
+                subject: input.document,
+            }],
+        ))
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct StageInput {
+    pub document: Uuid,
+    pub staging_key: String,
+}
+
+impl Validate for StageInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.document.is_nil() || StagingKey::parse(&self.staging_key).is_err() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub object_key: String,
+}
+
+/// The bytes of a reserved document have been written to staging: check them again and keep
+/// them quarantined under a fresh object key. Nothing is readable yet.
+pub struct Stage;
+
+impl Action for Stage {
+    const NAME: &'static str = "people.document_stage";
+    const CAPABILITY: &'static str = "people.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = StageInput;
+    type Output = Staged;
+
+    async fn authorize(
+        access: &Access,
+        input: &StageInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        linked(access, input.document, tx).await?;
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: StageInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Staged, Vec<Event>), ActionError> {
+        let (file, _) = linked(access, input.document, tx).await?;
+        let staging = StagingKey::parse(&input.staging_key).map_err(|_| ActionError::Invalid)?;
+        let key = files::stage_uploaded(access, tx, file, &staging).await?;
+        Ok((
+            Staged {
+                object_key: key.as_str().to_owned(),
+            },
+            vec![Event {
+                kind: "document.staged",
+                subject: input.document,
+            }],
+        ))
+    }
+}
+
+/// The scan was clean and the bytes are at their object key: the document becomes readable.
+pub struct Publish;
+
+impl Action for Publish {
+    const NAME: &'static str = "people.document_publish";
+    const CAPABILITY: &'static str = "people.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = DocumentInput;
+    type Output = ();
+
+    async fn authorize(
+        access: &Access,
+        input: &DocumentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        linked(access, input.document, tx).await?;
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: DocumentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let (file, _) = linked(access, input.document, tx).await?;
+        files::publish(access, tx, file).await?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "document.published",
+                subject: input.document,
+            }],
+        ))
+    }
+}
+
+/// The upload did not finish, was refused, or did not scan clean: release the quota and take
+/// the document off the profile. A readable document is never failed here.
+pub struct Abandon;
+
+impl Action for Abandon {
+    const NAME: &'static str = "people.document_abandon";
+    const CAPABILITY: &'static str = "people.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = DocumentInput;
+    type Output = ();
+
+    async fn authorize(
+        access: &Access,
+        input: &DocumentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        linked(access, input.document, tx).await?;
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: DocumentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let (file, _) = linked(access, input.document, tx).await?;
+        files::fail(access, tx, file).await?;
+        sqlx::query!(
+            "UPDATE people_document SET unlinked_at=clock_timestamp(), unlinked_by=$2 WHERE id=$1",
+            input.document,
+            access.actor
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "document.abandoned",
                 subject: input.document,
             }],
         ))

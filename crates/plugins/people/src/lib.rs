@@ -6,6 +6,7 @@ pub mod actions;
 #[cfg(test)]
 mod app_role_tests;
 pub mod queries;
+pub mod screens;
 #[cfg(test)]
 mod testing;
 
