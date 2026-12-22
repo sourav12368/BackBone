@@ -4724,9 +4724,9 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
     // A plain form is redirected back to a page of the same plugin, and only to one.
     for (back, location) in [
         ("board", "/app/reports/board"),
-        ("", "/app/reports/"),
-        ("//evil.example", "/app/reports/"),
-        ("..%2F..%2Fevil", "/app/reports/"),
+        ("", "/app/reports"),
+        ("//evil.example", "/app/reports"),
+        ("..%2F..%2Fevil", "/app/reports"),
     ] {
         let body = format!("task=card-1&to=done&back={back}");
         let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
