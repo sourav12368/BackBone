@@ -31,6 +31,9 @@ const LINKED: &[(&str, Migrate)] = &[
     (backbone_plugin_reports::ID, |p| {
         Box::pin(backbone_plugin_reports::migrate(p))
     }),
+    (backbone_plugin_whatsapp::ID, |p| {
+        Box::pin(backbone_plugin_whatsapp::migrate(p))
+    }),
 ];
 
 /// Core first, then every linked plugin.
@@ -60,6 +63,10 @@ pub fn register_screens() {
         backbone_plugin_reports::ID,
         backbone_plugin_reports::screens::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_whatsapp::ID,
+        backbone_plugin_whatsapp::screens::screen,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_leads::ID,
         backbone_plugin_leads::screens::act,
@@ -82,7 +89,34 @@ pub fn register_screens() {
 pub fn register_calls() -> std::io::Result<()> {
     backbone_plugin_projects::calls::register()
         .map_err(|_| std::io::Error::other("calls.register"))?;
-    backbone_plugin_leads::calls::register().map_err(|_| std::io::Error::other("calls.register"))
+    backbone_plugin_leads::calls::register()
+        .map_err(|_| std::io::Error::other("calls.register"))?;
+    backbone_plugin_whatsapp::calls::register()
+        .map_err(|_| std::io::Error::other("calls.register"))
+}
+
+/// Hand queued WhatsApp messages to the stand-in sender, every few seconds for as long as the
+/// process runs. Nothing leaves the machine until a real sender exists (decision 0046). A
+/// failed pass is reported by code only and tried again on the next tick.
+pub fn start_whatsapp_outbound(pool: PgPool) -> std::io::Result<()> {
+    let key = std::env::var("FIELD_KEY")
+        .map_err(|_| std::io::Error::other("auth.config"))
+        .and_then(|k| {
+            backbone_core::actions::intake::FieldKey::from_hex(&k)
+                .map_err(|_| std::io::Error::other("auth.config"))
+        })?;
+    tokio::spawn(async move {
+        let sender = backbone_plugin_whatsapp::outbound::StandIn::new();
+        loop {
+            match backbone_plugin_whatsapp::outbound::deliver_once(&pool, &key, &sender).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => eprintln!("whatsapp.pass_failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+    Ok(())
 }
 
 /// Open the file stores named by `FILES_DIR` (uploads are off when it is unset) and, every ten
@@ -205,7 +239,7 @@ mod tests {
         assert_eq!(
             seen,
             [
-                "my_work", "projects", "leads", "people", "payroll", "finance", "reports"
+                "my_work", "projects", "leads", "people", "payroll", "finance", "reports", "whatsapp"
             ]
         );
     }
@@ -248,6 +282,7 @@ mod tests {
                 "_sqlx_migrations_people",
                 "_sqlx_migrations_projects",
                 "_sqlx_migrations_reports",
+                "_sqlx_migrations_whatsapp",
             ]
         );
     }
