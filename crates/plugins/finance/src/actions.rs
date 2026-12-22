@@ -8,6 +8,7 @@ pub mod customer;
 pub mod estimate;
 pub mod invoice;
 pub mod send;
+pub mod recurring;
 
 pub(crate) const TEXT_MAX: usize = 200;
 pub(crate) const NOTE_MAX: usize = 2000;
