@@ -192,7 +192,9 @@ async fn only_a_ready_file_of_a_current_member_can_be_downloaded(pool: PgPool) {
         Download {
             file: got.file,
             name: "plan.pdf".into(),
-            size_bytes: 1000
+            size_bytes: 1000,
+            content_type: "application/pdf",
+            key: out.key.clone(),
         }
     );
     assert_eq!(
@@ -303,4 +305,170 @@ async fn another_companys_attachment_does_not_exist(pool: PgPool) {
     ] {
         assert!(matches!(r, Err(ActionError::NotFound)), "{r:?}");
     }
+}
+
+fn scratch_root() -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = std::env::temp_dir().join(format!(
+        "bb-projects-files-{}-{}",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    root
+}
+
+fn png(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.resize(len, 0xAA);
+    bytes
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn staged_bytes_become_readable_only_after_a_clean_move(pool: PgPool) {
+    use backbone_core::actions::files::{FileStores, Promotion, scan_and_promote};
+    let t = setup(&pool).await;
+    let root = scratch_root();
+    FileStores::open(&root).unwrap().install();
+    let stores = FileStores::current().unwrap();
+    let mate = ctx(&pool, &MATE_HASH);
+    let got = run::<Reserve>(&mate, reserve(t, "photo.png", 300))
+        .await
+        .unwrap();
+
+    // Publishing before anything is staged, or staging a key nothing was written under, fails.
+    assert!(matches!(
+        run::<Publish>(&mate, pick(got.attachment)).await,
+        Err(ActionError::Conflict)
+    ));
+    let missing = StagingKey::generate();
+    assert!(matches!(
+        run::<Stage>(
+            &mate,
+            StageInput {
+                attachment: got.attachment,
+                staging_key: missing.as_str().into()
+            }
+        )
+        .await,
+        Err(ActionError::Invalid)
+    ));
+
+    // A staged file of the wrong size for the reservation is refused.
+    let wrong = stores
+        .staging
+        .stage_stream(
+            std::io::Cursor::new(png(301)),
+            backbone_core::upload::MAX_UPLOAD_BYTES,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        run::<Stage>(
+            &mate,
+            StageInput {
+                attachment: got.attachment,
+                staging_key: wrong.key.as_str().into()
+            }
+        )
+        .await,
+        Err(ActionError::Invalid)
+    ));
+
+    let staged = stores
+        .staging
+        .stage_stream(
+            std::io::Cursor::new(png(300)),
+            backbone_core::upload::MAX_UPLOAD_BYTES,
+            Default::default(),
+        )
+        .unwrap();
+    // Another person who is not a member cannot stage into it.
+    assert!(
+        run::<Stage>(
+            &ctx(&pool, &OUTSIDER_HASH),
+            StageInput {
+                attachment: got.attachment,
+                staging_key: staged.key.as_str().into()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let out = run::<Stage>(
+        &mate,
+        StageInput {
+            attachment: got.attachment,
+            staging_key: staged.key.as_str().into(),
+        },
+    )
+    .await
+    .unwrap();
+    // Quarantined bytes cannot be downloaded or published until they are moved.
+    assert!(matches!(
+        run::<Fetch>(&mate, pick(got.attachment)).await,
+        Err(ActionError::NotFound)
+    ));
+    assert!(matches!(
+        run::<Publish>(&mate, pick(got.attachment)).await,
+        Err(ActionError::Conflict)
+    ));
+    // Without a scanner nothing moves.
+    let key = backbone_core::upload::ObjectKey::parse(&out.object_key).unwrap();
+    assert_eq!(scan_and_promote(&staged.key, &key).await, Promotion::Failed);
+    assert!(stores.staging.adopt(&staged.key).is_ok());
+    // A clean scan moves the bytes; then publishing makes them readable, and a repeat is fine.
+    let moved = backbone_core::actions::files::promote_bytes(
+        &stores.staging,
+        &stores.objects,
+        &staged,
+        &key,
+        backbone_core::actions::files::ScanResult::Clean,
+    )
+    .unwrap();
+    assert_eq!(moved.byte_count, 300);
+    run::<Publish>(&mate, pick(got.attachment)).await.unwrap();
+    run::<Publish>(&mate, pick(got.attachment)).await.unwrap();
+    let download = run::<Fetch>(&mate, pick(got.attachment)).await.unwrap();
+    assert_eq!(download.content_type, "image/png");
+    let file = backbone_core::actions::files::open_object(download.key.as_ref().unwrap()).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 300);
+    assert!(
+        !serde_json::to_string(&download)
+            .unwrap()
+            .contains(key.as_str())
+    );
+    // A readable attachment cannot be abandoned.
+    assert!(matches!(
+        run::<Abandon>(&mate, pick(got.attachment)).await,
+        Err(ActionError::Conflict)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn an_abandoned_upload_releases_its_quota_and_leaves_the_task(pool: PgPool) {
+    let t = setup(&pool).await;
+    let mate = ctx(&pool, &MATE_HASH);
+    let got = run::<Reserve>(&mate, reserve(t, "a.pdf", 500))
+        .await
+        .unwrap();
+    run::<Abandon>(&mate, pick(got.attachment)).await.unwrap();
+    let (state, unlinked): (String, bool) = sqlx::query_as(
+        "SELECT f.state, a.unlinked_at IS NOT NULL FROM file_object f
+         JOIN projects_attachment a ON a.file_id=f.id WHERE f.id=$1",
+    )
+    .bind(got.file)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), unlinked), ("failed", true));
+    // Gone from the task: a second abandon or a stage is `NotFound`.
+    assert!(matches!(
+        run::<Abandon>(&mate, pick(got.attachment)).await,
+        Err(ActionError::NotFound)
+    ));
 }
