@@ -249,6 +249,12 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, invoice_id, paid_on, amount_minor, method, reference, created_at) ON finance_payment TO app';
         EXECUTE 'GRANT INSERT (id, created_by, invoice_id, paid_on, amount_minor, method, reference) ON finance_payment TO app';
     END IF;
+    IF to_regclass('public.finance_invoice_email') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_invoice_email FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, invoice_id, to_address, status, attempts, sent_at, error_code, message_id, created_at) ON finance_invoice_email TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, invoice_id, to_address) ON finance_invoice_email TO app';
+        EXECUTE 'GRANT UPDATE (status, attempts, sent_at, error_code, message_id) ON finance_invoice_email TO app';
+    END IF;
 END
 $$;
 

@@ -275,10 +275,13 @@ name = "backbone-plugin-finance"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "krilla",
+ "lettre",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
+ "typst-assets",
  "uuid",
 ]
 

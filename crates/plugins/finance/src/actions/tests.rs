@@ -57,7 +57,7 @@ pub(crate) async fn draft_invoice(pool: &PgPool, hash: &'static [u8; 32], c: Uui
         .unwrap()
 }
 
-async fn counts(pool: &PgPool) -> (i64, i64, i64) {
+pub(crate) async fn counts(pool: &PgPool) -> (i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM finance_customer)+(SELECT count(*) FROM finance_estimate)
                 +(SELECT count(*) FROM finance_invoice),
@@ -265,7 +265,7 @@ async fn reverse_charge_customers_get_no_vat_and_bad_estimates_are_refused(pool:
     assert_eq!(counts(&pool).await, before);
 }
 
-fn issue(id: Uuid, due: &str) -> IssueInput {
+pub(crate) fn issue(id: Uuid, due: &str) -> IssueInput {
     IssueInput {
         id,
         due_on: due.into(),

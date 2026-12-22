@@ -10,7 +10,8 @@ sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
+krilla.workspace = true
+typst-assets.workspace = true
+lettre.workspace = true
 tokio.workspace = true
 
