@@ -115,10 +115,7 @@ async fn a_rule_acts_with_the_creators_current_grant(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        ask(&pool, CO1, MAKER).await,
-        Ok((MAKER, "own".to_string()))
-    );
+    assert_eq!(ask(&pool, CO1, MAKER).await, Ok((MAKER, "own".to_string())));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]

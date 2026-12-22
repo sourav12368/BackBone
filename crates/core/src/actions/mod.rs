@@ -601,6 +601,17 @@ where
     dispatch::<A>(pool, Authority::EventConsumer(lease), input).await
 }
 
+/// Run an action under the narrow [`AuthorityKind::EventWorker`] authority, for the worker's own
+/// scheduled passes. No person and no lease is involved, so the action must take everything it
+/// needs from its input and check it, and may act for a person only through
+/// [`Access::acting_for_rule`].
+pub async fn run_worker<A: Action>(pool: &PgPool, input: A::Input) -> Result<A::Output, ActionError>
+where
+    A::Input: DeserializeOwned,
+{
+    dispatch::<A>(pool, Authority::EventWorker, input).await
+}
+
 /// Run a scheduled action as the person who delegated it. Only the operations named in
 /// [`scheduler::SCHEDULED_ACTIONS`] may run this way, and only with a delegation that is
 /// still live, unchanged and held by an active person who still holds the grant.
