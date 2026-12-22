@@ -57,6 +57,10 @@ pub struct DutyInput {
     /// Where its tasks will go. A duty without one is never scheduled (decision 0036).
     #[serde(default)]
     pub project: Option<Uuid>,
+    /// The person saving says the duty may create its tasks on schedule, as them. Needs a
+    /// project, and that they may edit it. Any later change to what the duty does ends it.
+    #[serde(default)]
+    pub go_ahead: bool,
 }
 
 impl Validate for DutyInput {
@@ -73,7 +77,10 @@ impl Validate for DutyInput {
             &self.starts_on,
             self.ends_on.as_deref(),
         )?;
-        if self.assignee.is_nil() || self.project.is_some_and(|project| project.is_nil()) {
+        if self.assignee.is_nil()
+            || self.project.is_some_and(|project| project.is_nil())
+            || (self.go_ahead && self.project.is_none())
+        {
             return Err(ActionError::Invalid);
         }
         Ok(())
@@ -205,6 +212,32 @@ impl Action for DutySave {
             .execute(&mut **tx)
             .await?;
         }
+        if let (true, Some(project)) = (input.go_ahead, input.project) {
+            // The destination is checked as the person saving, against their live grant,
+            // before anything records that they allowed it.
+            backbone_core::calls::invoke(
+                "my_work",
+                "projects.destination_check",
+                access,
+                tx,
+                serde_json::json!({ "project": project, "person": input.assignee }),
+            )
+            .await?;
+            let revision =
+                sqlx::query_scalar!("SELECT revision FROM my_work_duty WHERE id=$1", id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            backbone_core::actions::scheduler::delegate(
+                access,
+                tx,
+                "my_work",
+                id,
+                revision,
+                project,
+                input.assignee,
+            )
+            .await?;
+        }
         Ok((
             id,
             vec![Event {
@@ -219,4 +252,4 @@ pub mod consume;
 pub mod reconcile;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
