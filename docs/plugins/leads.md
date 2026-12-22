@@ -10,6 +10,7 @@ Pipelines with client-named stages, leads, sources, round-robin assignment, dupl
 - Duplicates by normalised email or phone are flagged, never blocked or merged automatically.
 - Intake (web form, Meta lead ads) arrives through signed sources (decision 0043). The lead is fetched from Meta by id; nothing in a webhook body is filed.
 - Other plugins reach Leads only through registered calls (decision 0041): `leads.lead_find_by_phone` for `whatsapp`.
+- `/app/leads` shows Radar (overdue and cold leads, read-only).
 - My Work shows the owner's due follow-ups (`leads::followups::due`).
 
 ## Not built yet
@@ -18,4 +19,4 @@ Pipelines with client-named stages, leads, sources, round-robin assignment, dupl
 - Rate limits on the public intake endpoint (M10), clean-up of old `intake_delivery` rows.
 - Retention: leads are not yet a category in the closed retention set (decision 0026), so nothing deletes old leads on a timer; erasure on request is built (`leads.lead_erase`, export with `leads::erase::export`).
 - The person-level privacy export and erase (`gdpr`) cover staff, not leads; a lead's request goes through the lead actions above.
-- Leads screens.
+- Leads screens beyond Radar (pipeline board, lead detail, forms).
