@@ -29,6 +29,31 @@ pub enum Block {
         rows: Vec<Vec<Cell>>,
         empty: &'static str,
     },
+    /// Columns of cards. Moving a card posts `task`-style fields to the plugin action named
+    /// `action` (`POST /app/{id}/do/{action}`), with the card's id in `id_field` and the
+    /// column key in `column_field`. It works as plain forms and gains drag and drop with a
+    /// small script; the server decides every move.
+    Board {
+        action: &'static str,
+        id_field: &'static str,
+        column_field: &'static str,
+        columns: Vec<BoardColumn>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardColumn {
+    /// The value posted as the new column, such as `doing`.
+    pub key: &'static str,
+    /// The column heading, as a label key.
+    pub label: &'static str,
+    pub cards: Vec<BoardCard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardCard {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +67,30 @@ pub type ScreenFuture<'a> = Pin<Box<dyn Future<Output = Result<Screen, ActionErr
 
 /// Builds a plugin's screen for one sub-path (empty for its home) as the signed-in caller.
 pub type ScreenFn = for<'a> fn(&'a Ctx<'a>, &'a str) -> ScreenFuture<'a>;
+
+/// What a plugin does for one posted screen action: the action name and the form fields in
+/// order. It runs the plugin's own action as the signed-in caller and returns the new column
+/// key, or the error the action gave. Unknown names are `NotFound`.
+pub type ScreenActionFn =
+    for<'a> fn(&'a Ctx<'a>, &'a str, &'a [(String, String)]) -> ScreenActionFuture<'a>;
+
+pub type ScreenActionFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<String, ActionError>> + Send + 'a>>;
+
+static SCREEN_ACTIONS: LazyLock<RwLock<HashMap<&'static str, ScreenActionFn>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Called once at start-up, like [`register`]. The web layer only forwards posted forms to it
+/// after checking the origin, the session and that the plugin is switched on.
+pub fn register_actions(plugin: &'static str, act: ScreenActionFn) {
+    if let Ok(mut all) = SCREEN_ACTIONS.write() {
+        all.insert(plugin, act);
+    }
+}
+
+pub fn lookup_actions(plugin: &str) -> Option<ScreenActionFn> {
+    SCREEN_ACTIONS.read().ok()?.get(plugin).copied()
+}
 
 static SCREENS: LazyLock<RwLock<HashMap<&'static str, ScreenFn>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
