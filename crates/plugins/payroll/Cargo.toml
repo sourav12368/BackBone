@@ -7,6 +7,12 @@ publish.workspace = true
 [dependencies]
 backbone-core.workspace = true
 sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+krilla.workspace = true
+typst-assets.workspace = true
 
 [dev-dependencies]
+backbone-core = { workspace = true, features = ["test-support"] }
 tokio.workspace = true

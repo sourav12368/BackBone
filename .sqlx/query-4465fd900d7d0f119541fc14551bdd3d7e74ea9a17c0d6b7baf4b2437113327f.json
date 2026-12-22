@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE payroll_run SET status='approved', approved_by=$2, approved_at=now(), updated_at=now()\n             WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4465fd900d7d0f119541fc14551bdd3d7e74ea9a17c0d6b7baf4b2437113327f"
+}
