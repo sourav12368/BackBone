@@ -1,6 +1,6 @@
 # 0041: Cross-plugin calls through a core registry
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-22
 - Decided by: Owner
 
