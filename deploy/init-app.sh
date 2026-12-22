@@ -212,6 +212,64 @@ BEGIN
         EXECUTE 'GRANT INSERT (id, created_by, task_id, file_id, name) ON projects_attachment TO app';
         EXECUTE 'GRANT UPDATE (unlinked_at, unlinked_by) ON projects_attachment TO app';
     END IF;
+    IF to_regclass('public.finance_customer') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_customer FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, name, email, address, country, vat_number, reverse_charge, created_at, updated_at) ON finance_customer TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, name, email, address, country, vat_number, reverse_charge) ON finance_customer TO app';
+        EXECUTE 'GRANT UPDATE (name, email, address, country, vat_number, reverse_charge, updated_at) ON finance_customer TO app';
+    END IF;
+    IF to_regclass('public.finance_estimate') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_estimate FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, customer_id, currency, reverse_charge, status, valid_until, note, net_minor, vat_minor, gross_minor, created_at, updated_at) ON finance_estimate TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, customer_id, currency, reverse_charge, valid_until, note, net_minor, vat_minor, gross_minor) ON finance_estimate TO app';
+        EXECUTE 'GRANT UPDATE (customer_id, currency, reverse_charge, status, valid_until, note, net_minor, vat_minor, gross_minor, updated_at) ON finance_estimate TO app';
+        EXECUTE 'REVOKE ALL ON finance_estimate_line FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, estimate_id, position, description, quantity_milli, unit_price_minor, vat_bp, net_minor, vat_minor, created_at) ON finance_estimate_line TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, estimate_id, position, description, quantity_milli, unit_price_minor, vat_bp, net_minor, vat_minor) ON finance_estimate_line TO app';
+        EXECUTE 'GRANT DELETE ON finance_estimate_line TO app';
+    END IF;
+    IF to_regclass('public.finance_invoice') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_invoice FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, customer_id, kind, status, estimate_id, credits_invoice_id, recurring_id, period_on, number, currency, reverse_charge, issued_on, due_on, note, bill_to, net_minor, vat_minor, gross_minor, created_at, updated_at) ON finance_invoice TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, customer_id, kind, estimate_id, credits_invoice_id, recurring_id, period_on, currency, reverse_charge, due_on, note, net_minor, vat_minor, gross_minor) ON finance_invoice TO app';
+        EXECUTE 'GRANT UPDATE (status, number, issued_on, due_on, note, bill_to, net_minor, vat_minor, gross_minor, updated_at) ON finance_invoice TO app';
+        EXECUTE 'REVOKE ALL ON finance_invoice_line FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, invoice_id, position, description, quantity_milli, unit_price_minor, vat_bp, net_minor, vat_minor, created_at) ON finance_invoice_line TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, invoice_id, position, description, quantity_milli, unit_price_minor, vat_bp, net_minor, vat_minor) ON finance_invoice_line TO app';
+        EXECUTE 'GRANT DELETE ON finance_invoice_line TO app';
+    END IF;
+    IF to_regclass('public.finance_recurring') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_recurring FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, owner_id, customer_id, currency, frequency, next_run_on, anchor_day, ends_on, active, due_in_days, note, created_at, updated_at) ON finance_recurring TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, owner_id, customer_id, currency, frequency, next_run_on, anchor_day, ends_on, active, due_in_days, note) ON finance_recurring TO app';
+        EXECUTE 'GRANT UPDATE (customer_id, currency, frequency, next_run_on, anchor_day, ends_on, active, due_in_days, note, updated_at) ON finance_recurring TO app';
+        EXECUTE 'REVOKE ALL ON finance_recurring_line FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, recurring_id, position, description, quantity_milli, unit_price_minor, vat_bp, created_at) ON finance_recurring_line TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, recurring_id, position, description, quantity_milli, unit_price_minor, vat_bp) ON finance_recurring_line TO app';
+        EXECUTE 'GRANT DELETE ON finance_recurring_line TO app';
+    END IF;
+    IF to_regclass('public.finance_number_counter') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_number_counter FROM app';
+        EXECUTE 'GRANT SELECT (company_id, kind, next_value) ON finance_number_counter TO app';
+        EXECUTE 'GRANT INSERT (company_id, kind) ON finance_number_counter TO app';
+        EXECUTE 'GRANT UPDATE (next_value) ON finance_number_counter TO app';
+    END IF;
+    IF to_regclass('public.finance_payment') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_payment FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, invoice_id, paid_on, amount_minor, method, reference, created_at) ON finance_payment TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, invoice_id, paid_on, amount_minor, method, reference) ON finance_payment TO app';
+    END IF;
+    IF to_regclass('public.finance_invoice_email') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_invoice_email FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, invoice_id, to_address, status, attempts, sent_at, error_code, message_id, created_at) ON finance_invoice_email TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, invoice_id, to_address) ON finance_invoice_email TO app';
+        EXECUTE 'GRANT UPDATE (status, attempts, sent_at, error_code, message_id) ON finance_invoice_email TO app';
+    END IF;
+    IF to_regclass('public.finance_invoice_overdue') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_invoice_overdue FROM app';
+        EXECUTE 'GRANT SELECT (invoice_id, noted_at, created_by) ON finance_invoice_overdue TO app';
+        EXECUTE 'GRANT INSERT (invoice_id, created_by) ON finance_invoice_overdue TO app';
+    END IF;
 END
 $$;
 

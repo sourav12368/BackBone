@@ -1,0 +1,311 @@
+//! Reads. Every query resolves the caller's scope first and filters in SQL.
+//! Status and balance are worked out here from the invoice and its payments, never stored.
+use crate::pdf::{Brand, DocLine, InvoiceDoc, render_invoice};
+use crate::totals::Currency;
+use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
+use backbone_core::brand::Kit;
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+type PdfRow = (
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    bool,
+    Option<String>,
+    String,
+    i64,
+    i64,
+    i64,
+);
+
+/// An issued invoice of one company, with the person who owns it. Drafts are refused: a
+/// draft has no number and no frozen customer details, so it is not a document yet.
+pub(crate) async fn load_doc(
+    tx: &mut Tx<'_>,
+    company: Uuid,
+    id: Uuid,
+) -> Result<(Uuid, InvoiceDoc), ActionError> {
+    let row: PdfRow = sqlx::query_as(
+        "SELECT owner_id, status, kind, number, issued_on::text, due_on::text, currency,
+                reverse_charge, bill_to, note, net_minor, vat_minor, gross_minor
+         FROM finance_invoice WHERE id=$1 AND company_id=$2",
+    )
+    .bind(id)
+    .bind(company)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    let (owner, status, kind, number, issued_on, due_on, cur, reverse_charge, bill_to, note) = (
+        row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+    );
+    let (Some(number), Some(issued_on), Some(due_on), Some(bill_to)) =
+        (number, issued_on, due_on, bill_to)
+    else {
+        return Err(ActionError::Conflict);
+    };
+    if status != "issued" {
+        return Err(ActionError::Conflict);
+    }
+    let lines: Vec<(String, i64, i64, i32, i64)> = sqlx::query_as(
+        "SELECT description, quantity_milli, unit_price_minor, vat_bp, net_minor
+         FROM finance_invoice_line WHERE invoice_id=$1 ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok((
+        owner,
+        InvoiceDoc {
+            credit: kind == "credit",
+            number,
+            issued_on,
+            due_on,
+            currency: Currency::parse(&cur).ok_or(ActionError::Storage)?,
+            reverse_charge,
+            bill_to,
+            note,
+            lines: lines
+                .into_iter()
+                .map(|l| DocLine {
+                    description: l.0,
+                    quantity_milli: l.1,
+                    unit_price_minor: l.2,
+                    vat_bp: l.3,
+                    net_minor: l.4,
+                })
+                .collect(),
+            net_minor: row.10,
+            vat_minor: row.11,
+            gross_minor: row.12,
+        },
+    ))
+}
+
+/// The company's display name and accent colour on top of the brand kit.
+pub(crate) async fn brand_for(
+    tx: &mut Tx<'_>,
+    company: Uuid,
+    kit: &Kit,
+) -> Result<Brand, ActionError> {
+    let (name, accent): (String, Option<String>) = sqlx::query_as(
+        "SELECT COALESCE(bo.display_name, c.name), bo.accent_colour
+         FROM company c LEFT JOIN brand_override bo ON bo.company_id = c.id WHERE c.id=$1",
+    )
+    .bind(company)
+    .fetch_one(&mut **tx)
+    .await?;
+    let palette = kit
+        .print_palette(accent.as_deref())
+        .or_else(|_| kit.print_palette(None))
+        .map_err(|_| ActionError::Storage)?;
+    let name = if name.trim().is_empty() {
+        kit.effective_name(None).to_owned()
+    } else {
+        name
+    };
+    Ok(Brand { name, palette })
+}
+
+/// Render in a blocking task so a large document never stalls the async runtime.
+pub(crate) async fn render(doc: InvoiceDoc, brand: Brand) -> Result<Vec<u8>, ActionError> {
+    tokio::task::spawn_blocking(move || render_invoice(&doc, &brand))
+        .await
+        .map_err(|_| ActionError::Storage)?
+}
+
+/// The PDF of an issued invoice or credit note. The caller needs `finance.view`, and the
+/// invoice must belong to their company and to someone their scope covers. A draft gives
+/// `Conflict`; another company's invoice is not found.
+pub async fn invoice_pdf(
+    ctx: &Ctx<'_>,
+    invoice_id: Uuid,
+    kit: &Kit,
+) -> Result<Vec<u8>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let company = access.company_id(&mut tx).await?;
+    let (owner, doc) = load_doc(&mut tx, company, invoice_id).await?;
+    if !access.covers(owner, &mut tx).await? {
+        return Err(ActionError::Denied);
+    }
+    let brand = brand_for(&mut tx, company, kit).await?;
+    tx.commit().await?;
+    render(doc, brand).await
+}
+
+/// The company that owns an invoice, for the delivery job, which has no session.
+pub(crate) async fn invoice_company(pool: &PgPool, invoice: Uuid) -> Result<Uuid, ActionError> {
+    sqlx::query_scalar("SELECT company_id FROM finance_invoice WHERE id=$1")
+        .bind(invoice)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(ActionError::NotFound)
+}
+
+const LIMIT: i64 = 200;
+
+/// Money still owing: the total less every payment recorded.
+const BALANCE: &str = "(i.gross_minor - COALESCE((SELECT sum(p.amount_minor) FROM finance_payment p
+    WHERE p.invoice_id = i.id), 0))::bigint";
+const PAID: &str = "COALESCE((SELECT sum(p.amount_minor) FROM finance_payment p
+    WHERE p.invoice_id = i.id), 0)::bigint";
+const CREDITED: &str = "EXISTS (SELECT 1 FROM finance_invoice k WHERE k.credits_invoice_id = i.id)";
+
+/// An issued invoice with money owing, not credited, due before today in the company's
+/// timezone (due today is not overdue). Needs `i` and `c` (company) in the query.
+pub(crate) const OVERDUE_SQL: &str = "(i.kind = 'invoice' AND i.status = 'issued'
+    AND i.due_on < (now() AT TIME ZONE c.timezone)::date
+    AND NOT EXISTS (SELECT 1 FROM finance_invoice k WHERE k.credits_invoice_id = i.id)
+    AND i.gross_minor > COALESCE((SELECT sum(p.amount_minor) FROM finance_payment p
+        WHERE p.invoice_id = i.id), 0))";
+
+/// Own, team or whole company by the invoice's owner. `$1` is the actor, `$2` the scope name.
+pub(crate) const SCOPE_SQL: &str = "($2 = 'all' OR i.owner_id = $1
+    OR ($2 = 'team' AND EXISTS (
+        SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+        WHERE a.person_id = $1 AND b.person_id = i.owner_id)))";
+
+pub(crate) fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Own => "own",
+        Scope::Team => "team",
+        Scope::All => "all",
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Draft,
+    Unpaid,
+    Overdue,
+    Paid,
+    Credited,
+    /// A credit record itself.
+    Credit,
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Status::Draft => "draft",
+            Status::Unpaid => "unpaid",
+            Status::Overdue => "overdue",
+            Status::Paid => "paid",
+            Status::Credited => "credited",
+            Status::Credit => "credit",
+        }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceFilter {
+    pub status: Option<Status>,
+    pub customer: Option<Uuid>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceRow {
+    pub id: Uuid,
+    pub number: Option<String>,
+    pub customer: Uuid,
+    pub currency: String,
+    pub gross_minor: i64,
+    pub paid_minor: i64,
+    pub balance_minor: i64,
+    pub status: String,
+    /// `YYYY-MM-DD`
+    pub issued_on: Option<String>,
+    /// `YYYY-MM-DD`
+    pub due_on: Option<String>,
+}
+
+/// Invoices and credit records the caller may see, newest first, at most 200.
+///
+/// `own` sees invoices they own, `team` adds those owned by someone who shares a team
+/// with them, `all` sees the whole company. Another company's invoices never appear.
+pub async fn list_invoices(
+    ctx: &Ctx<'_>,
+    filter: InvoiceFilter,
+) -> Result<Vec<InvoiceRow>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let rows = fetch(&access, &mut tx, filter.status, filter.customer, None).await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
+/// One invoice with what has been paid and what is still owing. An invoice the caller
+/// may not see, or that is in another company, is `NotFound`.
+pub async fn get_balance(ctx: &Ctx<'_>, invoice: Uuid) -> Result<InvoiceRow, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let rows = fetch(&access, &mut tx, None, None, Some(invoice)).await?;
+    tx.commit().await?;
+    rows.into_iter().next().ok_or(ActionError::NotFound)
+}
+
+async fn fetch(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    status: Option<Status>,
+    customer: Option<Uuid>,
+    invoice: Option<Uuid>,
+) -> Result<Vec<InvoiceRow>, ActionError> {
+    let sql = format!(
+        "SELECT * FROM (
+           SELECT i.id, i.number, i.customer_id, i.currency, i.gross_minor,
+                  CASE WHEN i.kind = 'credit' THEN 0 ELSE {PAID} END AS paid_minor,
+                  CASE WHEN i.kind = 'credit' THEN 0 ELSE {BALANCE} END AS balance_minor,
+                  CASE WHEN i.kind = 'credit' THEN 'credit'
+                       WHEN i.status = 'draft' THEN 'draft'
+                       WHEN {CREDITED} THEN 'credited'
+                       WHEN {BALANCE} <= 0 THEN 'paid'
+                       WHEN {OVERDUE_SQL} THEN 'overdue'
+                       ELSE 'unpaid' END AS status,
+                  i.issued_on::text AS issued_on, i.due_on::text AS due_on, i.created_at
+           FROM finance_invoice i
+           JOIN person me ON me.id = $1
+           JOIN company c ON c.id = me.company_id
+           WHERE i.company_id = c.id AND {SCOPE_SQL}
+             AND ($3::uuid IS NULL OR i.customer_id = $3)
+             AND ($4::uuid IS NULL OR i.id = $4)
+         ) v
+         WHERE ($5::text IS NULL OR v.status = $5)
+         ORDER BY v.created_at DESC, v.id DESC
+         LIMIT $6"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(access.actor)
+        .bind(scope_name(access.scope))
+        .bind(customer)
+        .bind(invoice)
+        .bind(status.map(Status::name))
+        .bind(LIMIT)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(InvoiceRow {
+                id: r.try_get("id")?,
+                number: r.try_get("number")?,
+                customer: r.try_get("customer_id")?,
+                currency: r.try_get("currency")?,
+                gross_minor: r.try_get("gross_minor")?,
+                paid_minor: r.try_get("paid_minor")?,
+                balance_minor: r.try_get("balance_minor")?,
+                status: r.try_get("status")?,
+                issued_on: r.try_get("issued_on")?,
+                due_on: r.try_get("due_on")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(Into::into)
+}

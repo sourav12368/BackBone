@@ -149,9 +149,17 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `finance.estimate_save` | `finance.edit` | Create or edit estimate | — |
-| `finance.invoice_issue` | `finance.edit` | Numbered invoice, tax lines, PDF | `invoice.issued` |
-| `finance.payment_record` | `finance.edit` | Payment against invoice | `payment.received` |
+| `finance.customer_save` | `finance.edit` | Add or edit a customer (scoped to its owner) | `customer.saved` |
+| `finance.estimate_save` | `finance.edit` | Create or replace a draft estimate; VAT per line | `estimate.saved` |
+| `finance.estimate_convert` | `finance.edit` | Turn an estimate into a draft invoice, once | `estimate.converted` |
+| `finance.invoice_save` | `finance.edit` | Edit a draft invoice; an issued one is refused | `invoice.saved` |
+| `finance.invoice_issue` | `finance.edit` | Give a draft the next company number and make it final | `invoice.issued` |
+| `finance.invoice_credit` | `finance.edit` | Reverse an issued invoice with a numbered credit record, once | `invoice.credited` |
+| `finance.invoice_send` | `finance.edit` | Queue an issued invoice (PDF attached) for email | `invoice.sent` |
+| `finance.payment_record` | `finance.edit` | Payment against an issued invoice; never more than is owing | `payment.received` |
+| `finance.overdue_mark` | `finance.edit` | Announce each newly overdue invoice once | `invoice.overdue` |
+| `finance.recurring_save` | `finance.edit` | Create or replace a recurring template | `recurring.saved` |
+| `finance.recurring_run` | `finance.edit` | Generate the draft invoices that are due, once per period | `invoice.generated` |
 
 ## automation
 
