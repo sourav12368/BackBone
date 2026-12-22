@@ -9,6 +9,7 @@ use uuid::Uuid;
 pub mod employee;
 pub mod attendance;
 pub mod settings;
+pub mod leave;
 
 /// The caller's company. Scope `all` means everyone in this company, never another one.
 pub(crate) async fn actor_company(actor: Uuid, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
