@@ -1893,7 +1893,7 @@ async fn crash_after_effect_duplicate_receipt_two_consumers_and_consumer_authori
             company_id: company,
             subscribers: None,
             limit: Some(2),
-            lease_ttl_ms: Some(25),
+            lease_ttl_ms: Some(1500),
         },
     )
     .await
@@ -2068,7 +2068,7 @@ async fn crash_after_effect_duplicate_receipt_two_consumers_and_consumer_authori
     .unwrap();
 
     // Wait for `core_obs` lease to expire (simulating worker crash before ack).
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
 
     // Stale lease is refused by `run_consumer`.
     assert_eq!(
