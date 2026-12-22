@@ -8,6 +8,7 @@ pub mod breach;
 mod breach_pdf;
 pub mod consent;
 mod deactivate;
+pub mod deliveries;
 pub mod dpia;
 pub mod erase;
 pub mod events;
@@ -68,6 +69,10 @@ pub enum AuthorityKind {
     SelfSession,
     /// The password-reset system actor.
     ResetSystem,
+    /// Narrow authority for background event fan-out and delivery leasing.
+    EventWorker,
+    /// Narrow authority for a registered event consumer holding an active delivery lease.
+    EventConsumer,
     /// A person proved by a reset code and a fresh authenticator code.
     ResetVerified,
     /// First-run install for an empty company.
@@ -96,9 +101,23 @@ pub enum Scope {
     All,
 }
 
+/// Maximum number of staff IDs checked in a single [`Access::managed_staff`] call.
+pub const MAX_MANAGED_STAFF_IDS: usize = 200;
+
+/// Current company-local calendar date and configured ISO week start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompanyDates {
+    /// Current calendar date (`YYYY-MM-DD`) in the company's timezone.
+    pub today: String,
+    /// Configured ISO week start (`1` = Monday .. `7` = Sunday).
+    pub week_start: u8,
+}
+
 pub struct Access {
     pub actor: Uuid,
     pub scope: Scope,
+    session_id: Option<Uuid>,
+    consumer: Option<deliveries::ConsumerLease>,
 }
 
 pub struct Event {
@@ -146,6 +165,9 @@ pub trait Action {
             ))
         }
     }
+    fn audit_subject(_access: &Access, _input: &Self::Input) -> Option<Uuid> {
+        None
+    }
 }
 
 async fn lock(exclusive: bool, tx: &mut Tx<'_>) -> Result<(), ActionError> {
@@ -165,12 +187,7 @@ async fn lock(exclusive: bool, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     Ok(())
 }
 
-async fn access(
-    plugin: &str,
-    capability: &str,
-    ctx: &Ctx<'_>,
-    tx: &mut Tx<'_>,
-) -> Result<Access, ActionError> {
+async fn require_plugin_enabled(plugin: &str, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     if plugin != "core"
         && !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = $1", plugin)
             .fetch_optional(&mut **tx)
@@ -179,10 +196,29 @@ async fn access(
     {
         return Err(ActionError::PluginDisabled);
     }
+    Ok(())
+}
+
+fn parse_scope(scope: &str) -> Result<Scope, ActionError> {
+    match scope {
+        "all" => Ok(Scope::All),
+        "team" => Ok(Scope::Team),
+        "own" => Ok(Scope::Own),
+        _ => Err(ActionError::Denied),
+    }
+}
+
+async fn access(
+    plugin: &str,
+    capability: &str,
+    ctx: &Ctx<'_>,
+    tx: &mut Tx<'_>,
+) -> Result<Access, ActionError> {
+    require_plugin_enabled(plugin, tx).await?;
 
     let row = sqlx::query!(
         r#"
-        SELECT p.id,
+        SELECT p.id, s.id AS session_id,
             CASE WHEN EXISTS (
                 SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id
                 WHERE pr.person_id=p.id AND r.superadmin
@@ -206,21 +242,29 @@ async fn access(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(ActionError::Denied)?;
-    let scope = match row.scope.as_str() {
-        "all" => Scope::All,
-        "team" => Scope::Team,
-        "own" => Scope::Own,
-        _ => return Err(ActionError::Denied),
-    };
+    let scope = parse_scope(row.scope.as_str())?;
     Ok(Access {
         actor: row.id,
         scope,
+        session_id: Some(row.session_id),
+        consumer: None,
     })
 }
 
 impl Access {
-    /// Derive the caller's company from their active, non-erased person record.
+    /// Active delivery lease when dispatched under [`AuthorityKind::EventConsumer`].
+    pub fn consumer(&self) -> Option<&deliveries::ConsumerLease> {
+        self.consumer.as_ref()
+    }
+
+    /// Derive the caller's company from their active, non-erased person record,
+    /// or from the verified delivery lease for [`AuthorityKind::EventConsumer`].
     pub async fn company_id(&self, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+        if let Some(consumer) = &self.consumer
+            && self.actor == deliveries::EVENT_WORKER
+        {
+            return Ok(consumer.company_id());
+        }
         sqlx::query_scalar!(
             "SELECT company_id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
             self.actor
@@ -228,6 +272,175 @@ impl Access {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::Denied)
+    }
+
+    /// Resolve the current company-local calendar date and ISO week start inside
+    /// the caller's transaction, deriving the company from the verified authority.
+    pub async fn company_dates(&self, tx: &mut Tx<'_>) -> Result<CompanyDates, ActionError> {
+        let company_id = self.company_id(tx).await?;
+        let row = sqlx::query!(
+            r#"
+            SELECT to_char((now() AT TIME ZONE timezone)::date, 'YYYY-MM-DD') AS "today!",
+                   week_start
+            FROM company
+            WHERE id = $1
+            "#,
+            company_id
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        if crate::dates::parse(&row.today).is_none() {
+            return Err(ActionError::Invalid);
+        }
+        let week_start = u8::try_from(row.week_start)
+            .ok()
+            .filter(|&w| (1..=7).contains(&w))
+            .ok_or(ActionError::Invalid)?;
+        Ok(CompanyDates {
+            today: row.today,
+            week_start,
+        })
+    }
+
+    /// Resolve which of the supplied staff IDs are active, non-erased members of
+    /// active teams actually managed by the authenticated actor in the same
+    /// company.
+    ///
+    /// Enforces live `my_work` plugin state and `my_work.team` authorization
+    /// (`team` or `all` scope) inside the caller's transaction, with no
+    /// shared-team fallback, no `all`-scope bypass, no self-inclusion, and no
+    /// client-supplied manager ID. Returns deduplicated verified IDs only.
+    pub async fn managed_staff(
+        &self,
+        staff_ids: &[Uuid],
+        tx: &mut Tx<'_>,
+    ) -> Result<Vec<Uuid>, ActionError> {
+        if staff_ids.len() > MAX_MANAGED_STAFF_IDS || staff_ids.iter().any(Uuid::is_nil) {
+            return Err(ActionError::Invalid);
+        }
+        if self.consumer.is_some() || self.actor.is_nil() {
+            return Err(ActionError::Denied);
+        }
+        if !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = 'my_work'")
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or(false)
+        {
+            return Err(ActionError::PluginDisabled);
+        }
+        if self.scope == Scope::Own {
+            return Err(ActionError::Denied);
+        }
+        let auth = sqlx::query!(
+            r#"
+            SELECT p.company_id,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                    WHERE pr.person_id = p.id AND r.superadmin
+                ) THEN 'all'
+                WHEN EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = p.id AND c.scope = 'off'
+                      AND (c.capability = 'my_work.team' OR c.capability = 'my_work.view')
+                ) THEN 'off'
+                ELSE COALESCE((
+                    SELECT c.scope FROM person_capability c
+                    WHERE c.person_id = p.id AND c.capability = 'my_work.team'
+                    ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END
+                    LIMIT 1
+                ), 'off') END AS "scope!"
+            FROM person p
+            WHERE p.id = $1
+              AND p.status = 'active'
+              AND p.anonymized_at IS NULL
+            "#,
+            self.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        if !matches!(auth.scope.as_str(), "team" | "all") {
+            return Err(ActionError::Denied);
+        }
+        if staff_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar!(
+            r#"
+            SELECT DISTINCT p.id
+            FROM team t
+            JOIN team_member tm ON tm.team_id = t.id
+            JOIN person p ON p.id = tm.person_id
+            WHERE NOT t.archived
+              AND t.manager_id = $1
+              AND p.id = ANY($2::uuid[])
+              AND p.id <> $1
+              AND p.company_id = $3
+              AND p.status = 'active'
+              AND p.anonymized_at IS NULL
+            ORDER BY p.id ASC
+            "#,
+            self.actor,
+            staff_ids,
+            auth.company_id
+        )
+        .fetch_all(&mut **tx)
+        .await?)
+    }
+
+    /// Verify inside the caller's transaction that an already session-authorised
+    /// [`Access`] holds live `projects.view` (`All` scope) for that exact initiating
+    /// session and actor, with the `projects` plugin enabled and an active, non-erased
+    /// company binding.
+    ///
+    /// Returns the verified company ID without mutating or escalating [`Access`].
+    pub async fn verify_projects_view_all(&self, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
+        let Some(session_id) = self.session_id.filter(|id| !id.is_nil()) else {
+            return Err(ActionError::Denied);
+        };
+        if self.consumer.is_some() || self.actor.is_nil() {
+            return Err(ActionError::Denied);
+        }
+        require_plugin_enabled("projects", tx).await?;
+        let row = sqlx::query!(
+            r#"
+            SELECT p.company_id,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                    WHERE pr.person_id = p.id AND r.superadmin
+                ) THEN 'all'
+                WHEN EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = p.id
+                      AND c.scope = 'off'
+                      AND c.capability = 'projects.view'
+                ) THEN 'off'
+                ELSE COALESCE((
+                    SELECT c.scope FROM person_capability c
+                    WHERE c.person_id = p.id AND c.capability = 'projects.view'
+                    ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END
+                    LIMIT 1
+                ), 'off') END AS "scope!"
+            FROM session s
+            JOIN person p ON p.id = s.person_id
+            JOIN company co ON co.id = p.company_id
+            WHERE s.id = $1
+              AND p.id = $2
+              AND s.expires_at > clock_timestamp()
+              AND p.status = 'active'
+              AND p.anonymized_at IS NULL
+            "#,
+            session_id,
+            self.actor
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        if parse_scope(row.scope.as_str())? != Scope::All {
+            return Err(ActionError::Denied);
+        }
+        Ok(row.company_id)
     }
 
     pub async fn covers(&self, owner: Uuid, tx: &mut Tx<'_>) -> Result<bool, ActionError> {
@@ -281,9 +494,24 @@ where
     dispatch::<A>(ctx.pool, Authority::Session(ctx), input).await
 }
 
+/// Run a consumer action under the narrow [`AuthorityKind::EventConsumer`] authority
+/// bound to an active delivery lease.
+pub async fn run_consumer<A: Action>(
+    pool: &PgPool,
+    lease: &deliveries::ConsumerLease,
+    input: A::Input,
+) -> Result<A::Output, ActionError>
+where
+    A::Input: DeserializeOwned,
+{
+    dispatch::<A>(pool, Authority::EventConsumer(lease), input).await
+}
+
 #[derive(Clone, Copy)]
 enum Authority<'a> {
     ResetSystem,
+    EventWorker,
+    EventConsumer(&'a deliveries::ConsumerLease),
     ResetVerified(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
@@ -299,19 +527,43 @@ async fn dispatch<A: Action>(
     let mut tx = pool.begin().await?;
     input.validate()?;
     lock(A::CHANGES_ACCESS, &mut tx).await?;
-    let system = matches!(authority, Authority::ResetSystem);
+    let system = matches!(
+        authority,
+        Authority::ResetSystem | Authority::EventWorker | Authority::EventConsumer(_)
+    );
     let mut actor = match (authority, A::AUTHORITY) {
         (Authority::ResetSystem, AuthorityKind::ResetSystem) => Access {
             actor: reset::SYSTEM,
             scope: Scope::Own,
+            session_id: None,
+            consumer: None,
         },
+        (Authority::EventWorker, AuthorityKind::EventWorker) => Access {
+            actor: deliveries::EVENT_WORKER,
+            scope: Scope::Own,
+            session_id: None,
+            consumer: None,
+        },
+        (Authority::EventConsumer(lease), AuthorityKind::EventConsumer) => {
+            deliveries::authorize_consumer_dispatch(A::NAME, lease, &mut tx).await?;
+            Access {
+                actor: deliveries::EVENT_WORKER,
+                scope: Scope::Own,
+                session_id: None,
+                consumer: Some(lease.clone()),
+            }
+        }
         (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
             scope: Scope::Own,
+            session_id: None,
+            consumer: None,
         },
         (Authority::Session(ctx), AuthorityKind::SelfSession) => Access {
             actor: self_actor(ctx, &mut tx).await?,
             scope: Scope::Own,
+            session_id: None,
+            consumer: None,
         },
         (Authority::Session(ctx), AuthorityKind::Session) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
@@ -320,10 +572,14 @@ async fn dispatch<A: Action>(
         (Authority::Install(actor), AuthorityKind::Install) => Access {
             actor,
             scope: Scope::All,
+            session_id: None,
+            consumer: None,
         },
         (Authority::Credentials(actor), AuthorityKind::Credentials) => Access {
             actor,
             scope: Scope::Own,
+            session_id: None,
+            consumer: None,
         },
         (Authority::Revoke(hash), AuthorityKind::Revoke) => {
             let actor = sqlx::query_scalar!("SELECT person_id FROM session WHERE token_hash=$1 AND expires_at > clock_timestamp() FOR UPDATE", &hash[..])
@@ -331,6 +587,8 @@ async fn dispatch<A: Action>(
             Access {
                 actor,
                 scope: Scope::Own,
+                session_id: None,
+                consumer: None,
             }
         }
         _ => return Err(ActionError::Denied),
@@ -340,8 +598,13 @@ async fn dispatch<A: Action>(
         return Err(ActionError::Denied);
     }
     actor.scope = requested;
+    let planned_subject = A::audit_subject(&actor, &input);
     let (output, events) = A::execute_events(&actor, input, &mut tx).await?;
-    let subject = events.first().map_or(actor.actor, |e| e.subject);
+    let subject = events
+        .first()
+        .map(|e| e.subject)
+        .or(planned_subject)
+        .unwrap_or(actor.actor);
     let mut actor_company_id = None;
     for event in events {
         if event.subject.is_nil() {

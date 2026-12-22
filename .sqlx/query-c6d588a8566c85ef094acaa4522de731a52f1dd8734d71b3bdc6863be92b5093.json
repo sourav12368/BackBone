@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE projects_task SET status=$1, updated_at=now() WHERE id=$2 AND status<>$1 RETURNING id",
+  "query": "SELECT id FROM company ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -9,21 +9,18 @@
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "projects_task",
+            "table": "company",
             "name": "id"
           }
         }
       }
     ],
     "parameters": {
-      "Left": [
-        "Text",
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false
     ]
   },
-  "hash": "1ef08669ceb339be2f379c896146383b9725c1261113300c47343b53ffd5f149"
+  "hash": "c6d588a8566c85ef094acaa4522de731a52f1dd8734d71b3bdc6863be92b5093"
 }

@@ -27,6 +27,9 @@ subtle.workspace = true
 krilla.workspace = true
 typst-assets.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
 [features]
 # Fixtures for HTTP-level tests in other crates. Never enabled for the app.
 test-support = []

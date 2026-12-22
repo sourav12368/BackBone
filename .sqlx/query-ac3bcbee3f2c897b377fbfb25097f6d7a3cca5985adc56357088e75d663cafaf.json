@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT d.id\n        FROM event_delivery d\n        WHERE d.company_id = $1\n          AND d.status = 'pending'\n          AND d.attempts < $2\n          AND d.next_attempt_at <= clock_timestamp()\n          AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= clock_timestamp())\n          AND (\n              d.plugin = 'core'\n              OR EXISTS (\n                  SELECT 1\n                  FROM plugin_state ps\n                  WHERE ps.plugin = d.plugin AND ps.enabled\n              )\n          )\n          AND ($3::text[] IS NULL OR d.subscriber = ANY($3))\n        ORDER BY d.next_attempt_at, d.created_at, d.id\n        LIMIT $4\n        FOR UPDATE OF d SKIP LOCKED\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ac3bcbee3f2c897b377fbfb25097f6d7a3cca5985adc56357088e75d663cafaf"
+}

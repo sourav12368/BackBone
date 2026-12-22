@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.task_id, p.revision, p.assignee_id AS \"assignee_id!\", p.due_on::text AS due_on\n           FROM my_work_task_projection p\n           WHERE p.company_id = $1\n             AND p.removed_at IS NULL\n             AND p.assignee_id IS NOT NULL\n             AND p.assignee_id <> $2\n             AND (\n                 NOT $3::bool\n                 OR (\n                     $4::text IS NOT NULL\n                     AND (\n                         p.due_on IS NULL\n                         OR p.due_on > $4::text::date\n                         OR (p.due_on = $4::text::date AND p.task_id > $5::uuid)\n                     )\n                 )\n                 OR (\n                     $4::text IS NULL\n                     AND p.due_on IS NULL\n                     AND p.task_id > $5::uuid\n                 )\n             )\n           ORDER BY p.due_on ASC NULLS LAST, p.task_id ASC\n           LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "my_work_task_projection",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "my_work_task_projection",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "assignee_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "my_work_task_projection",
+            "name": "assignee_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "due_on",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "b1f3711c3c522a621d410a39e9a033d98477973a7fd90e18e8780eba666e03f2"
+}

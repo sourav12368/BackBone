@@ -1,0 +1,139 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT d.company_id, d.event_id, d.subscriber, d.plugin, d.status, d.lease_token,\n               (d.lease_expires_at IS NOT NULL AND d.lease_expires_at > clock_timestamp()) AS active_lease,\n               e.company_id AS event_company_id,\n               e.kind,\n               e.subject,\n               event_delivery_payload(d.id, $2) AS payload\n        FROM event_delivery d\n        JOIN event e ON e.id = d.event_id\n        WHERE d.id = $1\n        FOR SHARE OF d\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "company_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "company_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "event_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "subscriber",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "subscriber"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "plugin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "plugin"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "lease_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "lease_token"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "active_lease",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "event_company_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event",
+            "name": "company_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "subject",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event",
+            "name": "subject"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      true,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "631df5afb69c717871191b6378191c6aa7bf14450f508e3ff99ed75192d14f88"
+}

@@ -1,0 +1,107 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT company_id, event_id, subscriber, plugin, status, attempts, lease_token,\n               (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()) AS active_lease\n        FROM event_delivery\n        WHERE id = $1\n        FOR UPDATE\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "company_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "company_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "event_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "subscriber",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "subscriber"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "plugin",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "plugin"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "attempts",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "lease_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "event_delivery",
+            "name": "lease_token"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "active_lease",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "d7eeb71f3f4dbe9c6f5634da30bc56f0af994752dd28ea141bc55562072e5377"
+}

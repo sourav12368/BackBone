@@ -82,6 +82,32 @@ GRANT UPDATE (
     reviewed_at, next_review_at, updated_at
 ) ON processing_activity TO app;
 GRANT SELECT, INSERT ON processing_activity_revision TO app;
+-- Event deliveries and receipts (ADR 0032): the app role may record fan-out
+-- state and company attribution without reading event.payload directly,
+-- insert/update bounded delivery state, and append idempotent receipts.
+GRANT SELECT (company_id, fanned_out_at) ON event TO app;
+GRANT UPDATE (fanned_out_at, updated_at) ON event TO app;
+REVOKE ALL ON event_delivery FROM app;
+GRANT SELECT (
+    id, created_at, updated_at, created_by, company_id, event_id, subscriber, plugin,
+    status, attempts, lease_token, lease_expires_at, next_attempt_at, delivered_at,
+    quarantined_at, error_code
+) ON event_delivery TO app;
+GRANT INSERT (id, created_by, company_id, event_id, subscriber, plugin) ON event_delivery TO app;
+GRANT UPDATE (
+    status, attempts, lease_token, lease_expires_at, next_attempt_at,
+    delivered_at, quarantined_at, error_code, updated_at
+) ON event_delivery TO app;
+REVOKE ALL ON event_receipt FROM app;
+GRANT SELECT (
+    id, created_at, created_by, company_id, event_id, subscriber, delivery_id,
+    action, subject, result
+) ON event_receipt TO app;
+GRANT INSERT (
+    id, created_by, company_id, event_id, subscriber, delivery_id,
+    action, subject, result
+) ON event_receipt TO app;
+GRANT EXECUTE ON FUNCTION event_delivery_payload(uuid, uuid) TO app;
 GRANT INSERT (id, created_by, kind, subject) ON event TO app;
 GRANT INSERT (payload) ON event TO app;
 -- Audit rows carry references only. The app role can insert the reference
@@ -138,9 +164,9 @@ BEGIN
     END IF;
     IF to_regclass('public.projects_task') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON projects_task FROM app';
-        EXECUTE 'GRANT SELECT (id, created_by, project_id, assignee_id, title, due_on, status, created_at, updated_at) ON projects_task TO app';
+        EXECUTE 'GRANT SELECT (id, created_by, project_id, assignee_id, title, due_on, status, revision, created_at, updated_at) ON projects_task TO app';
         EXECUTE 'GRANT INSERT (id, created_by, project_id, assignee_id, title, due_on) ON projects_task TO app';
-        EXECUTE 'GRANT UPDATE (assignee_id, title, due_on, status, updated_at) ON projects_task TO app';
+        EXECUTE 'GRANT UPDATE (assignee_id, title, due_on, status, revision, updated_at) ON projects_task TO app';
     END IF;
     IF to_regclass('public.projects_checklist_item') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON projects_checklist_item FROM app';
@@ -161,9 +187,9 @@ BEGIN
 END
 $$;
 
--- My Work duties: the table exists only once the my_work migrations have run, so grant
--- on first sight and on every later run. Rows are never deleted by the app, and the
--- server sets created_at, so neither is granted.
+-- My Work duties and task projection: tables exist only once the my_work migrations
+-- have run, so grant on first sight and on every later run. Rows are never deleted
+-- by the app, and the server sets created_at/updated_at defaults, so neither is granted.
 DO $$
 BEGIN
     IF to_regclass('public.my_work_duty') IS NOT NULL THEN
@@ -171,6 +197,12 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, created_at, updated_at) ON my_work_duty TO app';
         EXECUTE 'GRANT INSERT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on) ON my_work_duty TO app';
         EXECUTE 'GRANT UPDATE (assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, updated_at) ON my_work_duty TO app';
+    END IF;
+    IF to_regclass('public.my_work_task_projection') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON my_work_task_projection FROM app';
+        EXECUTE 'GRANT SELECT (company_id, task_id, revision, assignee_id, due_on, removed_at) ON my_work_task_projection TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at) ON my_work_task_projection TO app';
+        EXECUTE 'GRANT UPDATE (revision, assignee_id, due_on, removed_at, updated_at) ON my_work_task_projection TO app';
     END IF;
 END
 $$;

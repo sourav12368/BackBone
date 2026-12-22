@@ -1,17 +1,26 @@
-//! Bounded streaming validation for uploaded attachments.
+//! Bounded streaming validation and private quarantine staging for uploads.
 //!
 //! Enforces the 10 MiB hard ceiling from ADR 0034, verifies PNG, JPEG and PDF
-//! magic signatures at offset 0, and checks consistency between declared type
-//! hints (`Content-Type` and extension) and the detected signature.
+//! magic signatures at offset 0, checks consistency between declared type
+//! hints (`Content-Type` and extension) and the detected signature, and stages
+//! validated streams into an existing trusted private directory under opaque
+//! server-generated keys with owner-only permissions.
 //!
-//! This module operates purely on byte streams and in-memory chunks. It never
-//! touches file paths, disk storage, databases or HTTP responses, and makes no
-//! claim about malware safety — accepted bytes still require quarantine and
-//! scanning before they may be stored or served.
+//! Objects staged here remain quarantined and unservable: this module exposes
+//! no serving, scanning, database, or HTTP endpoint functionality, and makes no
+//! claim about malware safety.
 
 use std::io::{ErrorKind, Read, Write};
 
 use crate::actions::ActionError;
+
+mod staging;
+mod storage;
+mod sys;
+
+pub use staging::{PrivateStagingDir, QuarantineState, StagedUpload, StagedWriter, StagingKey};
+pub use storage::{MovedObject, ObjectKey, PrivateObjectDir};
+pub use sys::ObjectIdentity;
 
 /// Hard maximum size for a single uploaded attachment (10 MiB).
 pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
@@ -131,8 +140,33 @@ pub enum UploadError {
     InvalidSignature,
     #[error("upload.type_mismatch")]
     TypeMismatch,
+    #[error("upload.untrusted_directory")]
+    UntrustedDirectory,
+    #[error("upload.untrusted_object")]
+    UntrustedObject,
+    #[error("upload.identity_mismatch")]
+    IdentityMismatch,
+    #[error("upload.cross_volume")]
+    CrossVolume,
+    #[error("upload.already_exists")]
+    AlreadyExists,
+    #[error("upload.atomic_move_unsupported")]
+    AtomicMoveUnsupported,
+    #[error("upload.indeterminate_move")]
+    IndeterminateMove,
+    #[error("upload.invalid_key")]
+    InvalidKey,
     #[error("upload.io")]
     Io(ErrorKind),
+}
+
+impl UploadError {
+    /// Returns `true` when an atomic rename succeeded but post-move
+    /// verification or directory sync failed, leaving the destination entry
+    /// untouched and unservable for reconciliation.
+    pub const fn is_indeterminate(self) -> bool {
+        matches!(self, Self::IndeterminateMove)
+    }
 }
 
 impl From<std::io::Error> for UploadError {
@@ -145,12 +179,19 @@ impl From<UploadError> for ActionError {
     fn from(err: UploadError) -> Self {
         match err {
             UploadError::TooLarge => Self::TooLarge,
-            UploadError::Io(_) => Self::Storage,
+            UploadError::Io(_)
+            | UploadError::UntrustedDirectory
+            | UploadError::UntrustedObject
+            | UploadError::CrossVolume
+            | UploadError::AtomicMoveUnsupported
+            | UploadError::IndeterminateMove => Self::Storage,
+            UploadError::AlreadyExists | UploadError::IdentityMismatch => Self::Conflict,
             UploadError::InvalidLimit
             | UploadError::Empty
             | UploadError::UnsupportedType
             | UploadError::InvalidSignature
-            | UploadError::TypeMismatch => Self::Invalid,
+            | UploadError::TypeMismatch
+            | UploadError::InvalidKey => Self::Invalid,
         }
     }
 }
@@ -207,6 +248,10 @@ impl<W: Write> UploadValidator<W> {
     /// Detected format once enough leading bytes have arrived.
     pub fn detected_kind(&self) -> Option<UploadKind> {
         self.detected
+    }
+
+    pub(crate) fn writer_mut(&mut self) -> &mut W {
+        &mut self.writer
     }
 
     /// Validate and forward one chunk of the upload stream.
@@ -296,12 +341,21 @@ impl<W: Write> UploadValidator<W> {
 /// Stops reading immediately if the stream exceeds `max_bytes` by even one byte
 /// or once an invalid or mismatched header is seen.
 pub fn validate_stream<R: Read, W: Write>(
-    mut reader: R,
+    reader: R,
     writer: W,
     max_bytes: u64,
     declared: DeclaredType<'_>,
 ) -> Result<ValidatedUpload<W>, UploadError> {
     let mut validator = UploadValidator::new(writer, max_bytes, declared)?;
+    drive_reader(reader, max_bytes, &mut validator)?;
+    validator.finish()
+}
+
+pub(crate) fn drive_reader<R: Read, W: Write>(
+    mut reader: R,
+    max_bytes: u64,
+    validator: &mut UploadValidator<W>,
+) -> Result<(), UploadError> {
     let mut buf = [0u8; STREAM_BUFFER_BYTES];
 
     loop {
@@ -317,7 +371,7 @@ pub fn validate_stream<R: Read, W: Write>(
         }
     }
 
-    validator.finish()
+    Ok(())
 }
 
 fn check_prefix(prefix: &[u8]) -> Result<Option<UploadKind>, UploadError> {
@@ -882,16 +936,28 @@ mod tests {
             ActionError::from(UploadError::TooLarge),
             ActionError::TooLarge
         );
-        assert_eq!(
-            ActionError::from(UploadError::Io(ErrorKind::Other)),
-            ActionError::Storage
-        );
+        for err in [
+            UploadError::Io(ErrorKind::Other),
+            UploadError::UntrustedDirectory,
+            UploadError::UntrustedObject,
+            UploadError::CrossVolume,
+            UploadError::AtomicMoveUnsupported,
+            UploadError::IndeterminateMove,
+        ] {
+            assert_eq!(ActionError::from(err), ActionError::Storage);
+        }
+        assert!(UploadError::IndeterminateMove.is_indeterminate());
+        assert!(!UploadError::AlreadyExists.is_indeterminate());
+        for err in [UploadError::AlreadyExists, UploadError::IdentityMismatch] {
+            assert_eq!(ActionError::from(err), ActionError::Conflict);
+        }
         for err in [
             UploadError::InvalidLimit,
             UploadError::Empty,
             UploadError::UnsupportedType,
             UploadError::InvalidSignature,
             UploadError::TypeMismatch,
+            UploadError::InvalidKey,
         ] {
             assert_eq!(ActionError::from(err), ActionError::Invalid);
         }
