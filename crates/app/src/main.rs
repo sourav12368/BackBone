@@ -44,6 +44,7 @@ async fn start() -> std::io::Result<()> {
     plugins::register_calls()?;
     let routes = backbone_web::router(pool.clone())?;
     backbone_worker::start(pool.clone())?;
+    plugins::start_files(pool.clone()).map_err(|_| std::io::Error::other("files.stores"))?;
     plugins::start_scheduler(pool);
     axum::serve(
         listener,

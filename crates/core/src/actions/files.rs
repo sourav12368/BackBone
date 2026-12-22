@@ -273,6 +273,26 @@ pub async fn expire_reserved(
     Ok(released.rows_affected())
 }
 
+/// Maintenance for every company, run by the process itself with no person: fail reservations
+/// older than `max_age_secs` that never got bytes, so their quota comes back. Returns how many.
+pub async fn expire_all_reserved(
+    pool: &sqlx::PgPool,
+    max_age_secs: i64,
+) -> Result<u64, ActionError> {
+    if max_age_secs < 60 {
+        return Err(ActionError::Invalid);
+    }
+    let released = sqlx::query!(
+        "UPDATE file_object SET state='failed'
+         WHERE state='reserved'
+           AND created_at < clock_timestamp() - make_interval(secs => $1::double precision)",
+        max_age_secs as f64
+    )
+    .execute(pool)
+    .await?;
+    Ok(released.rows_affected())
+}
+
 /// The file's metadata, or `NotFound` whether it is missing or belongs to another company.
 pub async fn info(access: &Access, tx: &mut Tx<'_>, id: Uuid) -> Result<FileInfo, ActionError> {
     session_only(access)?;
