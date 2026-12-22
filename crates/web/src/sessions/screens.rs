@@ -2016,6 +2016,18 @@ fn document(
                                 <label class="flex items-start gap-2"><input class="checkbox mt-1" type="checkbox" name=name value="on" checked=*checked/>
                                     <span class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>{help}</span></label>
                             }.into_any(),
+                            FieldKind::Area(value)=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <textarea class="textarea textarea-bordered w-full" name=name rows="4" maxlength="2000">{value.clone()}</textarea>{help}</label>
+                            }.into_any(),
+                            FieldKind::Many{values,options}=>{
+                                let items=options.iter().map(|(option,shown)|view!{
+                                    <label class="flex items-center gap-2"><input class="checkbox" type="checkbox" name=name value=option.clone() checked=values.contains(option)/><span>{cell(shown)}</span></label>
+                                }).collect_view();
+                                view!{
+                                    <fieldset class="grid gap-1"><legend class="font-semibold">{t(field.label)}</legend>{items}{help}</fieldset>
+                                }.into_any()
+                            },
                             FieldKind::Choice{value,options}=>{
                                 let items=options.iter().map(|(option,shown)|view!{
                                     <option value=option.clone() selected=option==value>{cell(shown)}</option>

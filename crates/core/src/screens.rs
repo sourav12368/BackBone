@@ -94,6 +94,13 @@ pub enum FieldKind {
     /// Posts `on` when ticked and nothing when not.
     Check(bool),
     Hidden(String),
+    /// Several choices at once; each ticked option is posted under the same field name.
+    Many {
+        values: Vec<String>,
+        options: Vec<(String, Cell)>,
+    },
+    /// Longer text with line breaks.
+    Area(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
