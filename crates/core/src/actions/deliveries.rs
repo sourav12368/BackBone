@@ -856,12 +856,12 @@ impl ClaimedDelivery {
     }
 }
 
-fn verify_registered_subscription(
+fn verify_registered_subscription_in_registry(
     subscriber: &str,
     plugin_id: &str,
     kind: &str,
+    registry: &plugin::Registry,
 ) -> Result<(), ActionError> {
-    let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
     let manifest = registry.get(plugin_id).ok_or(ActionError::Denied)?;
     if subscriber != manifest.id
         || !manifest.events.listens.iter().any(|k| k == kind)
@@ -870,6 +870,15 @@ fn verify_registered_subscription(
         return Err(ActionError::Denied);
     }
     Ok(())
+}
+
+fn verify_registered_subscription(
+    subscriber: &str,
+    plugin_id: &str,
+    kind: &str,
+) -> Result<(), ActionError> {
+    let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
+    verify_registered_subscription_in_registry(subscriber, plugin_id, kind, registry)
 }
 
 async fn require_plugin_enabled(plugin: &str, tx: &mut Tx<'_>) -> Result<(), ActionError> {
@@ -894,20 +903,16 @@ pub struct LeasedEventReference {
     pub subject: Uuid,
 }
 
-/// Verify a live consumer lease in the caller's transaction against the stored
-/// delivery and event, company, current subscriber registration, subscription
-/// kind, reader publication of the stored kind, and plugin switches, deriving
-/// `subject` and `kind` solely from the stored event.
-pub async fn authorize_consumer_read(
+async fn authorize_consumer_read_in_registry(
     lease: &ConsumerLease,
     reader_plugin: &str,
+    registry: &plugin::Registry,
     tx: &mut Tx<'_>,
-) -> Result<LeasedEventReference, ActionError> {
+) -> Result<(LeasedEventReference, EventPayload), ActionError> {
     lease.validate()?;
     if !is_valid_segment(reader_plugin) {
         return Err(ActionError::Invalid);
     }
-    let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
     let reader_manifest = registry.get(reader_plugin).ok_or(ActionError::Denied)?;
 
     sqlx::query!("SELECT 1 AS locked FROM pg_advisory_xact_lock_shared(1)")
@@ -951,7 +956,7 @@ pub async fn authorize_consumer_read(
     }
     let raw_payload = row.payload.ok_or(ActionError::Conflict)?;
 
-    verify_registered_subscription(&row.subscriber, &row.plugin, &row.kind)?;
+    verify_registered_subscription_in_registry(&row.subscriber, &row.plugin, &row.kind, registry)?;
     if !reader_manifest
         .events
         .publishes
@@ -966,15 +971,59 @@ pub async fn authorize_consumer_read(
     if row.subject.is_nil() || !is_valid_event_kind(&row.kind) {
         return Err(ActionError::Invalid);
     }
-    EventPayload::decode_for_company(&row.kind, row.subject, row.company_id, &raw_payload)?;
+    let payload =
+        EventPayload::decode_for_company(&row.kind, row.subject, row.company_id, &raw_payload)?;
 
-    Ok(LeasedEventReference {
-        company_id: row.company_id,
-        delivery_id: lease.delivery_id(),
-        event_id: row.event_id,
-        kind: row.kind,
-        subject: row.subject,
-    })
+    Ok((
+        LeasedEventReference {
+            company_id: row.company_id,
+            delivery_id: lease.delivery_id(),
+            event_id: row.event_id,
+            kind: row.kind,
+            subject: row.subject,
+        },
+        payload,
+    ))
+}
+
+/// Verify a live consumer lease in the caller's transaction against the stored
+/// delivery and event, company, current subscriber registration, subscription
+/// kind, reader publication of the stored kind, and plugin switches, returning
+/// both the verified [`LeasedEventReference`] and decoded [`EventPayload`]
+/// derived solely from the stored event.
+pub async fn authorize_consumer_read_with_payload(
+    lease: &ConsumerLease,
+    reader_plugin: &str,
+    tx: &mut Tx<'_>,
+) -> Result<(LeasedEventReference, EventPayload), ActionError> {
+    let registry = plugin::registry().map_err(|_| ActionError::Storage)?;
+    authorize_consumer_read_in_registry(lease, reader_plugin, registry, tx).await
+}
+
+/// Verify a live consumer lease in the caller's transaction against the stored
+/// delivery and event, company, current subscriber registration, subscription
+/// kind, reader publication of the stored kind, and plugin switches, deriving
+/// `subject` and `kind` solely from the stored event.
+pub async fn authorize_consumer_read(
+    lease: &ConsumerLease,
+    reader_plugin: &str,
+    tx: &mut Tx<'_>,
+) -> Result<LeasedEventReference, ActionError> {
+    Ok(
+        authorize_consumer_read_with_payload(lease, reader_plugin, tx)
+            .await?
+            .0,
+    )
+}
+
+#[cfg(test)]
+pub(super) async fn authorize_consumer_read_with_payload_in_registry_for_test(
+    lease: &ConsumerLease,
+    reader_plugin: &str,
+    registry: &plugin::Registry,
+    tx: &mut Tx<'_>,
+) -> Result<(LeasedEventReference, EventPayload), ActionError> {
+    authorize_consumer_read_in_registry(lease, reader_plugin, registry, tx).await
 }
 
 pub(super) async fn authorize_consumer_dispatch(
