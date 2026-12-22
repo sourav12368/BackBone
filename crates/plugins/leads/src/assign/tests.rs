@@ -103,10 +103,8 @@ async fn a_person_switched_off_for_leads_is_skipped(pool: PgPool) {
     fixture(&pool, "all").await;
     let pipeline = pipeline(&pool).await;
     sqlx::query(
-        "INSERT INTO person_grant (id,created_by,person_id,capability,scope)
-         VALUES (gen_random_uuid(),$1,$2,'leads.view','off')",
+        "UPDATE person_grant SET scope='off' WHERE person_id=$1 AND capability='leads.view'",
     )
-    .bind(OWNER)
     .bind(MATE)
     .execute(&pool)
     .await

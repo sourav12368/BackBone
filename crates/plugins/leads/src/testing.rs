@@ -37,7 +37,7 @@ pub async fn fixture(pool: &PgPool, scope: &str) {
     .unwrap();
     sqlx::query(
         "INSERT INTO person_grant (id,created_by,person_id,capability,scope)
-         SELECT gen_random_uuid(),id,id,'leads.edit',$1 FROM person
+         SELECT gen_random_uuid(),id,id,c,$1 FROM person, unnest(ARRAY['leads.edit','leads.view']) AS c
          WHERE id<>'00000000-0000-0000-0000-000000000013'",
     )
     .bind(scope)

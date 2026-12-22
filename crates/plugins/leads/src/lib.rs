@@ -2,6 +2,7 @@
 
 pub mod assign;
 pub mod contact;
+pub mod duplicates;
 pub mod lead;
 pub mod pipeline;
 pub mod stage_move;

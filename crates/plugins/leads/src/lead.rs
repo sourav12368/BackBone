@@ -260,13 +260,26 @@ impl Action for Capture {
         )
         .execute(&mut **tx)
         .await?;
-        Ok((
+        let mut events = vec![Event {
+            kind: "lead.created",
+            subject: id,
+        }];
+        let flagged = crate::duplicates::flag(
+            access.actor,
+            company,
             id,
-            vec![Event {
-                kind: "lead.created",
+            email.and_then(contact::email).as_deref(),
+            phone.and_then(contact::phone).as_deref(),
+            tx,
+        )
+        .await?;
+        if flagged > 0 {
+            events.push(Event {
+                kind: "lead.duplicate_flagged",
                 subject: id,
-            }],
-        ))
+            });
+        }
+        Ok((id, events))
     }
 }
 

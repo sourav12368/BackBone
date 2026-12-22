@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT CASE WHEN d.lead_id=$1 THEN d.other_id ELSE d.lead_id END AS \"other!\",\n                  d.matched_on, o.owner_id\n           FROM leads_duplicate d\n           JOIN leads_lead o ON o.id = CASE WHEN d.lead_id=$1 THEN d.other_id ELSE d.lead_id END\n           WHERE (d.lead_id=$1 OR d.other_id=$1) AND o.company_id=$2\n           ORDER BY d.created_at, d.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "other!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "matched_on",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leads_duplicate",
+            "name": "matched_on"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "owner_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "455b655a8ab085591c6954bfb57af2af04b4da011badc46317650e46c2b5e8d0"
+}

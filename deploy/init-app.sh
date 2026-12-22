@@ -238,6 +238,11 @@ BEGIN
         EXECUTE 'GRANT INSERT (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, phone, email_norm, phone_norm, next_follow_up_on) ON leads_lead TO app';
         EXECUTE 'GRANT UPDATE (stage_id, owner_id, name, email, phone, email_norm, phone_norm, status, next_follow_up_on, updated_at) ON leads_lead TO app';
     END IF;
+    IF to_regclass('public.leads_duplicate') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_duplicate FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, lead_id, other_id, matched_on, created_at) ON leads_duplicate TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, lead_id, other_id, matched_on) ON leads_duplicate TO app';
+    END IF;
 END
 $$;
 

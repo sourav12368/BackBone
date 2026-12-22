@@ -242,9 +242,17 @@ verify_leads_grants() {
     expect_app_denied "lead UPDATE created_by" "UPDATE leads_lead SET created_by = created_by WHERE id = '$lead_id';"
     expect_app_denied "source DELETE" "DELETE FROM leads_source WHERE id = '$source_id';"
     expect_app_denied "source TRUNCATE" "TRUNCATE leads_source;"
+    local other_id="00000000-0000-4000-8000-000000000045"
+    run_app_sql "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, owner_id, name, phone, phone_norm, next_follow_up_on)
+                 VALUES ('$other_id', '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$person_id', 'Bob Example', '020 7946 0018', '02079460018', '2027-01-15');" >/dev/null
+    run_app_sql "INSERT INTO leads_duplicate (id, created_by, lead_id, other_id, matched_on)
+                 VALUES (gen_random_uuid(), '$person_id', '$other_id', '$lead_id', 'email');" >/dev/null
+    expect_app_denied "duplicate UPDATE" "UPDATE leads_duplicate SET matched_on = 'phone';"
+    expect_app_denied "duplicate DELETE" "DELETE FROM leads_duplicate;"
+    expect_app_denied "duplicate TRUNCATE" "TRUNCATE leads_duplicate;"
     # The check runs again after the upgrade path; start that run from empty tables.
     "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
-        DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
+        DELETE FROM leads_duplicate; DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
 }
 
 verify_projects_grants() {
@@ -453,7 +461,7 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
-GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead TO app;
+GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
