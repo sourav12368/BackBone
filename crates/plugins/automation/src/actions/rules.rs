@@ -124,6 +124,9 @@ impl Action for SaveRule {
                 id
             }
         };
+        if input.enabled {
+            crate::guard::check_no_loop(company, id, tx).await?;
+        }
         Ok((
             id,
             vec![Event {
@@ -208,6 +211,9 @@ impl Action for SwitchRule {
             .bind(input.enabled)
             .execute(&mut **tx)
             .await?;
+        if input.enabled {
+            crate::guard::check_no_loop(company, input.id, tx).await?;
+        }
         Ok((
             (),
             vec![Event {

@@ -5,6 +5,7 @@ use sqlx::PgPool;
 
 pub mod actions;
 pub mod catalogue;
+pub mod guard;
 pub mod model;
 pub mod queries;
 pub mod scheduled;
