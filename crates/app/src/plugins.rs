@@ -51,6 +51,27 @@ pub fn register_screens() {
     );
 }
 
+/// Hand each linked plugin's cross-plugin calls to core (decision 0041). Call once at start-up.
+pub fn register_calls() -> std::io::Result<()> {
+    backbone_plugin_projects::calls::register().map_err(|_| std::io::Error::other("calls.register"))
+}
+
+/// Create due scheduled duty tasks once a minute, for as long as the process runs. A failed
+/// pass is reported by code only and tried again on the next tick.
+pub fn start_scheduler(pool: PgPool) {
+    tokio::spawn(async move {
+        loop {
+            if backbone_plugin_my_work::scheduled::run_due(&pool)
+                .await
+                .is_err()
+            {
+                eprintln!("scheduler.pass_failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

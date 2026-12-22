@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(\n                SELECT 1 FROM projects_task t JOIN projects_project p ON p.id = t.project_id\n                WHERE t.id=$1 AND p.company_id=$2 AND t.project_id=$3 AND t.assignee_id=$4\n                  AND t.title=$5 AND t.due_on=$6::text::date) AS \"e!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "e!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "92ed47b4121ace2d37c12eb6f0c776f021cbbf3f9766eefc4ae8da4a647c1aea"
+}

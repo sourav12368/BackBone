@@ -76,6 +76,11 @@ impl LocalDate {
         Some(Self { year, month, day })
     }
 
+    /// The previous calendar day, or `None` at the start of the calendar.
+    pub(crate) fn day_before(self) -> Self {
+        self.add_days(-1).unwrap_or(self)
+    }
+
     fn add_days(self, offset: i64) -> Option<Self> {
         Self::from_days_since_epoch(self.days_since_epoch().checked_add(offset)?)
     }
@@ -147,6 +152,12 @@ impl DutySchedule {
 
     pub fn ends_on(&self) -> Option<LocalDate> {
         self.ends_on
+    }
+
+    /// Whether `date` is one of this schedule's due dates.
+    pub fn includes(&self, date: LocalDate) -> Result<bool, ActionError> {
+        let batch = self.occurrences(date.add_days(-1), date, 1)?;
+        Ok(batch.dates == [date])
     }
 
     /// Enumerates up to `limit` company-local duty dates strictly after `after`

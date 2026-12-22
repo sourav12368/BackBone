@@ -191,7 +191,10 @@ async fn lock(exclusive: bool, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     Ok(())
 }
 
-async fn require_plugin_enabled(plugin: &str, tx: &mut Tx<'_>) -> Result<(), ActionError> {
+pub(crate) async fn require_plugin_enabled(
+    plugin: &str,
+    tx: &mut Tx<'_>,
+) -> Result<(), ActionError> {
     if plugin != "core"
         && !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = $1", plugin)
             .fetch_optional(&mut **tx)
@@ -276,6 +279,60 @@ impl Access {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::Denied)
+    }
+
+    /// The scope this actor holds for `capability` right now, read from current grants and
+    /// never from anything a caller passes in (decision 0041). A plugin that is switched off,
+    /// an inactive or erased person, a capability or its plugin's `.view` set to off, and a
+    /// missing grant are all `Denied` or `PluginDisabled`.
+    pub async fn scope_for(&self, capability: &str, tx: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        let (plugin, _) = capability.split_once('.').ok_or(ActionError::Invalid)?;
+        require_plugin_enabled(plugin, tx).await?;
+        let company = self.company_id(tx).await?;
+        let scope = sqlx::query_scalar!(
+            r#"
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id
+                WHERE pr.person_id=p.id AND r.superadmin
+            ) THEN 'all'
+            WHEN EXISTS (
+                SELECT 1 FROM person_capability c WHERE c.person_id=p.id AND c.scope='off'
+                AND (c.capability=$2 OR ($3 <> 'core' AND c.capability=$3 || '.view'))
+            ) THEN 'off'
+            ELSE COALESCE((
+                SELECT c.scope FROM person_capability c
+                WHERE c.person_id=p.id AND c.capability=$2 AND $2 <> 'superadmin'
+                ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END LIMIT 1
+            ),'off') END AS "scope!"
+            FROM person p
+            WHERE p.id=$1 AND p.company_id=$4 AND p.status='active' AND p.anonymized_at IS NULL
+            FOR SHARE OF p"#,
+            self.actor,
+            capability,
+            plugin,
+            company
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
+        parse_scope(scope.as_str())
+    }
+
+    /// The same caller, with the scope they hold for `capability` instead of the scope they
+    /// were dispatched with. Used by cross-plugin calls, which run under the caller's own
+    /// authority but are checked against the called plugin's grant (decision 0041).
+    pub async fn narrowed_to(
+        &self,
+        capability: &str,
+        tx: &mut Tx<'_>,
+    ) -> Result<Access, ActionError> {
+        let scope = self.scope_for(capability, tx).await?;
+        Ok(Access {
+            actor: self.actor,
+            scope,
+            session_id: self.session_id,
+            consumer: self.consumer.clone(),
+        })
     }
 
     /// Resolve the current company-local calendar date and ISO week start inside

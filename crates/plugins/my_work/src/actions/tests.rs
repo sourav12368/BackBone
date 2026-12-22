@@ -2,13 +2,13 @@ use super::*;
 use backbone_core::actions::{Ctx, run};
 use sqlx::PgPool;
 
-const OWNER: Uuid = Uuid::from_u128(0x11);
-const MATE: Uuid = Uuid::from_u128(0x12);
-const OUTSIDER: Uuid = Uuid::from_u128(0x13);
-const LEFT: Uuid = Uuid::from_u128(0x14);
+pub(crate) const OWNER: Uuid = Uuid::from_u128(0x11);
+pub(crate) const MATE: Uuid = Uuid::from_u128(0x12);
+pub(crate) const OUTSIDER: Uuid = Uuid::from_u128(0x13);
+pub(crate) const LEFT: Uuid = Uuid::from_u128(0x14);
 
 /// OWNER and MATE share a team, OUTSIDER does not, LEFT is no longer active.
-async fn fixture(pool: &PgPool, scope: &str) {
+pub(crate) async fn fixture(pool: &PgPool, scope: &str) {
     crate::migrate(pool).await.unwrap();
     sqlx::raw_sql(
         r#"
@@ -44,18 +44,18 @@ async fn fixture(pool: &PgPool, scope: &str) {
     .unwrap();
 }
 
-fn ctx<'a>(pool: &'a PgPool, hash: &'static [u8; 32]) -> Ctx<'a> {
+pub(crate) fn ctx<'a>(pool: &'a PgPool, hash: &'static [u8; 32]) -> Ctx<'a> {
     Ctx {
         pool,
         session_hash: hash,
     }
 }
 
-static OWNER_HASH: [u8; 32] = [0x11; 32];
-static MATE_HASH: [u8; 32] = [0x12; 32];
-static OUTSIDER_HASH: [u8; 32] = [0x13; 32];
+pub(crate) static OWNER_HASH: [u8; 32] = [0x11; 32];
+pub(crate) static MATE_HASH: [u8; 32] = [0x12; 32];
+pub(crate) static OUTSIDER_HASH: [u8; 32] = [0x13; 32];
 
-fn duty(title: &str, assignee: Uuid, cadence: Cadence) -> DutyInput {
+pub(crate) fn duty(title: &str, assignee: Uuid, cadence: Cadence) -> DutyInput {
     DutyInput {
         id: None,
         title: title.into(),
@@ -64,6 +64,7 @@ fn duty(title: &str, assignee: Uuid, cadence: Cadence) -> DutyInput {
         starts_on: "2027-01-04".into(),
         ends_on: None,
         project: None,
+        go_ahead: false,
     }
 }
 
