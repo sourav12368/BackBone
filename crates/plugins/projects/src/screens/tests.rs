@@ -48,6 +48,10 @@ async fn the_home_screen_lists_the_callers_tasks_and_marks_the_overdue_one(pool:
     fixture(&pool, "own").await;
     view_grant(&pool, OWNER).await;
     one_task(&pool, "2020-01-01").await;
+    let task: uuid::Uuid = sqlx::query_scalar("SELECT id FROM projects_task")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let screen = screen(&ctx(&pool, &OWNER_HASH), "").await.unwrap();
     assert_eq!(screen.title, "projects-tasks-title");
     let Some(Block::Table { rows, .. }) = screen.blocks.last() else {
@@ -56,7 +60,10 @@ async fn the_home_screen_lists_the_callers_tasks_and_marks_the_overdue_one(pool:
     assert_eq!(
         rows,
         &vec![vec![
-            Cell::Text("Book the venue".into()),
+            Cell::Link {
+                text: "Book the venue".into(),
+                to: format!("task/{task}"),
+            },
             Cell::Text("2020-01-01".into()),
             Cell::Label("projects-status-todo"),
             Cell::Label("projects-overdue"),
