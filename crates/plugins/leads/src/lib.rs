@@ -5,6 +5,7 @@ pub mod calls;
 pub mod contact;
 pub mod contact_log;
 pub mod duplicates;
+pub mod erase;
 pub mod followups;
 pub mod import;
 pub mod intake;
@@ -13,6 +14,7 @@ pub mod merge;
 pub mod pipeline;
 pub mod radar;
 pub mod reassign;
+pub mod screens;
 pub mod stage_move;
 // Shared fixtures; later lead actions use the parts the pipeline tests do not.
 #[cfg(test)]

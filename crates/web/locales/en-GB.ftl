@@ -565,3 +565,14 @@ projects-calendar-previous = Previous month
 projects-calendar-next = Next month
 projects-calendar-today = Today
 projects-calendar-empty = No tasks are due this month.
+
+leads-title = Leads
+leads-intro = Open leads that are overdue for a follow-up or have gone cold, longest waiting first.
+leads-empty = Nothing waiting.
+leads-col-lead = Lead
+leads-col-follow-up = Follow-up
+leads-col-last-contact = Last contact
+leads-col-state = State
+leads-state-overdue = Overdue
+leads-state-cold = Going cold
+leads-state-overdue-cold = Overdue and cold
