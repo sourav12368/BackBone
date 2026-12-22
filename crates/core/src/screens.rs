@@ -39,6 +39,39 @@ pub enum Block {
         column_field: &'static str,
         columns: Vec<BoardColumn>,
     },
+    /// A form that posts its fields to the plugin action `action`
+    /// (`POST /app/{id}/do/{action}`); after success the browser returns to `back`.
+    Form {
+        action: &'static str,
+        back: String,
+        fields: Vec<FormField>,
+        submit: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormField {
+    pub name: &'static str,
+    /// Label key. Hidden fields have none shown.
+    pub label: &'static str,
+    /// Optional help text, as a label key.
+    pub help: Option<&'static str>,
+    pub kind: FieldKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldKind {
+    Text(String),
+    /// `YYYY-MM-DD`
+    Date(String),
+    /// A single choice. `options` are `(value, shown text)`; an empty value means "none".
+    Choice {
+        value: String,
+        options: Vec<(String, Cell)>,
+    },
+    /// Posts `on` when ticked and nothing when not.
+    Check(bool),
+    Hidden(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
