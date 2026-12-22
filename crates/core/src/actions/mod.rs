@@ -26,6 +26,7 @@ pub mod role_plugins;
 pub mod roles;
 pub mod scheduler;
 pub mod sessions;
+pub mod system;
 pub mod view_as;
 pub use deactivate::Deactivate;
 pub use erase::{Erase, SetHold};
@@ -78,6 +79,10 @@ pub enum AuthorityKind {
     EventConsumer,
     /// A recurring duty acting as the person who delegated it (decision 0037).
     Scheduled,
+    /// Background work for the whole install, run by the system actor. Only the actions
+    /// named in [`system::SYSTEM_ACTIONS`] may use it, and each derives its company from
+    /// the rows it works on, never from the caller (decision 0046).
+    System,
     /// A request signed by a connected intake source, acting as the person who connected it
     /// (decision 0043).
     SignedSource,
@@ -575,6 +580,15 @@ where
     dispatch::<A>(pool, Authority::EventConsumer(lease), input).await
 }
 
+/// Run a background action as the system actor. Only the operations named in
+/// [`system::SYSTEM_ACTIONS`] may run this way, and only for an enabled plugin.
+pub async fn run_system<A: Action>(pool: &PgPool, input: A::Input) -> Result<A::Output, ActionError>
+where
+    A::Input: DeserializeOwned,
+{
+    dispatch::<A>(pool, Authority::System, input).await
+}
+
 /// Run a scheduled action as the person who delegated it. Only the operations named in
 /// [`scheduler::SCHEDULED_ACTIONS`] may run this way, and only with a delegation that is
 /// still live, unchanged and held by an active person who still holds the grant.
@@ -596,6 +610,7 @@ enum Authority<'a> {
     EventConsumer(&'a deliveries::ConsumerLease),
     Scheduled(&'a scheduler::Delegation),
     SignedSource(&'a intake::Verified),
+    System,
     ResetVerified(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
@@ -613,7 +628,10 @@ async fn dispatch<A: Action>(
     lock(A::CHANGES_ACCESS, &mut tx).await?;
     let system = matches!(
         authority,
-        Authority::ResetSystem | Authority::EventWorker | Authority::EventConsumer(_)
+        Authority::ResetSystem
+            | Authority::EventWorker
+            | Authority::EventConsumer(_)
+            | Authority::System
     );
     let mut actor = match (authority, A::AUTHORITY) {
         (Authority::ResetSystem, AuthorityKind::ResetSystem) => Access {
@@ -642,6 +660,9 @@ async fn dispatch<A: Action>(
         }
         (Authority::Scheduled(delegation), AuthorityKind::Scheduled) => {
             scheduler::authorize_dispatch(A::NAME, A::CAPABILITY, delegation, &mut tx).await?
+        }
+        (Authority::System, AuthorityKind::System) => {
+            system::authorize_dispatch(A::NAME, &mut tx).await?
         }
         (Authority::SignedSource(verified), AuthorityKind::SignedSource) => {
             intake::authorize_dispatch(A::NAME, A::CAPABILITY, verified, &mut tx).await?
