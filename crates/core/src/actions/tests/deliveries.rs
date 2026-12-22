@@ -571,14 +571,14 @@ async fn exhausted_release_and_expired_final_leases_quarantine_atomically_with_c
     .await
     .unwrap();
 
-    // Claim 4 deliveries with 25ms TTL and set them to final attempt (attempts = 8).
+    // Claim 4 deliveries with a 1.5 s TTL and set them to final attempt (attempts = 8).
     let batch = deliveries::claim(
         &app,
         ClaimInput {
             company_id: company,
             subscribers: None,
             limit: Some(4),
-            lease_ttl_ms: Some(25),
+            lease_ttl_ms: Some(1500),
         },
     )
     .await
@@ -647,8 +647,8 @@ async fn exhausted_release_and_expired_final_leases_quarantine_atomically_with_c
         )
     );
 
-    // Wait past the 25ms TTL for batch[1..=3] (attempts = 8).
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait past the 1.5 s TTL for batch[1..=3] (attempts = 8).
+    tokio::time::sleep(Duration::from_millis(1600)).await;
 
     // Disable `my_work` temporarily for batch[3] by leaving batch[1..=2] on `core` plugin and
     // keeping batch[3] on `my_work` (disabled): disabled plugin stays pending!
@@ -815,14 +815,14 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
     .await
     .unwrap();
 
-    // Claim with a short 25 ms lease so real database clock expiry can be observed.
+    // Claim with a short lease so real database clock expiry can be observed.
     let claimed_1 = deliveries::claim(
         &app,
         ClaimInput {
             company_id: company,
             subscribers: None,
             limit: Some(1),
-            lease_ttl_ms: Some(25),
+            lease_ttl_ms: Some(1500),
         },
     )
     .await
@@ -831,8 +831,8 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
     let delivery_id = claimed_1[0].id;
     let lease_1 = claimed_1[0].lease_token;
 
-    // Wait past the 25 ms lease expiry.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait past the 1.5 s lease expiry.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
 
     // Expired lease cannot renew or release, and writes no events or success audits.
     let counts_before_expired = counts(&pool).await;
@@ -1495,7 +1495,7 @@ async fn ack_retry_backoff_quarantine_and_lease_enforcement(pool: PgPool) {
             company_id: company,
             subscribers: None,
             limit: Some(3),
-            lease_ttl_ms: Some(25),
+            lease_ttl_ms: Some(1500),
         },
     )
     .await
@@ -1505,7 +1505,7 @@ async fn ack_retry_backoff_quarantine_and_lease_enforcement(pool: PgPool) {
     let retry_d = batch.iter().find(|d| d.event_id == ev_retry).unwrap();
     let poison_d = batch.iter().find(|d| d.event_id == ev_poison).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
     let before_expired = counts(&pool).await;
     assert_eq!(
         deliveries::ack(

@@ -51,9 +51,9 @@ A recurring template (`finance_recurring` and `finance_recurring_line`) says wha
 
 ## Screens and jobs
 
-- `screens::screen` gives `/app/finance` (invoices with total, owing and status, filtered by `invoices/<unpaid|overdue|paid|draft>`) and `/app/finance/customers`. They are read-only and use the same scoped queries as the rest. Forms wait for `Block::Form` (PR 364).
+- `screens::screen` gives `/app/finance` (invoices with total, owing and status, filtered by `invoices/<unpaid|overdue|paid|draft>`) and `/app/finance/customers`. They use the same scoped queries as the rest.
 - The app runs `mail::deliver_queued` every 30 seconds when `SMTP_RELAY` and `SMTP_FROM` are set. Without them queued rows wait.
-- `recurring_run` and `overdue_mark` are not scheduled yet: that needs core changes proposed in decision 0045.
+- `recurring_run` and `overdue_mark` are not scheduled yet: that waits on the system authority in decision 0046.
 
 ## Personal data and retention
 
@@ -66,3 +66,7 @@ The app role cannot write `finance_number_counter`. `finance_next_number(company
 ## Wording
 
 Everything printed on the PDF and written in the email comes from the brand kit's dictionary (`finance-pdf-*`, `finance-email-*` in `en-GB.ftl`).
+
+## Forms
+
+`screens::act` turns posted forms into the plugin's own actions (so permission, scope, audit and events are the action's): new customer, one-line estimate, convert, issue (with a due date), credit, email, record payment, the overdue check and the recurring run. Money and quantities are typed as decimals (`12.50`, `2.5`) and parsed exactly, with no floating point. Editing an existing record, multi-line estimates and the PDF download link are not on screen yet.
