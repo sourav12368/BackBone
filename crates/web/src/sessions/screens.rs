@@ -2004,7 +2004,7 @@ fn document(
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="text" name=name value=value.clone() maxlength="120"/>{help}</label>
                             }.into_any(),
-                            FieldKind::Area(value)=>view!{
+                            FieldKind::Paste(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <textarea class="textarea textarea-bordered w-full font-mono" rows="8" name=name>{value.clone()}</textarea>{help}</label>
                             }.into_any(),

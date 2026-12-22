@@ -501,7 +501,7 @@ async fn import(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
                         name: "csv",
                         label: "leads-import-csv",
                         help: Some("leads-import-csv-help"),
-                        kind: FieldKind::Area(String::new()),
+                        kind: FieldKind::Paste(String::new()),
                     },
                     text("name_column", "leads-import-name-column", "name"),
                     text("email_column", "leads-import-email-column", "email"),

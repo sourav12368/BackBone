@@ -82,8 +82,6 @@ pub struct FormField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldKind {
     Text(String),
-    /// Several lines of text, such as a pasted file.
-    Area(String),
     /// `YYYY-MM-DD`
     Date(String),
     /// A single choice. `options` are `(value, shown text)`; an empty value means "none".
@@ -101,6 +99,9 @@ pub enum FieldKind {
     },
     /// Longer text with line breaks.
     Area(String),
+    /// A large pasted block such as a CSV file: no length limit in the browser, shown in a
+    /// fixed-width font. The server's own body limit still applies.
+    Paste(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

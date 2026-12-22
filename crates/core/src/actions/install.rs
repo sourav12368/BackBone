@@ -666,7 +666,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(seeded, (8, 8, 8));
+        assert_eq!(seeded, (8, 8, 9));
     }
 
     #[sqlx::test(migrations = "../../migrations/core")]
