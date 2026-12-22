@@ -247,6 +247,73 @@ impl Action for DutySave {
     }
 }
 
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawInput {
+    pub id: Uuid,
+}
+
+impl Validate for WithdrawInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.id.is_nil() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// Takes back the go-ahead for a duty: it stops creating tasks from the next pass. The duty
+/// and the tasks it already made stay as they are. Needs the same reach over the duty's
+/// assignee as saving it does.
+pub struct DutyWithdraw;
+
+impl Action for DutyWithdraw {
+    const NAME: &'static str = "my_work.duty_withdraw";
+    const CAPABILITY: &'static str = "my_work.duties";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = WithdrawInput;
+    type Output = bool;
+
+    async fn authorize(
+        access: &Access,
+        input: &WithdrawInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        let company = access.company_id(tx).await?;
+        let assignee = sqlx::query!(
+            "SELECT d.assignee_id, p.company_id FROM my_work_duty d
+             JOIN person p ON p.id = d.assignee_id WHERE d.id=$1 FOR UPDATE OF d",
+            input.id
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .filter(|row| row.company_id == company)
+        .ok_or(ActionError::NotFound)?
+        .assignee_id;
+        if !access.covers(assignee, tx).await? {
+            return Err(ActionError::Denied);
+        }
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: WithdrawInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(bool, Vec<Event>), ActionError> {
+        let revoked =
+            backbone_core::actions::scheduler::revoke(access, tx, "my_work", input.id).await?;
+        Ok((
+            revoked,
+            vec![Event {
+                kind: "duty.go_ahead_withdrawn",
+                subject: input.id,
+            }],
+        ))
+    }
+}
+
 pub mod consume;
 pub mod reconcile;
 
