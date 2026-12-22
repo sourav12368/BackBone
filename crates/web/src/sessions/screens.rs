@@ -2775,6 +2775,257 @@ pub(super) async fn plugin_download(
     }
 }
 
+/// Upload to a plugin screen: the fields first, then one `file` part, streamed into private
+/// staging with the size cap and signature checks, then handed to the plugin to store. The
+/// staged bytes are discarded afterwards whatever happened.
+pub(super) async fn plugin_upload(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Response {
+    use backbone_core::actions::files::FileStores;
+    if same_origin(&headers, &auth.origin).is_err() {
+        return plugin_do_refusal(auth, false, StatusCode::FORBIDDEN).await;
+    }
+    let Ok(hash) = session_hash(&headers) else {
+        return plugin_do_refusal(auth, false, StatusCode::UNAUTHORIZED).await;
+    };
+    let Ok(mut multipart) = multipart else {
+        return plugin_do_refusal(auth, false, StatusCode::BAD_REQUEST).await;
+    };
+    let Ok(stores) = FileStores::current() else {
+        return plugin_do_refusal(auth, false, StatusCode::SERVICE_UNAVAILABLE).await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    let known = backbone_core::plugin::registry()
+        .ok()
+        .and_then(|all| all.get_key_value(&id))
+        .map(|(key, _)| key.as_str());
+    let (Some(key), Some(hooks)) = (known, known.and_then(backbone_core::screens::lookup_files))
+    else {
+        return plugin_do_refusal(auth, false, StatusCode::NOT_FOUND).await;
+    };
+    if let Err(error) = plugins::route(&ctx, key).await {
+        let status = if error == ActionError::NotFound {
+            StatusCode::NOT_FOUND
+        } else {
+            plugin_failure(error)
+        };
+        return plugin_do_refusal(auth, false, status).await;
+    }
+
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut staged = None;
+    let mut name = String::new();
+    let mut status = StatusCode::BAD_REQUEST;
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => {
+                staged = None;
+                break;
+            }
+        };
+        let Some(field_name) = field.name().map(str::to_owned) else {
+            staged = None;
+            break;
+        };
+        if field_name != "file" {
+            match read_text_field(field, 4096).await {
+                Ok(text) => fields.push((field_name, text)),
+                Err(_) => break,
+            }
+            continue;
+        }
+        if staged.is_some() {
+            // One file per request.
+            staged = None;
+            break;
+        }
+        name = field.file_name().unwrap_or_default().to_owned();
+        let Ok(mut writer) = stores.staging.begin_staging(
+            backbone_core::upload::MAX_UPLOAD_BYTES,
+            backbone_core::upload::DeclaredType::default(),
+        ) else {
+            status = StatusCode::SERVICE_UNAVAILABLE;
+            break;
+        };
+        let mut failed = None;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(error) = writer.push(&chunk) {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    failed = Some(backbone_core::upload::UploadError::Io(
+                        std::io::ErrorKind::UnexpectedEof,
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(error) = failed {
+            status = match error {
+                backbone_core::upload::UploadError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                backbone_core::upload::UploadError::UnsupportedType
+                | backbone_core::upload::UploadError::InvalidSignature
+                | backbone_core::upload::UploadError::TypeMismatch => {
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE
+                }
+                _ => StatusCode::BAD_REQUEST,
+            };
+            break;
+        }
+        match writer.finish() {
+            Ok(done) => staged = Some(done),
+            Err(
+                backbone_core::upload::UploadError::UnsupportedType
+                | backbone_core::upload::UploadError::InvalidSignature,
+            ) => {
+                status = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let back: String = fields
+        .iter()
+        .find(|(key, _)| key == "back")
+        .map(|(_, value)| value.clone())
+        .filter(|value| {
+            !value.is_empty()
+                && !value.contains("//")
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_'))
+        })
+        .unwrap_or_default();
+    fields.retain(|(key, _)| key != "back");
+    let Some(staged) = staged else {
+        return plugin_do_refusal(auth, false, status).await;
+    };
+    let pending = backbone_core::screens::PendingUpload {
+        name,
+        staging_key: staged.key.clone(),
+        size_bytes: i64::try_from(staged.byte_count).unwrap_or(i64::MAX),
+    };
+    let result = (hooks.upload)(&ctx, &fields, pending).await;
+    backbone_core::actions::files::discard_staged(&staged.key);
+    match result {
+        Ok(()) => (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, format!("/app/{key}/{back}")),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+        )
+            .into_response(),
+        Err(error) => {
+            let status = match error {
+                ActionError::NotFound => StatusCode::NOT_FOUND,
+                ActionError::Conflict => StatusCode::CONFLICT,
+                other => plugin_failure(other),
+            };
+            plugin_do_refusal(auth, false, status).await
+        }
+    }
+}
+
+/// `Content-Disposition` for a download: always an attachment, with a generated ASCII name and
+/// the person's own name as an RFC 5987 `filename*` that is percent-encoded byte by byte.
+fn attachment_disposition(name: &str, content_type: &str) -> String {
+    let extension = match content_type {
+        "application/pdf" => "pdf",
+        "image/png" => "png",
+        _ => "jpg",
+    };
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename=\"attachment.{extension}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Download from a plugin: the plugin decides who may and opens the bytes; this only adds the
+/// headers that keep a browser from running or caching them.
+pub(super) async fn plugin_download(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path((id, item)): Path<(String, String)>,
+) -> Response {
+    let Ok(hash) = session_hash(&headers) else {
+        return plugin_do_refusal(auth, false, StatusCode::UNAUTHORIZED).await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    let known = backbone_core::plugin::registry()
+        .ok()
+        .and_then(|all| all.get_key_value(&id))
+        .map(|(key, _)| key.as_str());
+    let (Some(key), Some(hooks)) = (known, known.and_then(backbone_core::screens::lookup_files))
+    else {
+        return plugin_do_refusal(auth, false, StatusCode::NOT_FOUND).await;
+    };
+    let opened = match plugins::route(&ctx, key).await {
+        Ok(()) => (hooks.download)(&ctx, &item).await,
+        Err(error) => Err(error),
+    };
+    match opened {
+        Ok(file) => {
+            let disposition = attachment_disposition(&file.name, file.content_type);
+            let body = Body::from_stream(tokio_util::io::ReaderStream::new(
+                tokio::fs::File::from_std(file.file),
+            ));
+            let mut response = Response::new(body);
+            let h = response.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(file.content_type),
+            );
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(file.size_bytes));
+            if let Ok(value) = HeaderValue::from_str(&disposition) {
+                h.insert(header::CONTENT_DISPOSITION, value);
+            }
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+            response
+        }
+        Err(error) => {
+            let status = if error == ActionError::NotFound {
+                StatusCode::NOT_FOUND
+            } else {
+                plugin_failure(error)
+            };
+            plugin_do_refusal(auth, false, status).await
+        }
+    }
+}
+
 async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode) -> Response {
     if wants_json {
         return (status, [(header::CACHE_CONTROL, "no-store")]).into_response();
