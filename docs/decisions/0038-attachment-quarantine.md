@@ -1,8 +1,8 @@
 # 0038: Attachment metadata, quota and scan gate
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Decided by: Proposed by Claude, awaiting owner
+- Decided by: Owner
 
 ## Context
 

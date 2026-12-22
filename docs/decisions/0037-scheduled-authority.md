@@ -1,8 +1,8 @@
 # 0037: How the scheduled authority is built
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Decided by: Proposed by Claude, awaiting owner
+- Decided by: Owner
 
 ## Context
 

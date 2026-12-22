@@ -1,8 +1,8 @@
 # 0039: Plugin screens as a declared model
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Decided by: Proposed by Claude, awaiting owner
+- Decided by: Owner
 
 ## Context
 

@@ -1,8 +1,8 @@
 # 0036: Duty destination, delegation and occurrence record
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
-- Decided by: Proposed by Claude, awaiting owner
+- Decided by: Owner
 
 ## Context
 
