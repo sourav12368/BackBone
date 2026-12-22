@@ -7,6 +7,7 @@
 use super::*;
 use crate::attachments::check_task;
 use backbone_core::actions::files::{self, FileState};
+use backbone_core::upload::{ObjectKey, StagingKey};
 use serde::Serialize;
 
 const NAME_MAX: usize = 120;
@@ -138,6 +139,10 @@ pub struct Download {
     pub file: Uuid,
     pub name: String,
     pub size_bytes: i64,
+    pub content_type: &'static str,
+    /// Where the bytes are. Server side only: never serialised, so it cannot reach a client.
+    #[serde(skip)]
+    pub key: Option<ObjectKey>,
 }
 
 /// Decides that a person may download this attachment now, and records it. A file that is not
@@ -172,14 +177,162 @@ impl Action for Fetch {
         if info.state != FileState::Ready {
             return Err(ActionError::NotFound);
         }
+        let (key, content_type) = files::ready_object(access, tx, file).await?;
         Ok((
             Download {
                 file,
                 name,
                 size_bytes: info.size_bytes,
+                content_type,
+                key: Some(key),
             },
             vec![Event {
                 kind: "attachment.downloaded",
+                subject: input.attachment,
+            }],
+        ))
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct StageInput {
+    pub attachment: Uuid,
+    pub staging_key: String,
+}
+
+impl Validate for StageInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.attachment.is_nil() || StagingKey::parse(&self.staging_key).is_err() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub object_key: String,
+}
+
+/// The bytes of a reserved attachment have been written to staging: check them again and keep
+/// them quarantined under a fresh object key. Nothing is readable yet.
+pub struct Stage;
+
+impl Action for Stage {
+    const NAME: &'static str = "projects.attachment_stage";
+    const CAPABILITY: &'static str = "projects.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = StageInput;
+    type Output = Staged;
+
+    async fn authorize(
+        access: &Access,
+        input: &StageInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        linked(access, input.attachment, tx).await?;
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: StageInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Staged, Vec<Event>), ActionError> {
+        let (_, file, _) = linked(access, input.attachment, tx).await?;
+        let staging = StagingKey::parse(&input.staging_key).map_err(|_| ActionError::Invalid)?;
+        let key = files::stage_uploaded(access, tx, file, &staging).await?;
+        Ok((
+            Staged {
+                object_key: key.as_str().to_owned(),
+            },
+            vec![Event {
+                kind: "attachment.staged",
+                subject: input.attachment,
+            }],
+        ))
+    }
+}
+
+/// The scan was clean and the bytes are at their object key: the attachment becomes readable.
+pub struct Publish;
+
+impl Action for Publish {
+    const NAME: &'static str = "projects.attachment_publish";
+    const CAPABILITY: &'static str = "projects.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = AttachmentInput;
+    type Output = ();
+
+    async fn authorize(
+        access: &Access,
+        input: &AttachmentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        linked(access, input.attachment, tx).await?;
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: AttachmentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let (_, file, _) = linked(access, input.attachment, tx).await?;
+        files::publish(access, tx, file).await?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "attachment.published",
+                subject: input.attachment,
+            }],
+        ))
+    }
+}
+
+/// The upload did not finish, was refused, or did not scan clean: release the quota and take
+/// the attachment off the task. A readable attachment is never failed here.
+pub struct Abandon;
+
+impl Action for Abandon {
+    const NAME: &'static str = "projects.attachment_abandon";
+    const CAPABILITY: &'static str = "projects.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = AttachmentInput;
+    type Output = ();
+
+    async fn authorize(
+        access: &Access,
+        input: &AttachmentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        linked(access, input.attachment, tx).await?;
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: AttachmentInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let (_, file, _) = linked(access, input.attachment, tx).await?;
+        files::fail(access, tx, file).await?;
+        sqlx::query!(
+            "UPDATE projects_attachment SET unlinked_at=clock_timestamp(), unlinked_by=$2
+             WHERE id=$1",
+            input.attachment,
+            access.actor
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok((
+            (),
+            vec![Event {
+                kind: "attachment.abandoned",
                 subject: input.attachment,
             }],
         ))
