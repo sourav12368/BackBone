@@ -30,8 +30,10 @@ There are no Meta credentials yet and nothing may be sent to a real service. Dec
 
 ### Cross-cutting
 
-11. Core changes are kept small and separate: the marketing permission helpers (record, withdraw, check, suppress) used by the WhatsApp actions, two calls in `CALLS`, and the `whatsapp` source kind.
-12. Nothing here sends to Meta or any real mail relay in tests; the stand-in and the stub mail transport are used.
+11. **System authority for background work.** A new `AuthorityKind::System` and `run_system` let the worker run a named action as the system actor, with no session, no delegator and no company on the access. The list is closed (`SYSTEM_ACTIONS` in core): adding a name is a core change with a decision record. Each listed action takes its company from the rows it works on, writes only through the action layer, and is audited as the system. Finance uses the same list for its recurring and overdue runs (decision 0045 is withdrawn in favour of this). WhatsApp uses it for `whatsapp.outbound_claim` and `whatsapp.outbound_finish`; Reports for building and marking digests.
+12. **A shared inbox.** WhatsApp conversations belong to the company, not to one person. `whatsapp.view` and `whatsapp.send` therefore open the whole inbox at any scope; the scope does not narrow it. Lead links are resolved under the caller's own Leads scope.
+13. Core changes are kept small and separate: the marketing permission helpers (record, withdraw, check, suppress) used by the WhatsApp actions, two calls in `CALLS`, and the `whatsapp` source kind.
+14. Nothing here sends to Meta or any real mail relay in tests; the stand-in and the stub mail transport are used.
 
 ## Consequences
 
