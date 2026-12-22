@@ -7,8 +7,9 @@ use uuid::Uuid;
 pub mod customer;
 pub mod estimate;
 pub mod invoice;
-pub mod send;
+pub mod payment;
 pub mod recurring;
+pub mod send;
 
 pub(crate) const TEXT_MAX: usize = 200;
 pub(crate) const NOTE_MAX: usize = 2000;
@@ -106,3 +107,6 @@ pub(crate) async fn customer_row(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod payment_tests;

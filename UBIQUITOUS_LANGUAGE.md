@@ -78,6 +78,9 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Invoice` | Invoice | A bill sent to a customer |
 | `Estimate` | Estimate | A priced offer that can become an invoice |
 | `Payment` | Payment | Money received against an invoice |
+| `Customer` | Customer | A person or company we bill |
+| `CreditNote` | Credit note | A numbered record that reverses an issued invoice |
+| `RecurringInvoice` | Recurring invoice | A template that makes a draft invoice each month, quarter or year |
 
 ## Automation
 
