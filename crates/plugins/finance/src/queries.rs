@@ -570,3 +570,115 @@ pub async fn estimate_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<EstimateDetail, 
             .collect::<Result<_, sqlx::Error>>()?,
     })
 }
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct RecurringRow {
+    pub id: Uuid,
+    pub customer_name: String,
+    pub currency: String,
+    pub frequency: String,
+    /// `YYYY-MM-DD`
+    pub next_run_on: String,
+    pub active: bool,
+}
+
+/// Recurring templates the caller may see, newest first.
+pub async fn list_recurring(ctx: &Ctx<'_>) -> Result<Vec<RecurringRow>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let rows = sqlx::query(
+        "SELECT r.id, c.name, r.currency, r.frequency, r.next_run_on::text AS next_run_on, r.active
+         FROM finance_recurring r
+         JOIN finance_customer c ON c.id = r.customer_id
+         JOIN person me ON me.id = $1 AND me.company_id = r.company_id
+         WHERE ($2 = 'all' OR r.owner_id = $1
+           OR ($2 = 'team' AND EXISTS (
+                SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                WHERE a.person_id = $1 AND b.person_id = r.owner_id)))
+         ORDER BY r.created_at DESC, r.id DESC LIMIT 200",
+    )
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    rows.iter()
+        .map(|r| {
+            Ok(RecurringRow {
+                id: r.try_get("id")?,
+                customer_name: r.try_get("name")?,
+                currency: r.try_get("currency")?,
+                frequency: r.try_get("frequency")?,
+                next_run_on: r.try_get("next_run_on")?,
+                active: r.try_get("active")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(Into::into)
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct RecurringDetail {
+    pub id: Uuid,
+    pub customer: Uuid,
+    pub currency: String,
+    pub frequency: String,
+    pub next_run_on: String,
+    pub ends_on: Option<String>,
+    pub active: bool,
+    pub due_in_days: i32,
+    pub note: String,
+    pub lines: Vec<LineRow>,
+}
+
+/// One template with its lines, for editing. One the caller may not see is `NotFound`.
+pub async fn recurring_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<RecurringDetail, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let r = sqlx::query(
+        "SELECT r.id, r.customer_id, r.currency, r.frequency, r.next_run_on::text AS next_run_on,
+                r.ends_on::text AS ends_on, r.active, r.due_in_days, r.note
+         FROM finance_recurring r JOIN person me ON me.id = $1 AND me.company_id = r.company_id
+         WHERE r.id = $3 AND ($2 = 'all' OR r.owner_id = $1
+           OR ($2 = 'team' AND EXISTS (
+                SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                WHERE a.person_id = $1 AND b.person_id = r.owner_id)))",
+    )
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    let lines = sqlx::query(
+        "SELECT description, quantity_milli, unit_price_minor, vat_bp
+         FROM finance_recurring_line WHERE recurring_id = $1 ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(RecurringDetail {
+        id: r.try_get("id")?,
+        customer: r.try_get("customer_id")?,
+        currency: r.try_get("currency")?,
+        frequency: r.try_get("frequency")?,
+        next_run_on: r.try_get("next_run_on")?,
+        ends_on: r.try_get("ends_on")?,
+        active: r.try_get("active")?,
+        due_in_days: r.try_get("due_in_days")?,
+        note: r.try_get("note")?,
+        lines: lines
+            .iter()
+            .map(|r| {
+                Ok(LineRow {
+                    description: r.try_get("description")?,
+                    quantity_milli: r.try_get("quantity_milli")?,
+                    unit_price_minor: r.try_get("unit_price_minor")?,
+                    vat_bp: r.try_get("vat_bp")?,
+                    net_minor: 0,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()?,
+    })
+}
