@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scheduler_delegation SET revoked_at = clock_timestamp()\n         WHERE plugin = $1 AND subject = $2 AND company_id = $3 AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1f8dd0dae7f198323f9c05aa31601eb68d51e3d4cfb1323f2c5e78b38c7dab9"
+}

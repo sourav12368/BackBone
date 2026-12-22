@@ -8,6 +8,7 @@ mod dpia_register;
 mod events;
 mod managed_staff;
 mod projects_view_all;
+mod scheduler;
 
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
@@ -2810,6 +2811,12 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         "password_reset",
         Disposition::Excluded(
             "reset code digest and encrypted outbox are security material; safe status metadata is exported once issue 42 lands",
+        ),
+    ),
+    (
+        "scheduler_delegation",
+        Disposition::Excluded(
+            "record identifiers and a revision number only; the person's choice to delegate is exported as activity through the audit entry of the saving action",
         ),
     ),
     (
