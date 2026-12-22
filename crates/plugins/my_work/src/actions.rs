@@ -184,6 +184,7 @@ impl Action for DutySave {
     }
 }
 
+pub mod consume;
 pub mod reconcile;
 
 #[cfg(test)]

@@ -80,7 +80,7 @@ pub enum ReconcileOutcome {
     Removed { task_id: Uuid, revision: i64 },
 }
 
-fn map_rejection(reason: RejectionReason) -> ActionError {
+pub(super) fn map_rejection(reason: RejectionReason) -> ActionError {
     match reason {
         RejectionReason::StaleRevision | RejectionReason::DuplicateRevision => {
             ActionError::Conflict
@@ -89,6 +89,175 @@ fn map_rejection(reason: RejectionReason) -> ActionError {
         RejectionReason::InvalidRevision
         | RejectionReason::TaskMismatch
         | RejectionReason::InvalidAssignee => ActionError::Invalid,
+    }
+}
+
+pub(super) async fn validate_assignee_in_company(
+    company_id: Uuid,
+    snap: TaskSnapshot,
+    tx: &mut Tx<'_>,
+) -> Result<(), ActionError> {
+    if !snap.completed {
+        let active = sqlx::query_scalar!(
+            r#"SELECT EXISTS(
+                   SELECT 1 FROM person
+                   WHERE id = $1
+                     AND company_id = $2
+                     AND status = 'active'
+                     AND anonymized_at IS NULL
+               ) AS "e!""#,
+            snap.assignee_id,
+            company_id
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !active {
+            return Err(ActionError::NotFound);
+        }
+    } else if !snap.assignee_id.is_nil() {
+        let in_company = sqlx::query_scalar!(
+            r#"SELECT EXISTS(
+                   SELECT 1 FROM person
+                   WHERE id = $1 AND company_id = $2
+               ) AS "e!""#,
+            snap.assignee_id,
+            company_id
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !in_company {
+            return Err(ActionError::NotFound);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn load_projection_state_for_update(
+    company_id: Uuid,
+    task_id: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<Option<ProjectionState>, ActionError> {
+    let row = sqlx::query!(
+        r#"SELECT company_id, task_id, revision, assignee_id,
+                  due_on::text AS due_on, removed_at IS NOT NULL AS "is_removed!"
+           FROM my_work_task_projection
+           WHERE company_id = $1 AND task_id = $2
+           FOR UPDATE"#,
+        company_id,
+        task_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    match row {
+        None => Ok(None),
+        Some(r) => {
+            if r.is_removed {
+                Ok(Some(ProjectionState::Removed(RemovedTask {
+                    company_id: r.company_id,
+                    task_id: r.task_id,
+                    revision: r.revision,
+                })))
+            } else {
+                let assignee_id = r.assignee_id.ok_or(ActionError::Storage)?;
+                let due_on = r
+                    .due_on
+                    .as_deref()
+                    .map(LocalDate::parse)
+                    .transpose()
+                    .map_err(|_| ActionError::Storage)?;
+                Ok(Some(ProjectionState::Active(ProjectedTask {
+                    company_id: r.company_id,
+                    task_id: r.task_id,
+                    assignee_id,
+                    due_on,
+                    revision: r.revision,
+                })))
+            }
+        }
+    }
+}
+
+pub(super) async fn current_projection_revision(
+    company_id: Uuid,
+    task_id: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<Option<i64>, ActionError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT revision FROM my_work_task_projection WHERE company_id = $1 AND task_id = $2",
+        company_id,
+        task_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+pub(super) async fn try_apply_projection_update(
+    actor: Uuid,
+    company_id: Uuid,
+    update: ProjectionUpdate,
+    tx: &mut Tx<'_>,
+) -> Result<Option<ReconcileOutcome>, ActionError> {
+    let (task_id, assignee_id, due_on, is_removed, revision, outcome) = match update {
+        ProjectionUpdate::Upsert(projected) => (
+            projected.task_id,
+            Some(projected.assignee_id),
+            projected.due_on.map(|d| d.to_string()),
+            false,
+            projected.revision,
+            ReconcileOutcome::Upserted {
+                task_id: projected.task_id,
+                revision: projected.revision,
+            },
+        ),
+        ProjectionUpdate::Remove(removed) => (
+            removed.task_id,
+            None,
+            None,
+            true,
+            removed.revision,
+            ReconcileOutcome::Removed {
+                task_id: removed.task_id,
+                revision: removed.revision,
+            },
+        ),
+    };
+
+    // `SELECT ... FOR UPDATE` finds nothing when no row exists yet; the
+    // conditional upsert serializes concurrent first writes so a slower
+    // duplicate or stale revision never overwrites a newer winner.
+    let applied = sqlx::query_scalar!(
+        "INSERT INTO my_work_task_projection
+         (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::text::date, CASE WHEN $8 THEN now() ELSE NULL END)
+         ON CONFLICT (company_id, task_id) DO UPDATE
+         SET revision = EXCLUDED.revision,
+             assignee_id = EXCLUDED.assignee_id,
+             due_on = EXCLUDED.due_on,
+             removed_at = EXCLUDED.removed_at,
+             updated_at = now()
+         WHERE my_work_task_projection.revision < EXCLUDED.revision
+         RETURNING revision",
+        Uuid::now_v7(),
+        actor,
+        company_id,
+        task_id,
+        revision,
+        assignee_id,
+        due_on,
+        is_removed
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(applied.map(|_| outcome))
+}
+
+impl ReconcileOutcome {
+    pub(super) fn revision(self) -> i64 {
+        match self {
+            Self::Upserted { revision, .. } | Self::Removed { revision, .. } => revision,
+        }
     }
 }
 
@@ -121,38 +290,7 @@ impl Action for ReconcileTask {
         if snap.company_id != company_id {
             return Err(ActionError::Denied);
         }
-        if !snap.completed {
-            let active = sqlx::query_scalar!(
-                r#"SELECT EXISTS(
-                       SELECT 1 FROM person
-                       WHERE id = $1
-                         AND company_id = $2
-                         AND status = 'active'
-                         AND anonymized_at IS NULL
-                   ) AS "e!""#,
-                snap.assignee_id,
-                company_id
-            )
-            .fetch_one(&mut **tx)
-            .await?;
-            if !active {
-                return Err(ActionError::NotFound);
-            }
-        } else if !snap.assignee_id.is_nil() {
-            let in_company = sqlx::query_scalar!(
-                r#"SELECT EXISTS(
-                       SELECT 1 FROM person
-                       WHERE id = $1 AND company_id = $2
-                   ) AS "e!""#,
-                snap.assignee_id,
-                company_id
-            )
-            .fetch_one(&mut **tx)
-            .await?;
-            if !in_company {
-                return Err(ActionError::NotFound);
-            }
-        }
+        validate_assignee_in_company(company_id, snap, tx).await?;
         Ok(Scope::All)
     }
 
@@ -175,45 +313,7 @@ impl Action for ReconcileTask {
             return Err(ActionError::Denied);
         }
 
-        let row = sqlx::query!(
-            r#"SELECT company_id, task_id, revision, assignee_id,
-                      due_on::text AS due_on, removed_at IS NOT NULL AS "is_removed!"
-               FROM my_work_task_projection
-               WHERE company_id = $1 AND task_id = $2
-               FOR UPDATE"#,
-            company_id,
-            snap.task_id
-        )
-        .fetch_optional(&mut **tx)
-        .await?;
-
-        let existing = match row {
-            None => None,
-            Some(r) => {
-                if r.is_removed {
-                    Some(ProjectionState::Removed(RemovedTask {
-                        company_id: r.company_id,
-                        task_id: r.task_id,
-                        revision: r.revision,
-                    }))
-                } else {
-                    let assignee_id = r.assignee_id.ok_or(ActionError::Storage)?;
-                    let due_on = r
-                        .due_on
-                        .as_deref()
-                        .map(LocalDate::parse)
-                        .transpose()
-                        .map_err(|_| ActionError::Storage)?;
-                    Some(ProjectionState::Active(ProjectedTask {
-                        company_id: r.company_id,
-                        task_id: r.task_id,
-                        assignee_id,
-                        due_on,
-                        revision: r.revision,
-                    }))
-                }
-            }
-        };
+        let existing = load_projection_state_for_update(company_id, snap.task_id, tx).await?;
 
         let update = decide_reconciliation(
             company_id,
@@ -223,61 +323,16 @@ impl Action for ReconcileTask {
         )
         .map_err(map_rejection)?;
 
-        let (assignee_id, due_on, is_removed, revision, outcome) = match update {
-            ProjectionUpdate::Upsert(projected) => (
-                Some(projected.assignee_id),
-                projected.due_on.map(|d| d.to_string()),
-                false,
-                projected.revision,
-                ReconcileOutcome::Upserted {
-                    task_id: projected.task_id,
-                    revision: projected.revision,
-                },
-            ),
-            ProjectionUpdate::Remove(removed) => (
-                None,
-                None,
-                true,
-                removed.revision,
-                ReconcileOutcome::Removed {
-                    task_id: removed.task_id,
-                    revision: removed.revision,
-                },
-            ),
-        };
+        let outcome = try_apply_projection_update(access.actor, company_id, update, tx)
+            .await?
+            .ok_or(ActionError::Conflict)?;
 
-        // `SELECT ... FOR UPDATE` finds nothing when no row exists yet; the
-        // conditional upsert serializes concurrent first writes so a slower
-        // duplicate or stale revision never overwrites a newer winner.
-        let applied = sqlx::query_scalar!(
-            "INSERT INTO my_work_task_projection
-             (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::text::date, CASE WHEN $8 THEN now() ELSE NULL END)
-             ON CONFLICT (company_id, task_id) DO UPDATE
-             SET revision = EXCLUDED.revision,
-                 assignee_id = EXCLUDED.assignee_id,
-                 due_on = EXCLUDED.due_on,
-                 removed_at = EXCLUDED.removed_at,
-                 updated_at = now()
-             WHERE my_work_task_projection.revision < EXCLUDED.revision
-             RETURNING revision",
-            Uuid::now_v7(),
-            access.actor,
-            company_id,
+        let event = ActionEvent::task_v1(
+            "task.reconciled",
             snap.task_id,
-            revision,
-            assignee_id,
-            due_on,
-            is_removed
-        )
-        .fetch_optional(&mut **tx)
-        .await?;
-
-        if applied.is_none() {
-            return Err(ActionError::Conflict);
-        }
-
-        let event = ActionEvent::task_v1("task.reconciled", snap.task_id, company_id, revision)?;
+            company_id,
+            outcome.revision(),
+        )?;
         Ok((outcome, vec![event]))
     }
 }
