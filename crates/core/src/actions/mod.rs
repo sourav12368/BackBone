@@ -335,6 +335,39 @@ impl Access {
         })
     }
 
+    /// The access `creator` holds for `capability` right now, for a rule that runs as them
+    /// (decision 0042). Only the event worker may ask, and a consumer's lease must be for the
+    /// same company. The scope is read from the creator's current grants, never from the rule,
+    /// so a creator who lost the grant, was deactivated, left the company or whose plugin is
+    /// switched off is refused and nothing runs.
+    pub async fn acting_for_rule(
+        &self,
+        company: Uuid,
+        creator: Uuid,
+        capability: &str,
+        tx: &mut Tx<'_>,
+    ) -> Result<Access, ActionError> {
+        if self.actor != deliveries::EVENT_WORKER || creator.is_nil() || company.is_nil() {
+            return Err(ActionError::Denied);
+        }
+        if let Some(lease) = &self.consumer
+            && lease.company_id() != company
+        {
+            return Err(ActionError::Denied);
+        }
+        let probe = Access {
+            actor: creator,
+            scope: Scope::Own,
+            session_id: None,
+            consumer: None,
+        };
+        if probe.company_id(tx).await? != company {
+            return Err(ActionError::Denied);
+        }
+        let scope = probe.scope_for(capability, tx).await?;
+        Ok(Access { scope, ..probe })
+    }
+
     /// Resolve the current company-local calendar date and ISO week start inside
     /// the caller's transaction, deriving the company from the verified authority.
     pub async fn company_dates(&self, tx: &mut Tx<'_>) -> Result<CompanyDates, ActionError> {
@@ -566,6 +599,17 @@ where
     A::Input: DeserializeOwned,
 {
     dispatch::<A>(pool, Authority::EventConsumer(lease), input).await
+}
+
+/// Run an action under the narrow [`AuthorityKind::EventWorker`] authority, for the worker's own
+/// scheduled passes. No person and no lease is involved, so the action must take everything it
+/// needs from its input and check it, and may act for a person only through
+/// [`Access::acting_for_rule`].
+pub async fn run_worker<A: Action>(pool: &PgPool, input: A::Input) -> Result<A::Output, ActionError>
+where
+    A::Input: DeserializeOwned,
+{
+    dispatch::<A>(pool, Authority::EventWorker, input).await
 }
 
 /// Run a scheduled action as the person who delegated it. Only the operations named in

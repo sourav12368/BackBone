@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 const TITLE_MAX: usize = 120;
 
-/// Hand both calls to core. Call once at start-up.
+/// Hand the calls to core. Call once at start-up.
 pub fn register() -> Result<(), ActionError> {
     calls::register("projects.destination_check", destination_check)?;
-    calls::register("projects.task_create_scheduled", task_create_scheduled)
+    calls::register("projects.task_create_scheduled", task_create_scheduled)?;
+    calls::register("projects.task_create_automated", task_create_scheduled)
 }
 
 #[derive(Deserialize)]
