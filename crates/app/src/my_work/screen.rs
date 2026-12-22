@@ -41,13 +41,14 @@ async fn names(ctx: &Ctx<'_>, people: Vec<Uuid>) -> Result<HashMap<Uuid, String>
     if people.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, name FROM person WHERE id = ANY($1) AND status = 'active' AND anonymized_at IS NULL",
+    let rows = sqlx::query!(
+        "SELECT id, name FROM person
+         WHERE id = ANY($1) AND status = 'active' AND anonymized_at IS NULL",
+        &people
     )
-    .bind(&people)
     .fetch_all(ctx.pool)
     .await?;
-    Ok(rows.into_iter().collect())
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
 fn table(

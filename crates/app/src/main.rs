@@ -45,11 +45,7 @@ async fn start() -> std::io::Result<()> {
     plugins::register_screens();
     plugins::register_calls()?;
     let routes = backbone_web::router(pool.clone())?;
-    backbone_worker::events::start_with(
-        pool.clone(),
-        plugins::event_registry()?,
-        backbone_worker::events::WorkerConfig::default(),
-    )?;
+    backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
     plugins::start_scheduler(pool);
     axum::serve(
         listener,
