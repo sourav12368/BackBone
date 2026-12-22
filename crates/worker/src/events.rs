@@ -1212,8 +1212,12 @@ mod tests {
         assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
 
         let rows: Vec<(Uuid, String, Option<String>)> =
-            sqlx::query_as("SELECT id, status, error_code FROM event_delivery ORDER BY id")
-                .fetch_all(&pool)
+            // My Work now also subscribes to task events; its fan-out rows are not under test.
+            sqlx::query_as(
+                "SELECT id, status, error_code FROM event_delivery
+                 WHERE subscriber <> 'my_work' ORDER BY id",
+            )
+            .fetch_all(&pool)
                 .await
                 .unwrap();
         for (id, status, err_code) in &rows {
