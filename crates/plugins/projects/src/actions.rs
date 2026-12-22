@@ -182,6 +182,7 @@ impl Action for Save {
 pub mod board;
 pub mod checklist;
 pub mod comments;
+pub mod files;
 pub mod tasks;
 pub mod time_log;
 

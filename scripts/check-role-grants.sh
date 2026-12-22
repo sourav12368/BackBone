@@ -272,6 +272,19 @@ verify_projects_grants() {
     test "$(run_app_sql "SELECT COALESCE(sum(minutes),0) FROM projects_time_log WHERE person_id = '$person_id';")" = "90"
     expect_app_denied "time log UPDATE" "UPDATE projects_time_log SET minutes = 1;"
     expect_app_denied "time log DELETE" "DELETE FROM projects_time_log;"
+    local file_id="00000000-0000-4000-8000-0000000000e2" attachment_id="00000000-0000-4000-8000-000000000037"
+    run_app_sql "INSERT INTO file_object (id, created_by, company_id, size_bytes)
+                 VALUES ('$file_id', '$person_id', '$company_id', 10);" >/dev/null
+    run_app_sql "INSERT INTO projects_attachment (id, created_by, task_id, file_id, name)
+                 VALUES ('$attachment_id', '$person_id', '$task_id', '$file_id', 'plan.pdf');" >/dev/null
+    run_app_sql "UPDATE projects_attachment SET unlinked_at = now(), unlinked_by = '$person_id' WHERE id = '$attachment_id';" >/dev/null
+    test "$(run_app_sql "SELECT name FROM projects_attachment WHERE task_id = '$task_id' AND unlinked_by = '$person_id';")" = "plan.pdf"
+    expect_app_denied "attachment DELETE" "DELETE FROM projects_attachment;"
+    expect_app_denied "attachment TRUNCATE" "TRUNCATE projects_attachment;"
+    expect_app_denied "attachment UPDATE file" "UPDATE projects_attachment SET file_id = file_id WHERE id = '$attachment_id';"
+    expect_app_denied "attachment UPDATE name" "UPDATE projects_attachment SET name = 'x' WHERE id = '$attachment_id';"
+    expect_app_denied "attachment UPDATE task" "UPDATE projects_attachment SET task_id = task_id WHERE id = '$attachment_id';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_attachment; DELETE FROM file_object WHERE id = '$file_id';" >/dev/null
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_time_log; DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
 }
 
@@ -419,7 +432,7 @@ verify_occurrence_grants
 verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
-GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
+GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
