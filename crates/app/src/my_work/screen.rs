@@ -171,6 +171,10 @@ pub async fn personal(
             label: "my-work-team-title",
             to: "team".to_owned(),
         },
+        Block::Link {
+            label: "my-work-duties-title",
+            to: "duties".to_owned(),
+        },
     ];
     out.extend(blocks(
         [&g.overdue, &g.today, &g.this_week, &g.this_month],

@@ -71,6 +71,23 @@ pub async fn list_tasks(ctx: &Ctx<'_>, filter: TaskFilter) -> Result<Vec<TaskRow
     Ok(rows)
 }
 
+/// Projects the caller works on, by name, for a destination picker. Needs `projects.edit`.
+pub async fn my_projects(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.edit", &mut tx).await?;
+    let rows = sqlx::query!(
+        "SELECT p.id, p.name FROM projects_project p
+         JOIN projects_member m ON m.project_id = p.id AND m.person_id = $1
+         JOIN person me ON me.id = $1 AND me.company_id = p.company_id
+         ORDER BY p.name, p.id LIMIT 200",
+        access.actor
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct TaskFile {
     pub attachment: Uuid,

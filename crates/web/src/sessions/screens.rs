@@ -1986,6 +1986,45 @@ fn document(
                         view!{<ul class="grid gap-3">{items}</ul>}.into_any()
                     }
                 },
+                backbone_core::screens::Block::Form{action,back,fields,submit}=>{
+                    use backbone_core::screens::FieldKind;
+                    let post=format!("/app/{plugin_id}/do/{action}");
+                    let controls=fields.iter().map(|field|{
+                        let name=field.name;
+                        let help=field.help.map(|key|view!{<span class="text-sm text-base-content/70">{t(key)}</span>});
+                        match &field.kind{
+                            FieldKind::Hidden(value)=>view!{<input type="hidden" name=name value=value.clone()/>}.into_any(),
+                            FieldKind::Text(value)=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <input class="input input-bordered w-full" type="text" name=name value=value.clone() maxlength="120"/>{help}</label>
+                            }.into_any(),
+                            FieldKind::Date(value)=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <input class="input input-bordered w-full" type="date" name=name value=value.clone()/>{help}</label>
+                            }.into_any(),
+                            FieldKind::Check(checked)=>view!{
+                                <label class="flex items-start gap-2"><input class="checkbox mt-1" type="checkbox" name=name value="on" checked=*checked/>
+                                    <span class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>{help}</span></label>
+                            }.into_any(),
+                            FieldKind::Choice{value,options}=>{
+                                let items=options.iter().map(|(option,shown)|view!{
+                                    <option value=option.clone() selected=option==value>{cell(shown)}</option>
+                                }).collect_view();
+                                view!{
+                                    <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                        <select class="select select-bordered w-full" name=name>{items}</select>{help}</label>
+                                }.into_any()
+                            },
+                        }
+                    }).collect_view();
+                    view!{
+                        <form method="post" action=post class="grid gap-3">
+                            <input type="hidden" name="back" value=back.clone()/>
+                            {controls}
+                            <button class="btn btn-primary w-fit" type="submit">{t(submit)}</button>
+                        </form>
+                    }.into_any()
+                },
                 backbone_core::screens::Block::Files{field,item,back,items,empty}=>{
                     let list=if items.is_empty(){
                         shell::empty_state(t(empty),String::new()).into_any()
@@ -6450,6 +6489,80 @@ async fn every_screen_renders_with_every_label_present() {
                         head: vec!["projects-col-task"],
                         rows: Vec::new(),
                         empty: "projects-tasks-empty",
+                    },
+                    backbone_core::screens::Block::Table {
+                        head: vec!["projects-col-task"],
+                        rows: vec![vec![backbone_core::screens::Cell::Link {
+                            text: "Book the venue".to_owned(),
+                            to: "task/7".to_owned(),
+                        }]],
+                        empty: "projects-tasks-empty",
+                    },
+                    backbone_core::screens::Block::Form {
+                        action: "duty_save",
+                        back: "duties".to_owned(),
+                        submit: "my-work-duty-save",
+                        fields: vec![
+                            backbone_core::screens::FormField {
+                                name: "id",
+                                label: "",
+                                help: None,
+                                kind: backbone_core::screens::FieldKind::Hidden("x".to_owned()),
+                            },
+                            backbone_core::screens::FormField {
+                                name: "title",
+                                label: "my-work-duty-title",
+                                help: None,
+                                kind: backbone_core::screens::FieldKind::Text("a\"b".to_owned()),
+                            },
+                            backbone_core::screens::FormField {
+                                name: "starts_on",
+                                label: "my-work-duty-starts",
+                                help: None,
+                                kind: backbone_core::screens::FieldKind::Date(
+                                    "2027-01-15".to_owned(),
+                                ),
+                            },
+                            backbone_core::screens::FormField {
+                                name: "weekday",
+                                label: "my-work-duty-weekday",
+                                help: Some("my-work-duty-weekday-help"),
+                                kind: backbone_core::screens::FieldKind::Choice {
+                                    value: "2".to_owned(),
+                                    options: vec![
+                                        (
+                                            "1".to_owned(),
+                                            backbone_core::screens::Cell::Label(
+                                                "my-work-weekday-1",
+                                            ),
+                                        ),
+                                        (
+                                            "2".to_owned(),
+                                            backbone_core::screens::Cell::Text(
+                                                "<b>x</b>".to_owned(),
+                                            ),
+                                        ),
+                                    ],
+                                },
+                            },
+                            backbone_core::screens::FormField {
+                                name: "go_ahead",
+                                label: "my-work-duty-go-ahead",
+                                help: Some("my-work-duty-go-ahead-help"),
+                                kind: backbone_core::screens::FieldKind::Check(true),
+                            },
+                        ],
+                    },
+                    backbone_core::screens::Block::Files {
+                        field: "task",
+                        item: "7".to_owned(),
+                        back: "task/7".to_owned(),
+                        items: vec![backbone_core::screens::FileRow {
+                            name: "plan.pdf".to_owned(),
+                            size: "2 KB".to_owned(),
+                            to: "download/9".to_owned(),
+                        }],
+                        empty: "projects-files-empty",
                     },
                 ],
             },
