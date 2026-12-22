@@ -2468,7 +2468,7 @@ pub(super) async fn plugin_do(
         return plugin_do_refusal(auth, wants_json, StatusCode::UNAUTHORIZED).await;
     };
     let Ok(Form(mut fields)) = form else {
-        return plugin_do_refusal(auth, wants_json, StatusCode::BAD_REQUEST).await;
+        return plugin_refusal(auth, Some(&hash), wants_json, StatusCode::BAD_REQUEST).await;
     };
     // `back` only says which page of this plugin to return to; the plugin never sees it.
     let back = fields
@@ -2522,12 +2522,13 @@ pub(super) async fn plugin_do(
         )
             .into_response(),
         Err(error) => {
-            let status = if error == ActionError::NotFound {
-                StatusCode::NOT_FOUND
-            } else {
-                plugin_failure(error)
+            let status = match error {
+                ActionError::NotFound => StatusCode::NOT_FOUND,
+                // Something this form clashes with, such as a name already in use.
+                ActionError::Conflict => StatusCode::CONFLICT,
+                other => plugin_failure(other),
             };
-            plugin_do_refusal(auth, wants_json, status).await
+            plugin_refusal(auth, Some(&hash), wants_json, status).await
         }
     }
 }
@@ -2549,10 +2550,10 @@ pub(super) async fn plugin_upload(
         return plugin_do_refusal(auth, false, StatusCode::UNAUTHORIZED).await;
     };
     let Ok(mut multipart) = multipart else {
-        return plugin_do_refusal(auth, false, StatusCode::BAD_REQUEST).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::BAD_REQUEST).await;
     };
     let Ok(stores) = FileStores::current() else {
-        return plugin_do_refusal(auth, false, StatusCode::SERVICE_UNAVAILABLE).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::SERVICE_UNAVAILABLE).await;
     };
     let ctx = Ctx {
         pool: &auth.pool,
@@ -2564,7 +2565,7 @@ pub(super) async fn plugin_upload(
         .map(|(key, _)| key.as_str());
     let (Some(key), Some(hooks)) = (known, known.and_then(backbone_core::screens::lookup_files))
     else {
-        return plugin_do_refusal(auth, false, StatusCode::NOT_FOUND).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::NOT_FOUND).await;
     };
     if let Err(error) = plugins::route(&ctx, key).await {
         let status = if error == ActionError::NotFound {
@@ -2572,7 +2573,7 @@ pub(super) async fn plugin_upload(
         } else {
             plugin_failure(error)
         };
-        return plugin_do_refusal(auth, false, status).await;
+        return plugin_refusal(auth, Some(&hash), false, status).await;
     }
 
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -2670,7 +2671,7 @@ pub(super) async fn plugin_upload(
         .unwrap_or_default();
     fields.retain(|(key, _)| key != "back");
     let Some(staged) = staged else {
-        return plugin_do_refusal(auth, false, status).await;
+        return plugin_refusal(auth, Some(&hash), false, status).await;
     };
     let pending = backbone_core::screens::PendingUpload {
         name,
@@ -2696,7 +2697,7 @@ pub(super) async fn plugin_upload(
                 ActionError::Held => StatusCode::UNPROCESSABLE_ENTITY,
                 other => plugin_failure(other),
             };
-            plugin_do_refusal(auth, false, status).await
+            plugin_refusal(auth, Some(&hash), false, status).await
         }
     }
 }
@@ -2740,7 +2741,7 @@ pub(super) async fn plugin_download(
         .map(|(key, _)| key.as_str());
     let (Some(key), Some(hooks)) = (known, known.and_then(backbone_core::screens::lookup_files))
     else {
-        return plugin_do_refusal(auth, false, StatusCode::NOT_FOUND).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::NOT_FOUND).await;
     };
     let opened = match plugins::route(&ctx, key).await {
         Ok(()) => (hooks.download)(&ctx, &item).await,
@@ -2782,12 +2783,23 @@ pub(super) async fn plugin_download(
             } else {
                 plugin_failure(error)
             };
-            plugin_do_refusal(auth, false, status).await
+            plugin_refusal(auth, Some(&hash), false, status).await
         }
     }
 }
 
 async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode) -> Response {
+    plugin_refusal(auth, None, wants_json, status).await
+}
+
+/// A refused plugin request. With the person's session the error page is the signed-in one,
+/// whose link goes back to the menu rather than to sign-in.
+async fn plugin_refusal(
+    auth: Arc<Auth>,
+    session: Option<&[u8; 32]>,
+    wants_json: bool,
+    status: StatusCode,
+) -> Response {
     if wants_json {
         return (status, [(header::CACHE_CONTROL, "no-store")]).into_response();
     }
@@ -2802,7 +2814,12 @@ async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode
         StatusCode::UNPROCESSABLE_ENTITY => "upload-blocked",
         _ => "access-denied",
     };
-    render(auth, Page::Error(key), status).await
+    match session {
+        Some(hash) if status != StatusCode::UNAUTHORIZED => {
+            signed_render(auth, hash, None, Page::Error(key), status).await
+        }
+        _ => render(auth, Page::Error(key), status).await,
+    }
 }
 
 async fn settings_response(

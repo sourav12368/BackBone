@@ -4653,6 +4653,7 @@ fn board_action<'a>(
                     ("card-1", "doing" | "done") => Ok(column.clone()),
                     ("card-1", _) => Err(ActionError::Invalid),
                     ("locked", _) => Err(ActionError::Denied),
+                    ("twin", _) => Err(ActionError::Conflict),
                     _ => Err(ActionError::NotFound),
                 }
             }
@@ -4748,6 +4749,7 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
         ("task=card-1&to=nowhere", StatusCode::BAD_REQUEST),
         ("task=locked&to=doing", StatusCode::FORBIDDEN),
         ("task=gone&to=doing", StatusCode::NOT_FOUND),
+        ("task=twin&to=doing", StatusCode::CONFLICT),
         ("to=doing", StatusCode::BAD_REQUEST),
     ] {
         let (status, _) = send(
@@ -4756,6 +4758,34 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
         )
         .await;
         assert_eq!(status, wanted, "{body}");
+    }
+    // A refused form says what was wrong, and only a real refusal says there is no access. A
+    // signed-in person is offered the menu, not sign-in.
+    for (body, wanted, said) in [
+        (
+            "task=card-1&to=nowhere",
+            StatusCode::BAD_REQUEST,
+            "nothing was saved",
+        ),
+        ("task=twin&to=doing", StatusCode::CONFLICT, "already exists"),
+        (
+            "task=locked&to=doing",
+            StatusCode::FORBIDDEN,
+            "don’t have access",
+        ),
+    ] {
+        let (status, _, page) =
+            send_bytes(&router, post(uri, Some(&cookie), vec![ORIGIN], body)).await;
+        let page = String::from_utf8_lossy(&page);
+        assert_eq!(status, wanted, "{body}");
+        assert!(page.contains(said), "{body}: {page}");
+        assert!(
+            page.contains("Back to menu") && !page.contains("Sign in"),
+            "{body}: {page}"
+        );
+        if wanted != StatusCode::FORBIDDEN {
+            assert!(!page.contains("don’t have access"), "{body}");
+        }
     }
     let (status, _) = send(
         &router,
