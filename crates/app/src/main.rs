@@ -1,4 +1,5 @@
 use backbone_core::db;
+mod intake;
 #[cfg(test)]
 mod overdue_flow_tests;
 mod plugins;
@@ -44,7 +45,13 @@ async fn start() -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     plugins::register_screens();
     plugins::register_calls()?;
-    let routes = backbone_web::router(pool.clone())?;
+    let field_key = std::env::var("FIELD_KEY")
+        .map_err(|_| std::io::Error::other("auth.config"))
+        .and_then(|k| {
+            backbone_core::actions::intake::FieldKey::from_hex(&k)
+                .map_err(|_| std::io::Error::other("auth.config"))
+        })?;
+    let routes = backbone_web::router(pool.clone())?.merge(intake::routes(pool.clone(), field_key));
     backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
     plugins::start_scheduler(pool);
     axum::serve(

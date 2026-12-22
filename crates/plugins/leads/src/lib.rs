@@ -1,10 +1,12 @@
 //! The `leads` plugin. Its manifest is `plugin.toml`; its tables live in `migrations/leads`.
 
 pub mod assign;
+pub mod calls;
 pub mod contact;
 pub mod contact_log;
 pub mod duplicates;
 pub mod import;
+pub mod intake;
 pub mod lead;
 pub mod merge;
 pub mod pipeline;

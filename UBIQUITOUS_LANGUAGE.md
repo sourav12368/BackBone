@@ -39,6 +39,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | --- | --- | --- |
 | `Lead` | Lead | A possible customer. Never "contact", "prospect" or "deal" in code |
 | `Pipeline` | Pipeline | An ordered set of stages a lead moves through |
+| `IntakeSource` | Lead connection | A web form or lead-ads connection that files leads by signing its requests. It acts as the person who connected it |
 | `Stage` | Stage | One step in a pipeline |
 | `FollowUp` | Follow-up | A dated next step on a lead. Every open lead has one |
 | `Source` | Source | Where a lead came from: Meta form, website, CSV, manual |

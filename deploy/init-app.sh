@@ -130,6 +130,15 @@ GRANT SELECT (
 ) ON file_object TO app;
 GRANT INSERT (id, created_by, company_id, size_bytes) ON file_object TO app;
 GRANT UPDATE (detected_type, state, storage_key, ready_at) ON file_object TO app;
+
+-- Signed intake sources (decision 0043). The app never deletes a source or a delivery
+-- record; a source is revoked, and its sealed secret is never rewritten.
+REVOKE ALL ON intake_source, intake_delivery FROM app;
+GRANT SELECT (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at, created_at, updated_at) ON intake_source TO app;
+GRANT INSERT (id, created_by, company_id, plugin, kind, name, secret_sealed) ON intake_source TO app;
+GRANT UPDATE (revoked_at, updated_at) ON intake_source TO app;
+GRANT SELECT (source_id, delivery_id, created_at) ON intake_delivery TO app;
+GRANT INSERT (source_id, delivery_id) ON intake_delivery TO app;
 REVOKE UPDATE (file_quota_bytes) ON company FROM app;
 GRANT SELECT (file_quota_bytes) ON company TO app;
 -- Audit rows carry references only. The app role can insert the reference
@@ -248,6 +257,12 @@ BEGIN
         EXECUTE 'REVOKE ALL ON leads_duplicate FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, lead_id, other_id, matched_on, created_at) ON leads_duplicate TO app';
         EXECUTE 'GRANT INSERT (id, created_by, lead_id, other_id, matched_on) ON leads_duplicate TO app';
+    END IF;
+    IF to_regclass('public.leads_intake_target') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_intake_target FROM app';
+        EXECUTE 'GRANT SELECT (intake_source_id, created_by, pipeline_id, lead_source_id, created_at, updated_at) ON leads_intake_target TO app';
+        EXECUTE 'GRANT INSERT (intake_source_id, created_by, pipeline_id, lead_source_id) ON leads_intake_target TO app';
+        EXECUTE 'GRANT UPDATE (pipeline_id, lead_source_id, updated_at) ON leads_intake_target TO app';
     END IF;
     IF to_regclass('public.leads_contact') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON leads_contact FROM app';
