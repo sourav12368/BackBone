@@ -105,11 +105,12 @@ async fn a_duty_creates_one_real_task_with_one_event_and_one_audit_entry(pool: P
             .fetch_one(&pool)
             .await
             .unwrap();
-    let audits: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='my_work.duty_occurrence'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action='my_work.duty_occurrence'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!((events, audits), (1, 1));
 }
 

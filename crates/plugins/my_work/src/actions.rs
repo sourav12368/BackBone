@@ -223,10 +223,9 @@ impl Action for DutySave {
                 serde_json::json!({ "project": project, "person": input.assignee }),
             )
             .await?;
-            let revision =
-                sqlx::query_scalar!("SELECT revision FROM my_work_duty WHERE id=$1", id)
-                    .fetch_one(&mut **tx)
-                    .await?;
+            let revision = sqlx::query_scalar!("SELECT revision FROM my_work_duty WHERE id=$1", id)
+                .fetch_one(&mut **tx)
+                .await?;
             backbone_core::actions::scheduler::delegate(
                 access,
                 tx,

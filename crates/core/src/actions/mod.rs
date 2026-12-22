@@ -191,7 +191,10 @@ async fn lock(exclusive: bool, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     Ok(())
 }
 
-pub(crate) async fn require_plugin_enabled(plugin: &str, tx: &mut Tx<'_>) -> Result<(), ActionError> {
+pub(crate) async fn require_plugin_enabled(
+    plugin: &str,
+    tx: &mut Tx<'_>,
+) -> Result<(), ActionError> {
     if plugin != "core"
         && !sqlx::query_scalar!("SELECT enabled FROM plugin_state WHERE plugin = $1", plugin)
             .fetch_optional(&mut **tx)
@@ -282,11 +285,7 @@ impl Access {
     /// never from anything a caller passes in (decision 0041). A plugin that is switched off,
     /// an inactive or erased person, a capability or its plugin's `.view` set to off, and a
     /// missing grant are all `Denied` or `PluginDisabled`.
-    pub async fn scope_for(
-        &self,
-        capability: &str,
-        tx: &mut Tx<'_>,
-    ) -> Result<Scope, ActionError> {
+    pub async fn scope_for(&self, capability: &str, tx: &mut Tx<'_>) -> Result<Scope, ActionError> {
         let (plugin, _) = capability.split_once('.').ok_or(ActionError::Invalid)?;
         require_plugin_enabled(plugin, tx).await?;
         let company = self.company_id(tx).await?;

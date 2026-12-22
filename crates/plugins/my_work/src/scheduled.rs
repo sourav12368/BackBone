@@ -6,8 +6,8 @@
 use crate::actions::Cadence;
 use crate::occurrences::{DutySchedule, LocalDate};
 use backbone_core::actions::{
-    Access, Action, ActionError, ActionEvent, AuthorityKind, Scope, Tx, Validate,
-    run_scheduled, scheduler::Delegation,
+    Access, Action, ActionError, ActionEvent, AuthorityKind, Scope, Tx, Validate, run_scheduled,
+    scheduler::Delegation,
 };
 use backbone_core::calls;
 use serde::Deserialize;
@@ -43,7 +43,11 @@ struct DutyRow {
     schedule: DutySchedule,
 }
 
-fn cadence(kind: &str, weekday: Option<i16>, month_day: Option<i16>) -> Result<Cadence, ActionError> {
+fn cadence(
+    kind: &str,
+    weekday: Option<i16>,
+    month_day: Option<i16>,
+) -> Result<Cadence, ActionError> {
     let small = |v: Option<i16>| {
         v.and_then(|v| u8::try_from(v).ok())
             .ok_or(ActionError::Invalid)

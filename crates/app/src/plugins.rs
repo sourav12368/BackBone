@@ -49,8 +49,7 @@ pub fn register_screens() {
 
 /// Hand each linked plugin's cross-plugin calls to core (decision 0041). Call once at start-up.
 pub fn register_calls() -> std::io::Result<()> {
-    backbone_plugin_projects::calls::register()
-        .map_err(|_| std::io::Error::other("calls.register"))
+    backbone_plugin_projects::calls::register().map_err(|_| std::io::Error::other("calls.register"))
 }
 
 /// Create due scheduled duty tasks once a minute, for as long as the process runs. A failed

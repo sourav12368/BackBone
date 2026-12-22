@@ -64,7 +64,8 @@ async fn setup(pool: &PgPool) {
 }
 
 fn create(key: u128, assignee: Uuid, title: &str) -> Req {
-    req("projects.task_create_scheduled",
+    req(
+        "projects.task_create_scheduled",
         json!({"key": Uuid::from_u128(key), "project": PROJECT, "assignee": assignee,
                "title": title, "due_on": "2027-01-04"}),
     )
@@ -130,7 +131,8 @@ async fn refusals_write_nothing(pool: PgPool) {
         create(0x9003, LEFT, "x"),
         create(0, MATE, "x"),
         create(0x9003, MATE, "   "),
-        req("projects.task_create_scheduled",
+        req(
+            "projects.task_create_scheduled",
             json!({"key": Uuid::from_u128(1), "project": PROJECT, "assignee": MATE,
                    "title": "x", "due_on": "2027-13-40"}),
         ),
@@ -142,7 +144,8 @@ async fn refusals_write_nothing(pool: PgPool) {
         ));
     }
     // Another company's project does not exist for this caller.
-    let foreign = req("projects.task_create_scheduled",
+    let foreign = req(
+        "projects.task_create_scheduled",
         json!({"key": Uuid::from_u128(0x9004), "project": FOREIGN_PROJECT, "assignee": FOREIGN,
                "title": "x", "due_on": "2027-01-04"}),
     );
@@ -163,7 +166,8 @@ async fn a_lost_grant_or_a_switched_off_plugin_stops_the_call(pool: PgPool) {
     setup(&pool).await;
     let c = ctx(&pool, &OWNER_HASH);
     let check = || {
-        req("projects.destination_check",
+        req(
+            "projects.destination_check",
             json!({"project": PROJECT, "person": MATE}),
         )
     };

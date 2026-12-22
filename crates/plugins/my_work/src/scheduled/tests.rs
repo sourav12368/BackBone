@@ -26,7 +26,11 @@ fn create<'a, 'b>(_: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> CallFuture
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(input["key"].as_str().and_then(|k| k.parse::<Uuid>().ok()))
-        .bind(input["assignee"].as_str().and_then(|k| k.parse::<Uuid>().ok()))
+        .bind(
+            input["assignee"]
+                .as_str()
+                .and_then(|k| k.parse::<Uuid>().ok()),
+        )
         .bind(input["title"].as_str())
         .bind(input["due_on"].as_str())
         .execute(&mut **tx)
@@ -102,7 +106,13 @@ async fn a_go_ahead_makes_todays_task_once_and_nothing_before_it(pool: PgPool) {
         }
     );
     assert_eq!(run_due(&pool).await.unwrap(), Pass::default());
-    assert_eq!((count(&pool, "my_work_occurrence").await, count(&pool, "stub_task").await), (1, 1));
+    assert_eq!(
+        (
+            count(&pool, "my_work_occurrence").await,
+            count(&pool, "stub_task").await
+        ),
+        (1, 1)
+    );
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
@@ -115,7 +125,13 @@ async fn catch_up_after_downtime_fills_each_missed_date_once(pool: PgPool) {
         .unwrap();
     assert_eq!(run_due(&pool).await.unwrap().created, 4);
     assert_eq!(run_due(&pool).await.unwrap().created, 0);
-    assert_eq!((count(&pool, "my_work_occurrence").await, count(&pool, "stub_task").await), (4, 4));
+    assert_eq!(
+        (
+            count(&pool, "my_work_occurrence").await,
+            count(&pool, "stub_task").await
+        ),
+        (4, 4)
+    );
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
@@ -136,7 +152,13 @@ async fn two_workers_on_one_date_make_one_task(pool: PgPool) {
         run_scheduled::<DutyOccurrence>(&pool, &delegation, mk()),
     );
     assert_eq!(a.unwrap(), b.unwrap());
-    assert_eq!((count(&pool, "my_work_occurrence").await, count(&pool, "stub_task").await), (1, 1));
+    assert_eq!(
+        (
+            count(&pool, "my_work_occurrence").await,
+            count(&pool, "stub_task").await
+        ),
+        (1, 1)
+    );
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
@@ -150,7 +172,9 @@ async fn a_changed_duty_or_a_withdrawn_go_ahead_creates_nothing(pool: PgPool) {
     // Editing what the duty does ends the go-ahead; a saved-again duty without one stays idle.
     let mut edit = input(days_ago(&pool, 1).await, Cadence::Daily, false);
     edit.id = Some(duty);
-    run::<DutySave>(&ctx(&pool, &OWNER_HASH), edit).await.unwrap();
+    run::<DutySave>(&ctx(&pool, &OWNER_HASH), edit)
+        .await
+        .unwrap();
     assert_eq!(run_due(&pool).await.unwrap(), Pass::default());
     let today = days_ago(&pool, 0).await;
     let stale = OccurrenceInput {
@@ -161,7 +185,13 @@ async fn a_changed_duty_or_a_withdrawn_go_ahead_creates_nothing(pool: PgPool) {
         run_scheduled::<DutyOccurrence>(&pool, &old, stale).await,
         Err(ActionError::Denied)
     ));
-    assert_eq!((count(&pool, "my_work_occurrence").await, count(&pool, "stub_task").await), (0, 0));
+    assert_eq!(
+        (
+            count(&pool, "my_work_occurrence").await,
+            count(&pool, "stub_task").await
+        ),
+        (0, 0)
+    );
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]

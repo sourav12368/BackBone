@@ -25,7 +25,8 @@ pub struct CallOutput {
     pub events: Vec<ActionEvent>,
 }
 
-pub type CallFuture<'a> = Pin<Box<dyn Future<Output = Result<CallOutput, ActionError>> + Send + 'a>>;
+pub type CallFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<CallOutput, ActionError>> + Send + 'a>>;
 
 /// A call's implementation: the caller's access, the JSON input and the caller's transaction.
 pub type CallFn = for<'a, 'b> fn(&'a Access, Value, &'a mut Tx<'b>) -> CallFuture<'a>;
