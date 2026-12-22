@@ -130,6 +130,21 @@ expect_app_denied() {
     fi
 }
 
+# Like expect_app_denied, but for a refusal by a trigger or CHECK rather than a missing grant.
+expect_app_refused() {
+    local label=$1
+    local sql=$2
+    local err
+    if err=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username app --dbname postgres -c "$sql" 2>&1); then
+        echo "Expected refusal for $label, but query succeeded" >&2
+        exit 1
+    fi
+    if [[ "$err" != *"payroll run"* && "$err" != *"violates check constraint"* ]]; then
+        echo "Expected a payroll guard to refuse $label, got: $err" >&2
+        exit 1
+    fi
+}
+
 verify_scheduler_grants() {
     local id="00000000-0000-4000-8000-0000000000d1" subject="00000000-0000-4000-8000-0000000000d2"
     run_app_sql "INSERT INTO scheduler_delegation (id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id)
@@ -347,6 +362,75 @@ verify_people_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM people_document; DELETE FROM file_object WHERE id = '$file'; DELETE FROM people_approval_link; DELETE FROM people_leave_request; DELETE FROM people_leave_balance; DELETE FROM people_holiday; DELETE FROM people_leave_type; DELETE FROM people_attendance; DELETE FROM people_employee;" >/dev/null
 }
 
+verify_payroll_grants() {
+    local item="00000000-0000-4000-8000-000000000071" sal="00000000-0000-4000-8000-000000000072"
+    local run="00000000-0000-4000-8000-000000000073" inp="00000000-0000-4000-8000-000000000074"
+    local line="00000000-0000-4000-8000-000000000075" exp="00000000-0000-4000-8000-000000000076"
+    local run2="00000000-0000-4000-8000-000000000077"
+    run_app_sql "INSERT INTO payroll_pay_item (id, created_by, company_id, name, label, kind, formula, position)
+                 VALUES ('$item', '$person_id', '$company_id', 'base', 'Base pay', 'earning', 'salary', 1);" >/dev/null
+    run_app_sql "UPDATE payroll_pay_item SET label = 'Basic pay', formula = 'salary * 1', active = true, updated_at = now() WHERE id = '$item';" >/dev/null
+    expect_app_denied "pay item DELETE" "DELETE FROM payroll_pay_item WHERE id = '$item';"
+    expect_app_denied "pay item UPDATE name" "UPDATE payroll_pay_item SET name = 'x' WHERE id = '$item';"
+    expect_app_denied "pay item UPDATE company" "UPDATE payroll_pay_item SET company_id = company_id WHERE id = '$item';"
+    run_app_sql "INSERT INTO payroll_salary (id, created_by, company_id, person_id, salary_enc)
+                 VALUES ('$sal', '$person_id', '$company_id', '$person_id', decode('00', 'hex'));" >/dev/null
+    run_app_sql "UPDATE payroll_salary SET salary_enc = decode('01', 'hex'), bank_account_enc = decode('02', 'hex'), updated_at = now() WHERE id = '$sal';" >/dev/null
+    expect_app_denied "salary DELETE" "DELETE FROM payroll_salary WHERE id = '$sal';"
+    expect_app_denied "salary TRUNCATE" "TRUNCATE payroll_salary;"
+    expect_app_denied "salary UPDATE person" "UPDATE payroll_salary SET person_id = person_id WHERE id = '$sal';"
+    run_app_sql "INSERT INTO payroll_run (id, created_by, company_id, period, preparers)
+                 VALUES ('$run', '$person_id', '$company_id', '2027-01', ARRAY['$person_id']::uuid[]);" >/dev/null
+    expect_app_denied "run INSERT status" \
+        "INSERT INTO payroll_run (id, created_by, company_id, period, preparers, status) VALUES (gen_random_uuid(), '$person_id', '$company_id', '2027-02', ARRAY['$person_id']::uuid[], 'locked');"
+    expect_app_denied "run UPDATE period" "UPDATE payroll_run SET period = '2027-03' WHERE id = '$run';"
+    expect_app_denied "run DELETE" "DELETE FROM payroll_run WHERE id = '$run';"
+    expect_app_denied "run TRUNCATE" "TRUNCATE payroll_run;"
+    run_app_sql "INSERT INTO payroll_run_input (id, created_by, company_id, run_id, person_id, name, value)
+                 VALUES ('$inp', '$person_id', '$company_id', '$run', '$person_id', 'overtime_hours', 4);" >/dev/null
+    run_app_sql "UPDATE payroll_run_input SET value = 5, updated_at = now() WHERE id = '$inp';" >/dev/null
+    expect_app_denied "input DELETE" "DELETE FROM payroll_run_input WHERE id = '$inp';"
+    expect_app_denied "input UPDATE name" "UPDATE payroll_run_input SET name = 'x' WHERE id = '$inp';"
+    run_app_sql "INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc)
+                 VALUES ('$line', '$person_id', '$company_id', '$run', '$person_id', 1, decode('00', 'hex'));" >/dev/null
+    expect_app_denied "line UPDATE" "UPDATE payroll_run_line SET workings_enc = decode('01', 'hex') WHERE id = '$line';"
+    expect_app_denied "line DELETE" "DELETE FROM payroll_run_line WHERE id = '$line';"
+    expect_app_denied "line TRUNCATE" "TRUNCATE payroll_run_line;"
+    # The approver must differ from the preparers, and a run only moves forward.
+    expect_app_refused "run skip review" "UPDATE payroll_run SET status = 'approved' WHERE id = '$run';"
+    run_app_sql "UPDATE payroll_run SET status = 'review', updated_at = now() WHERE id = '$run';" >/dev/null
+    expect_app_refused "run approve by preparer" \
+        "UPDATE payroll_run SET status = 'approved', approved_by = '$person_id' WHERE id = '$run';"
+    expect_app_refused "input change in review" "UPDATE payroll_run_input SET value = 6 WHERE id = '$inp';"
+    expect_app_refused "line INSERT in review" \
+        "INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$run', '$person_id', 2, decode('00', 'hex'));"
+    # A second person approves and locks; after that the database refuses every change.
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "UPDATE payroll_run SET status = 'approved', approved_by = '$person_id' WHERE id = '$run';" >/dev/null 2>&1 \
+        && { echo "CHECK payroll_run_approver should have refused the preparer" >&2; exit 1; }
+    local approver="00000000-0000-4000-8000-000000000078"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "INSERT INTO person (id, company_id, created_by, name, email, status) VALUES ('$approver', '$company_id', '$person_id', 'Approver', 'approver@example.invalid', 'active');" >/dev/null
+    run_app_sql "UPDATE payroll_run SET status = 'approved', approved_by = '$approver', approved_at = now() WHERE id = '$run';" >/dev/null
+    run_app_sql "UPDATE payroll_run SET status = 'locked', locked_by = '$approver', locked_at = now() WHERE id = '$run';" >/dev/null
+    expect_app_refused "locked run UPDATE" "UPDATE payroll_run SET line_count = 9 WHERE id = '$run';"
+    expect_app_refused "locked run UPDATE status" "UPDATE payroll_run SET status = 'draft' WHERE id = '$run';"
+    expect_app_refused "locked input UPDATE" "UPDATE payroll_run_input SET value = 7 WHERE id = '$inp';"
+    expect_app_refused "locked input INSERT" \
+        "INSERT INTO payroll_run_input (id, created_by, company_id, run_id, person_id, name, value) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$run', '$person_id', 'late', 1);"
+    expect_app_refused "locked line INSERT" \
+        "INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$run', '$person_id', 3, decode('00', 'hex'));"
+    # Even the database owner cannot change a locked run through ordinary statements.
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "UPDATE payroll_run SET line_count = 9 WHERE id = '$run';" >/dev/null 2>&1 \
+        && { echo "CHECK locked payroll run was changed by the owner" >&2; exit 1; }
+    run_app_sql "INSERT INTO payroll_export (id, created_by, company_id, run_id, format, row_count)
+                 VALUES ('$exp', '$person_id', '$company_id', '$run', 'provider_csv', 1);" >/dev/null
+    expect_app_denied "export UPDATE" "UPDATE payroll_export SET row_count = 2 WHERE id = '$exp';"
+    expect_app_denied "export DELETE" "DELETE FROM payroll_export WHERE id = '$exp';"
+    run_app_sql "INSERT INTO payroll_run (id, created_by, company_id, period, preparers)
+                 VALUES ('$run2', '$person_id', '$company_id', '2027-02', ARRAY['$person_id']::uuid[]);" >/dev/null
+    # Cleanup bypasses the guard triggers, which only the database owner may do.
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "SET session_replication_role = replica; DELETE FROM payroll_export; DELETE FROM payroll_run_line; DELETE FROM payroll_run_input; DELETE FROM payroll_run; DELETE FROM payroll_salary; DELETE FROM payroll_pay_item; DELETE FROM person WHERE id = '$approver';" >/dev/null
+}
+
 verify_duty_grants() {
     local person_id_app=$person_id duty_id="00000000-0000-4000-8000-000000000021"
     run_app_sql "INSERT INTO my_work_duty (id, created_by, assignee_id, title, cadence, starts_on)
@@ -478,6 +562,10 @@ verify_projects_grants
 apply_plugin_migrations people
 run_init_app
 verify_people_grants
+# The payroll migrations arrive with a later run too.
+apply_plugin_migrations payroll
+run_init_app
+verify_payroll_grants
 # The my_work migrations arrive step by step (0001 duties then 0002 projection upgrade).
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0001_duties.sql >/dev/null
 run_init_app
@@ -497,6 +585,7 @@ verify_disposable_connection
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
 GRANT ALL ON people_employee, people_attendance, people_leave_type, people_holiday, people_leave_balance, people_leave_request, people_approval_link, people_document TO app;
+GRANT ALL ON payroll_pay_item, payroll_salary, payroll_run, payroll_run_input, payroll_run_line, payroll_export TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -509,5 +598,6 @@ verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
 verify_people_grants
+verify_payroll_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects and people grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects, people and payroll grants on fresh install and upgrade."
