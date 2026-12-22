@@ -2,8 +2,11 @@
 //! authorised queries as everything else, so scope and company are decided there.
 use crate::actions::board::Column;
 use crate::queries::{TaskFilter, calendar, list_tasks};
+use backbone_core::actions::run;
 use backbone_core::actions::{ActionError, Ctx};
-use backbone_core::screens::{Block, Cell, Screen, ScreenFuture};
+use backbone_core::screens::{
+    Block, BoardCard, BoardColumn, Cell, Screen, ScreenActionFuture, ScreenFuture,
+};
 
 fn status_label(status: &str) -> &'static str {
     match status {
@@ -64,6 +67,10 @@ async fn tasks(ctx: &Ctx<'_>, rest: &str) -> Result<Screen, ActionError> {
         blocks: vec![
             Block::Text("projects-tasks-intro"),
             Block::Link {
+                label: "projects-board-title",
+                to: "board".to_owned(),
+            },
+            Block::Link {
                 label: "projects-filter-all",
                 to: "tasks".to_owned(),
             },
@@ -94,6 +101,76 @@ async fn tasks(ctx: &Ctx<'_>, rest: &str) -> Result<Screen, ActionError> {
                 empty: "projects-tasks-empty",
             },
         ],
+    })
+}
+
+/// The board: one column per status, cards are the tasks the caller may see. Dragging or
+/// pressing a button posts to `task_move`, which checks the caller again on the server.
+async fn board(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
+    let tasks = list_tasks(ctx, TaskFilter::default()).await?;
+    let column = |key: &'static str, label: &'static str| BoardColumn {
+        key,
+        label,
+        cards: tasks
+            .iter()
+            .filter(|task| task.status == key)
+            .map(|task| BoardCard {
+                id: task.id.to_string(),
+                title: task.title.clone(),
+            })
+            .collect(),
+    };
+    Ok(Screen {
+        title: "projects-board-title",
+        blocks: vec![
+            Block::Text("projects-board-intro"),
+            Block::Link {
+                label: "projects-tasks-title",
+                to: "tasks".to_owned(),
+            },
+            Block::Board {
+                action: "task_move",
+                id_field: "task",
+                column_field: "to",
+                columns: vec![
+                    column("todo", "projects-status-todo"),
+                    column("doing", "projects-status-doing"),
+                    column("done", "projects-status-done"),
+                ],
+            },
+        ],
+    })
+}
+
+/// A posted screen action. Only `task_move` exists. The fields are parsed strictly: an
+/// unknown column, a repeated or missing field and a malformed id are all `Invalid`.
+pub fn act<'a>(
+    ctx: &'a Ctx<'a>,
+    name: &'a str,
+    form: &'a [(String, String)],
+) -> ScreenActionFuture<'a> {
+    Box::pin(async move {
+        if name != "task_move" {
+            return Err(ActionError::NotFound);
+        }
+        let field = |wanted: &str| {
+            let mut values = form.iter().filter(|(key, _)| key == wanted);
+            match (values.next(), values.next()) {
+                (Some((_, value)), None) => Ok(value.as_str()),
+                _ => Err(ActionError::Invalid),
+            }
+        };
+        let task = field("task")?.parse().map_err(|_| ActionError::Invalid)?;
+        let to = match field("to")? {
+            "todo" => Column::Todo,
+            "doing" => Column::Doing,
+            "done" => Column::Done,
+            _ => return Err(ActionError::Invalid),
+        };
+        let column =
+            run::<crate::actions::board::Move>(ctx, crate::actions::board::MoveInput { task, to })
+                .await?;
+        Ok(column.name().to_owned())
     })
 }
 
@@ -178,6 +255,7 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
         match path {
             "" | "tasks" => tasks(ctx, "").await,
             "calendar" => month(ctx, "").await,
+            "board" => board(ctx).await,
             other => match (
                 other.strip_prefix("calendar/"),
                 other.strip_prefix("tasks/"),

@@ -1980,6 +1980,41 @@ fn document(
                         view!{<ul class="grid gap-3">{items}</ul>}.into_any()
                     }
                 },
+                backbone_core::screens::Block::Board{action,id_field,column_field,columns}=>{
+                    let post=format!("/app/{plugin_id}/do/{action}");
+                    let targets:Vec<(&'static str,&'static str)>=columns.iter().map(|column|(column.key,column.label)).collect();
+                    let lanes=columns.iter().map(|column|{
+                        let cards=column.cards.iter().map(|card|{
+                            let buttons=targets.iter().filter(|(key,_)|*key!=column.key).map(|(key,label)|view!{
+                                <button class="btn btn-xs" type="submit" name=*column_field value=*key>{t(label)}</button>
+                            }).collect_view();
+                            view!{
+                                <li class="rounded-box border border-base-300 bg-base-100 p-3 grid gap-2" draggable="true" data-card=card.id.clone()>
+                                    <span class="min-w-0 wrap-anywhere">{card.title.clone()}</span>
+                                    <form method="post" action=post.clone() class="flex flex-wrap items-center gap-1">
+                                        <input type="hidden" name=*id_field value=card.id.clone()/>
+                                        <input type="hidden" name="back" value="board"/>
+                                        <span class="text-xs">{t("projects-board-move-to")}</span>
+                                        {buttons}
+                                    </form>
+                                </li>
+                            }
+                        }).collect_view();
+                        view!{
+                            <section class="rounded-box bg-base-200 p-3 grid content-start gap-2" data-column=column.key>
+                                <h2 class="text-lg font-semibold">{t(column.label)}</h2>
+                                <ul class="grid gap-2 min-h-12" data-cards="">{cards}</ul>
+                            </section>
+                        }
+                    }).collect_view();
+                    view!{
+                        <div class="grid gap-3 md:grid-cols-3" data-board="" data-post=post.clone() data-id-field=*id_field data-column-field=*column_field data-error=t("projects-board-move-failed")>
+                            {lanes}
+                        </div>
+                        <p role="status" class="text-error" data-board-status=""></p>
+                        <script src="/assets/board.js" defer></script>
+                    }.into_any()
+                },
             }).collect_view();
             view!{<div class="grid gap-5">{blocks}</div>}.into_any()
         },
@@ -2076,6 +2111,11 @@ async fn render_themed(
     status: StatusCode,
 ) -> Response {
     let is_error_page = matches!(&page, Page::Error(_));
+    // Only a page with a board loads the one script (served from this origin) that adds drag
+    // and drop; every other page keeps the strict policy.
+    let has_board = matches!(&page, Page::Signed(_, inner) if matches!(&**inner,
+        Page::PluginScreen(_, screen) if screen.blocks.iter().any(|block|
+            matches!(block, backbone_core::screens::Block::Board { .. }))));
     let (page, status, overrides) = match actions::brand::effective(&auth.pool, session_hash).await
     {
         Ok(overrides) => (page, status, overrides),
@@ -2090,7 +2130,11 @@ async fn render_themed(
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static(if has_board{
+        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    }else{
+        "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    }));
     response
 }
 
@@ -2291,6 +2335,104 @@ async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &s
             .await
         }
     }
+}
+
+/// `POST /app/{id}/do/{action}`: a form posted by a plugin screen, such as a board move.
+/// Same-origin and session are checked here, the plugin switch by `plugins::route`, and the
+/// plugin's own action decides everything else. A script asks for JSON and gets the new
+/// column; a plain form gets a redirect back to the page it came from.
+pub(super) async fn plugin_do(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(String, String)>,
+    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+) -> Response {
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("application/json"));
+    if same_origin(&headers, &auth.origin).is_err() {
+        return plugin_do_refusal(auth, wants_json, StatusCode::FORBIDDEN).await;
+    }
+    let Ok(hash) = session_hash(&headers) else {
+        return plugin_do_refusal(auth, wants_json, StatusCode::UNAUTHORIZED).await;
+    };
+    let Ok(Form(mut fields)) = form else {
+        return plugin_do_refusal(auth, wants_json, StatusCode::BAD_REQUEST).await;
+    };
+    // `back` only says which page of this plugin to return to; the plugin never sees it.
+    let back = fields
+        .iter()
+        .find(|(key, _)| key == "back")
+        .map(|(_, value)| value.clone())
+        .filter(|value| {
+            !value.is_empty()
+                && !value.contains("//")
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_'))
+        })
+        .unwrap_or_default();
+    fields.retain(|(key, _)| key != "back");
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    let known = backbone_core::plugin::registry()
+        .ok()
+        .and_then(|all| all.get_key_value(&id))
+        .map(|(key, _)| key.as_str());
+    let result = match (
+        known,
+        known.and_then(backbone_core::screens::lookup_actions),
+    ) {
+        (Some(key), Some(act)) => match plugins::route(&ctx, key).await {
+            Ok(()) => act(&ctx, &action, &fields)
+                .await
+                .map(|column| (key, column)),
+            Err(error) => Err(error),
+        },
+        _ => Err(ActionError::NotFound),
+    };
+    match result {
+        Ok((_, column)) if wants_json => (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            serde_json::json!({ "column": column }).to_string(),
+        )
+            .into_response(),
+        Ok((key, _)) => (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, format!("/app/{key}/{back}")),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+        )
+            .into_response(),
+        Err(error) => {
+            let status = if error == ActionError::NotFound {
+                StatusCode::NOT_FOUND
+            } else {
+                plugin_failure(error)
+            };
+            plugin_do_refusal(auth, wants_json, status).await
+        }
+    }
+}
+
+async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode) -> Response {
+    if wants_json {
+        return (status, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    }
+    let key = match status {
+        StatusCode::NOT_FOUND => "page-missing",
+        StatusCode::SERVICE_UNAVAILABLE => "settings-retry",
+        StatusCode::UNAUTHORIZED => "session-expired",
+        _ => "access-denied",
+    };
+    render(auth, Page::Error(key), status).await
 }
 
 async fn settings_response(

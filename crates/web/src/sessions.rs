@@ -169,7 +169,9 @@ pub(crate) fn build(
         .route("/admin/gdpr", get(screens::gdpr_tools))
         .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
+        .route("/app/{id}/do/{action}", post(screens::plugin_do))
         .route("/app/{id}/{*page}", get(screens::plugin_page))
+        .route("/assets/board.js", get(board_js))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))
         .route("/theme", post(switch_theme))
@@ -219,6 +221,20 @@ async fn theme_css(
         Bytes::from(css),
     )
         .into_response())
+}
+
+/// The one script of the board (decision 0039): drag and drop over forms that already work
+/// without it. Static, served from this origin, never built from data.
+async fn board_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("board.js"),
+    )
+        .into_response()
 }
 
 async fn logo_png(
