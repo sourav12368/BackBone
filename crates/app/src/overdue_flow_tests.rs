@@ -197,3 +197,113 @@ async fn a_task_overdue_by_one_day_shows_first_and_to_the_manager_and_goes_when_
         .unwrap();
     assert!(team.groups.overdue.is_empty());
 }
+
+/// Five overdue tasks, two candidates per page: three pages, nothing repeated or lost, and
+/// the controls point at the neighbouring pages only.
+#[sqlx::test(migrations = false)]
+async fn my_work_pages_walk_every_task_once_and_refuse_pages_that_do_not_exist(pool: PgPool) {
+    use backbone::my_work::screen::{personal, team};
+    use backbone_core::actions::ActionError;
+    use backbone_core::screens::Block;
+    setup(&pool).await;
+    let project = run::<Save>(
+        &ctx(&pool, &OWNER_HASH),
+        ProjectInput {
+            id: None,
+            name: "Spring launch".into(),
+            starts_on: None,
+            ends_on: None,
+            members: vec![MATE],
+        },
+    )
+    .await
+    .unwrap();
+    for days in 1..=5 {
+        let due: String = sqlx::query_scalar("SELECT to_char(now()::date - $1::int, 'YYYY-MM-DD')")
+            .bind(days)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        run::<TaskSave>(
+            &ctx(&pool, &OWNER_HASH),
+            TaskInput {
+                id: None,
+                project,
+                title: format!("Late {days}"),
+                assignee: MATE,
+                due_on: due,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    drain(&pool).await;
+    let mate = ctx(&pool, &MATE_HASH);
+    let links = |screen: &backbone_core::screens::Screen| {
+        screen
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Link { label, to }
+                    if label.starts_with("my-work-p") || label.starts_with("my-work-n") =>
+                {
+                    Some((*label, to.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut seen = Vec::new();
+    for page in 0..3 {
+        let screen = personal(&mate, page, Some(2)).await.unwrap();
+        let text = format!("{screen:?}");
+        for days in 1..=5 {
+            if text.contains(&format!("Late {days}\"")) {
+                seen.push(days);
+            }
+        }
+        let wanted: Vec<(&str, String)> = match page {
+            0 => vec![("my-work-next", "page/1".into())],
+            1 => vec![
+                ("my-work-previous", String::new()),
+                ("my-work-next", "page/2".into()),
+            ],
+            _ => vec![("my-work-previous", "page/1".into())],
+        };
+        assert_eq!(links(&screen), wanted, "page {page}");
+    }
+    seen.sort();
+    assert_eq!(seen, [1, 2, 3, 4, 5]);
+    assert!(matches!(
+        personal(&mate, 3, Some(2)).await,
+        Err(ActionError::NotFound)
+    ));
+    // Paths: only canonical page numbers are accepted.
+    for bad in [
+        "page/0", "page/01", "page/x", "page/51", "page/-1", "page/1/2",
+    ] {
+        assert!(
+            matches!(
+                backbone::my_work::screen::screen(&mate, bad).await,
+                Err(ActionError::Invalid | ActionError::NotFound)
+            ),
+            "{bad}"
+        );
+    }
+    assert!(
+        backbone::my_work::screen::screen(&mate, "page/1")
+            .await
+            .is_err()
+    );
+    // The manager's view pages the same way, and its first page links onward.
+    let owner = ctx(&pool, &OWNER_HASH);
+    let first = team(&owner, 0, Some(2)).await.unwrap();
+    assert_eq!(
+        links(&first),
+        vec![("my-work-next", "team/page/1".to_owned())]
+    );
+    assert!(matches!(
+        team(&owner, 3, Some(2)).await,
+        Err(ActionError::NotFound)
+    ));
+}
