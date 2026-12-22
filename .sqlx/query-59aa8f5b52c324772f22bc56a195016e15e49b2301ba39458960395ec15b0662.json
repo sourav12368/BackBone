@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT owner_id FROM leads_lead WHERE id=$1 AND company_id=$2 FOR UPDATE",
+  "query": "SELECT owner_id, status FROM leads_lead WHERE id=$1 AND company_id=$2 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -13,6 +13,17 @@
             "name": "owner_id"
           }
         }
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "status"
+          }
+        }
       }
     ],
     "parameters": {
@@ -22,8 +33,9 @@
       ]
     },
     "nullable": [
+      false,
       false
     ]
   },
-  "hash": "6c7360c77b27a30664cd1ef28c5f701f577b1598e85a1040a743404ca747b3f6"
+  "hash": "59aa8f5b52c324772f22bc56a195016e15e49b2301ba39458960395ec15b0662"
 }

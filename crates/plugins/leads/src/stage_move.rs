@@ -51,16 +51,20 @@ impl Action for Move {
     ) -> Result<Scope, ActionError> {
         let company = access.company_id(tx).await?;
         // Lock the lead in the caller's company only; another company's lead is not found.
-        let owner = sqlx::query_scalar!(
-            "SELECT owner_id FROM leads_lead WHERE id=$1 AND company_id=$2 FOR UPDATE",
+        let lead = sqlx::query!(
+            "SELECT owner_id, status FROM leads_lead WHERE id=$1 AND company_id=$2 FOR UPDATE",
             input.lead,
             company
         )
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::NotFound)?;
-        if !access.covers(owner, tx).await? {
+        if !access.covers(lead.owner_id, tx).await? {
             return Err(ActionError::Denied);
+        }
+        // A merged lead is a record only; its work carries on in the lead it was merged into.
+        if lead.status == "merged" {
+            return Err(ActionError::Conflict);
         }
         Ok(access.scope)
     }

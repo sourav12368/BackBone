@@ -33,16 +33,20 @@ impl ContactKind {
 /// Lock an open or closed lead in the caller's company that the caller's scope covers.
 async fn lock_lead(access: &Access, lead: Uuid, tx: &mut Tx<'_>) -> Result<(), ActionError> {
     let company = access.company_id(tx).await?;
-    let owner = sqlx::query_scalar!(
-        "SELECT owner_id FROM leads_lead WHERE id=$1 AND company_id=$2 FOR UPDATE",
+    let row = sqlx::query!(
+        "SELECT owner_id, status FROM leads_lead WHERE id=$1 AND company_id=$2 FOR UPDATE",
         lead,
         company
     )
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(ActionError::NotFound)?;
-    if !access.covers(owner, tx).await? {
+    if !access.covers(row.owner_id, tx).await? {
         return Err(ActionError::Denied);
+    }
+    // A merged lead is a record only; log on the lead it was merged into.
+    if row.status == "merged" {
+        return Err(ActionError::Conflict);
     }
     Ok(())
 }

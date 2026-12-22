@@ -202,3 +202,48 @@ async fn another_company_is_not_found_and_history_respects_scope(pool: PgPool) {
         Err(ActionError::NotFound)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_merged_lead_cannot_be_moved_or_logged_on(pool: PgPool) {
+    use crate::stage_move::{Move, MoveInput};
+    fixture(&pool, "all").await;
+    let p = pipeline(&pool, "Weddings").await;
+    let keep = lead(&pool, p, OWNER, Some("a@example.invalid"), None).await;
+    let gone = lead(&pool, p, OWNER, Some("b@example.invalid"), None).await;
+    run::<Merge>(&ctx(&pool, &OWNER_HASH), MergeInput { keep, merge: gone })
+        .await
+        .unwrap();
+    let stage: Uuid =
+        sqlx::query_scalar("SELECT id FROM leads_stage WHERE pipeline_id=$1 AND kind='won'")
+            .bind(p)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let moved = run::<Move>(
+        &ctx(&pool, &OWNER_HASH),
+        MoveInput {
+            lead: gone,
+            stage,
+            next_follow_up_on: None,
+        },
+    )
+    .await;
+    assert_eq!(moved, Err(ActionError::Conflict));
+    let logged = run::<Log>(
+        &ctx(&pool, &OWNER_HASH),
+        LogInput {
+            lead: gone,
+            kind: ContactKind::Note,
+            note: "Late note".into(),
+            happened_on: None,
+        },
+    )
+    .await;
+    assert_eq!(logged, Err(ActionError::Conflict));
+    let status: String = sqlx::query_scalar("SELECT status FROM leads_lead WHERE id=$1")
+        .bind(gone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "merged");
+}
