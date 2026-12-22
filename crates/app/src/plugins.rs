@@ -49,9 +49,17 @@ pub fn register_screens() {
         backbone_plugin_my_work::ID,
         backbone::my_work::screen::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::screen,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::act,
     );
     backbone_core::screens::register_actions(
         backbone_plugin_my_work::ID,
@@ -60,6 +68,10 @@ pub fn register_screens() {
     backbone_core::screens::register_files(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::FILE_HOOKS,
+    );
+    backbone_core::screens::register_files(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::FILE_HOOKS,
     );
 }
 
