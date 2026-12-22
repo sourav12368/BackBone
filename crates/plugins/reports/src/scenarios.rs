@@ -1,12 +1,13 @@
 //! The milestone criterion: the daily digest arrives with correct counts. Each action also
 //! has an allowed, a refused and an audit test.
 use crate::actions::{
-    BuildInput, DigestBuild, DigestSchedule, DigestWhatsappSend, ScheduleInput, WhatsappInput,
+    BuildDueInput, BuildInput, DigestBuild, DigestBuildDue, DigestMark, DigestSchedule,
+    DigestWhatsappSend, MarkInput, Outcome, ScheduleInput, WhatsappInput,
 };
 use crate::deliver::{self, Digest};
 use crate::queries::{dashboard, my_schedules};
 use crate::testing::*;
-use backbone_core::actions::{ActionError, run};
+use backbone_core::actions::{ActionError, run, run_system};
 use backbone_core::brand::Kit;
 use backbone_core::calls::{self, CallFuture, CallOutput};
 use lettre::message::Mailbox;
@@ -291,7 +292,6 @@ async fn a_schedule_cannot_be_built_from_another_company(pool: PgPool) {
     )
     .await;
     assert_eq!(refused, Err(ActionError::NotFound));
-    assert_eq!(deliver::build_due(&ctx(&pool, &OWNER_HASH)).await, Ok(0));
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
@@ -554,8 +554,9 @@ async fn the_daily_digest_arrives_by_email_with_the_right_counts(pool: PgPool) {
     fixture(&pool, "own").await;
     foreign_company(&pool).await;
     seed(&pool).await;
+    let app = as_app(&pool).await;
     let (_, digest) = build_for_owner(&pool).await;
-    let due = deliver::due_digests(&pool, 10).await.unwrap();
+    let due = deliver::due_digests(&app, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(
         (due[0].id, due[0].person, due[0].email.as_str()),
@@ -565,7 +566,7 @@ async fn the_daily_digest_arrives_by_email_with_the_right_counts(pool: PgPool) {
     let from: Mailbox = "Reports <reports@example.invalid>".parse().unwrap();
     let transport = AsyncStubTransport::new_ok();
     assert!(
-        deliver::send_email(&pool, &transport, &from, &kit, &due[0])
+        deliver::send_email(&app, &transport, &from, &kit, &due[0])
             .await
             .unwrap()
     );
@@ -588,21 +589,37 @@ async fn the_daily_digest_arrives_by_email_with_the_right_counts(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(status, ("sent".to_owned(), true));
+    // Marked by the system with an audit entry and the event.
+    let audit: Vec<(String, Option<Uuid>, Uuid)> = sqlx::query_as(
+        "SELECT actor_kind,actor,subject FROM audit_entry WHERE action='reports.digest_mark'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, [("system".to_owned(), None, digest)]);
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='digest.sent' AND subject=$1")
+            .bind(digest)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 1);
     // Sent once: nothing is due, and marking again does nothing.
     assert!(deliver::due_digests(&pool, 10).await.unwrap().is_empty());
-    assert!(!deliver::mark_sent(&pool, digest).await.unwrap());
+    assert!(!deliver::mark(&app, digest, Outcome::Sent).await.unwrap());
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
 async fn a_failed_send_is_recorded_and_not_retried(pool: PgPool) {
     fixture(&pool, "own").await;
+    let app = as_app(&pool).await;
     seed(&pool).await;
     let (_, digest) = build_for_owner(&pool).await;
-    let due = deliver::due_digests(&pool, 10).await.unwrap();
+    let due = deliver::due_digests(&app, 10).await.unwrap();
     let from: Mailbox = "Reports <reports@example.invalid>".parse().unwrap();
     let transport = AsyncStubTransport::new_error();
     assert!(
-        !deliver::send_email(&pool, &transport, &from, &kit(), &due[0])
+        !deliver::send_email(&app, &transport, &from, &kit(), &due[0])
             .await
             .unwrap()
     );
@@ -613,6 +630,17 @@ async fn a_failed_send_is_recorded_and_not_retried(pool: PgPool) {
         .unwrap();
     assert_eq!(status, "failed");
     assert!(deliver::due_digests(&pool, 10).await.unwrap().is_empty());
+    let sent: i64 = sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='digest.sent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sent, 0);
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='reports.digest_mark' AND actor_kind='system'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 1);
 }
 
 fn fake_digest_send<'a>(
@@ -626,6 +654,8 @@ fn fake_digest_send<'a>(
         if input["frequency"] == "monthly" {
             return Err(ActionError::Denied);
         }
+        // The company is read from the schedule row, never from an access.
+        assert_eq!(input["company"], "00000000-0000-0000-0000-0000000000a1");
         assert!(input["counts"]["task.created"].is_number());
         Ok(CallOutput::default())
     })
@@ -657,34 +687,42 @@ async fn queue_whatsapp(pool: &PgPool, frequency: &str) -> Uuid {
     digest
 }
 
-#[sqlx::test(migrations = "../../../migrations/core")]
-async fn a_whatsapp_digest_goes_through_the_whatsapp_call_only_when_it_allows_it(pool: PgPool) {
-    fixture(&pool, "own").await;
-    calls::register("whatsapp.digest_send", fake_digest_send).unwrap();
+async fn whatsapp_on(pool: &PgPool) {
     sqlx::query(
         "INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES (gen_random_uuid(),$1,'whatsapp',true)",
     )
     .bind(OWNER)
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
+}
+
+async fn status_of(pool: &PgPool, digest: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM reports_digest WHERE id=$1")
+        .bind(digest)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_whatsapp_digest_goes_through_the_whatsapp_call_only_when_it_allows_it(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let app = as_app(&pool).await;
+    calls::register("whatsapp.digest_send", fake_digest_send).unwrap();
+    whatsapp_on(&pool).await;
     let allowed = queue_whatsapp(&pool, "daily").await;
-    run::<DigestWhatsappSend>(&ctx(&pool, &OWNER_HASH), WhatsappInput { digest: allowed })
+    run_system::<DigestWhatsappSend>(&app, WhatsappInput { digest: allowed })
         .await
         .unwrap();
-    let status: String = sqlx::query_scalar("SELECT status FROM reports_digest WHERE id=$1")
-        .bind(allowed)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(status, "sent");
-    let audit: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT actor,subject FROM audit_entry WHERE action='reports.digest_whatsapp_send'",
+    assert_eq!(status_of(&pool, allowed).await, "sent");
+    let audit: Vec<(String, Option<Uuid>, Uuid)> = sqlx::query_as(
+        "SELECT actor_kind,actor,subject FROM audit_entry WHERE action='reports.digest_whatsapp_send'",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(audit, [(OWNER, allowed)]);
+    assert_eq!(audit, [("system".to_owned(), None, allowed)]);
     let sent: i64 =
         sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='digest.sent' AND subject=$1")
             .bind(allowed)
@@ -694,73 +732,311 @@ async fn a_whatsapp_digest_goes_through_the_whatsapp_call_only_when_it_allows_it
     assert_eq!(sent, 1);
     // Sent once only.
     assert_eq!(
-        run::<DigestWhatsappSend>(&ctx(&pool, &OWNER_HASH), WhatsappInput { digest: allowed })
-            .await,
+        run_system::<DigestWhatsappSend>(&app, WhatsappInput { digest: allowed }).await,
         Err(ActionError::NotFound)
     );
     // The call refuses: nothing changes and the digest stays queued for the worker to mark.
     let refused = queue_whatsapp(&pool, "monthly").await;
     assert_eq!(
-        run::<DigestWhatsappSend>(&ctx(&pool, &OWNER_HASH), WhatsappInput { digest: refused })
-            .await,
+        run_system::<DigestWhatsappSend>(&app, WhatsappInput { digest: refused }).await,
         Err(ActionError::Denied)
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM reports_digest WHERE id=$1")
-        .bind(refused)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(status, "queued");
+    assert_eq!(status_of(&pool, refused).await, "queued");
     // The delivery pass marks the refused one failed and sends nothing by email.
     let transport = AsyncStubTransport::new_ok();
     let from: Mailbox = "Reports <reports@example.invalid>".parse().unwrap();
-    let pass = deliver::deliver_queued(&ctx(&pool, &OWNER_HASH), &transport, &from, &kit())
+    let pass = deliver::deliver_queued(&app, &transport, &from, &kit())
         .await
         .unwrap();
     assert_eq!(pass, deliver::Pass { sent: 0, failed: 1 });
     assert!(transport.messages().await.is_empty());
+    assert_eq!(status_of(&pool, refused).await, "failed");
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
-async fn a_whatsapp_digest_is_refused_while_whatsapp_is_off_or_for_someone_else(pool: PgPool) {
+async fn the_whatsapp_call_gets_the_company_from_the_schedule_row(pool: PgPool) {
     fixture(&pool, "own").await;
+    whatsapp_on(&pool).await;
+    calls::register("whatsapp.digest_send", fake_digest_send).unwrap();
+    let digest = queue_whatsapp(&pool, "daily").await;
+    run_system::<DigestWhatsappSend>(&pool, WhatsappInput { digest })
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_whatsapp_digest_is_refused_while_whatsapp_is_off_or_through_a_session(pool: PgPool) {
+    fixture(&pool, "all").await;
     calls::register("whatsapp.digest_send", fake_digest_send).unwrap();
     let digest = queue_whatsapp(&pool, "daily").await;
     // WhatsApp is not switched on in this install.
     assert_eq!(
-        run::<DigestWhatsappSend>(&ctx(&pool, &OWNER_HASH), WhatsappInput { digest }).await,
+        run_system::<DigestWhatsappSend>(&pool, WhatsappInput { digest }).await,
         Err(ActionError::PluginDisabled)
     );
-    // MATE has own scope and the digest is OWNER's.
+    whatsapp_on(&pool).await;
+    // No person runs it, whatever their scope: it is a system action.
+    for hash in [&OWNER_HASH, &MATE_HASH] {
+        assert_eq!(
+            run::<DigestWhatsappSend>(&ctx(&pool, hash), WhatsappInput { digest }).await,
+            Err(ActionError::Denied)
+        );
+    }
+    assert_eq!(status_of(&pool, digest).await, "queued");
+    // The reports plugin off refuses it even as the system.
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='reports'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_system::<DigestWhatsappSend>(&pool, WhatsappInput { digest }).await,
+        Err(ActionError::PluginDisabled)
+    );
+    assert_eq!(status_of(&pool, digest).await, "queued");
+}
+
+/// A second company with one enabled schedule that is due, and the grants to be counted.
+async fn foreign_schedule(pool: &PgPool) -> Uuid {
+    foreign_company(pool).await;
     sqlx::query(
-        "INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES (gen_random_uuid(),$1,'whatsapp',true)",
+        "INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$1,'reports.view','own')",
     )
-    .bind(OWNER)
-    .execute(&pool)
+    .bind(FOREIGN)
+    .execute(pool)
+    .await
+    .unwrap();
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO reports_digest_schedule (id,created_by,company_id,person_id,frequency,channel,send_at,created_at)
+         VALUES ($1,$2,'00000000-0000-0000-0000-0000000000a2',$2,'daily','email','00:00',now()-interval '3 days')",
+    )
+    .bind(id)
+    .bind(FOREIGN)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_system_build_makes_the_same_digest_as_the_session_build(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let app = as_app(&pool).await;
+    seed(&pool).await;
+    let id = run::<DigestSchedule>(&ctx(&app, &OWNER_HASH), schedule(None))
+        .await
+        .unwrap();
+    age(&pool, id).await;
+    assert_eq!(
+        run_system::<DigestBuildDue>(&app, BuildDueInput::default()).await,
+        Ok(1)
+    );
+    let system: (Uuid, String, String, String, String, String) = sqlx::query_as(
+        "SELECT id,counts::text,body,status,period_start::text,period_end::text FROM reports_digest",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // The session build of the same schedule and period finds it already made.
+    assert_eq!(
+        run::<DigestBuild>(&ctx(&app, &OWNER_HASH), BuildInput { schedule: id }).await,
+        Ok(None)
+    );
+    // Rebuild by session on a clean table and compare.
+    sqlx::query("DELETE FROM reports_digest")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let digest = run::<DigestBuild>(&ctx(&app, &OWNER_HASH), BuildInput { schedule: id })
+        .await
+        .unwrap()
+        .unwrap();
+    let session: (Uuid, String, String, String, String, String) = sqlx::query_as(
+        "SELECT id,counts::text,body,status,period_start::text,period_end::text FROM reports_digest",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(session.0, digest);
+    assert_eq!(
+        (&system.1, &system.2, &system.3, &system.4, &system.5),
+        (&session.1, &session.2, &session.3, &session.4, &session.5)
+    );
+    assert_eq!(system.3, "queued");
+    assert_eq!(digest_counts(&pool, digest).await, (2, 0, 0));
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn each_company_gets_only_its_own_counts_and_running_twice_makes_one_row(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let app = as_app(&pool).await;
+    let foreign = foreign_schedule(&pool).await;
+    seed(&pool).await;
+    let own = run::<DigestSchedule>(&ctx(&app, &OWNER_HASH), schedule(None))
+        .await
+        .unwrap();
+    age(&pool, own).await;
+    assert_eq!(
+        run_system::<DigestBuildDue>(&app, BuildDueInput::default()).await,
+        Ok(2)
+    );
+    assert_eq!(
+        run_system::<DigestBuildDue>(&app, BuildDueInput::default()).await,
+        Ok(0)
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM reports_digest")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
+    let counts = |schedule: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (counts->>'task.created')::bigint FROM reports_digest WHERE schedule_id=$1",
+            )
+            .bind(schedule)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(counts(own).await, 2);
+    assert_eq!(counts(foreign).await, 5);
+    let built: i64 = sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='digest.built'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(built, 2);
+    // One audit entry per run, both by the system.
+    let audits: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT actor_kind,actor FROM audit_entry WHERE action='reports.digest_build_due'",
+    )
+    .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(
-        run::<DigestWhatsappSend>(&ctx(&pool, &MATE_HASH), WhatsappInput { digest }).await,
+        audits,
+        [("system".to_owned(), None), ("system".to_owned(), None)]
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_system_build_skips_a_person_who_lost_the_report_grant(pool: PgPool) {
+    fixture(&pool, "own").await;
+    seed(&pool).await;
+    let id = run::<DigestSchedule>(&ctx(&pool, &OWNER_HASH), schedule(None))
+        .await
+        .unwrap();
+    age(&pool, id).await;
+    sqlx::query("DELETE FROM person_grant WHERE person_id=$1 AND capability='reports.view'")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_system::<DigestBuildDue>(&pool, BuildDueInput::default()).await,
+        Ok(1)
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM reports_digest")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "skipped");
+    assert!(deliver::due_digests(&pool, 10).await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_system_actions_are_denied_to_a_session_and_refused_while_the_plugin_is_off(
+    pool: PgPool,
+) {
+    fixture(&pool, "all").await;
+    seed(&pool).await;
+    let id = run::<DigestSchedule>(&ctx(&pool, &OWNER_HASH), schedule(None))
+        .await
+        .unwrap();
+    age(&pool, id).await;
+    let digest = queue_whatsapp(&pool, "daily").await;
+    let session = ctx(&pool, &OWNER_HASH);
+    assert_eq!(
+        run::<DigestBuildDue>(&session, BuildDueInput::default()).await,
         Err(ActionError::Denied)
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM reports_digest WHERE id=$1")
+    assert_eq!(
+        run::<DigestMark>(
+            &session,
+            MarkInput {
+                digest,
+                outcome: Outcome::Sent
+            }
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='reports'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_system::<DigestBuildDue>(&pool, BuildDueInput::default()).await,
+        Err(ActionError::PluginDisabled)
+    );
+    assert_eq!(
+        run_system::<DigestMark>(
+            &pool,
+            MarkInput {
+                digest,
+                outcome: Outcome::Sent
+            }
+        )
+        .await,
+        Err(ActionError::PluginDisabled)
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM reports_digest WHERE id<>$1")
         .bind(digest)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(status, "queued");
+    assert_eq!(rows, 0);
+    assert_eq!(status_of(&pool, digest).await, "queued");
+}
+
+#[test]
+fn the_system_inputs_refuse_unknown_fields() {
+    assert!(serde_json::from_str::<BuildDueInput>(r#"{"company":"x"}"#).is_err());
+    assert!(
+        serde_json::from_str::<MarkInput>(
+            r#"{"digest":"00000000-0000-0000-0000-000000000001","outcome":"sent","status":"x"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<MarkInput>(
+            r#"{"digest":"00000000-0000-0000-0000-000000000001","outcome":"queued"}"#
+        )
+        .is_err()
+    );
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
-async fn build_due_makes_each_due_digest_once(pool: PgPool) {
-    fixture(&pool, "all").await;
+async fn marking_changes_only_a_queued_digest_and_is_audited_as_the_system(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let app = as_app(&pool).await;
     seed(&pool).await;
-    for person in [Some(OWNER), Some(MATE)] {
-        let id = run::<DigestSchedule>(&ctx(&pool, &OWNER_HASH), schedule(person))
-            .await
-            .unwrap();
-        age(&pool, id).await;
-    }
-    assert_eq!(deliver::build_due(&ctx(&pool, &OWNER_HASH)).await, Ok(2));
-    assert_eq!(deliver::build_due(&ctx(&pool, &OWNER_HASH)).await, Ok(0));
+    let (_, digest) = build_for_owner(&pool).await;
+    let mark = |outcome| {
+        let app = app.clone();
+        async move { run_system::<DigestMark>(&app, MarkInput { digest, outcome }).await }
+    };
+    assert_eq!(mark(Outcome::Failed).await, Ok(()));
+    assert_eq!(status_of(&pool, digest).await, "failed");
+    // Only a queued digest changes.
+    assert_eq!(mark(Outcome::Sent).await, Err(ActionError::NotFound));
+    assert_eq!(status_of(&pool, digest).await, "failed");
+    let sent: i64 = sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='digest.sent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sent, 0);
 }

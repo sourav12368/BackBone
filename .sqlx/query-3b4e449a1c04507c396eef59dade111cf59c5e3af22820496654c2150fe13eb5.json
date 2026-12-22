@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT phone_number_id, token_sealed IS NOT NULL AS \"has_token!\", mode,\n                  intake_source_id IS NOT NULL AS \"webhook!\"\n           FROM whatsapp_setting WHERE company_id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "phone_number_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_setting",
+            "name": "phone_number_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "has_token!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_setting",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "webhook!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "3b4e449a1c04507c396eef59dade111cf59c5e3af22820496654c2150fe13eb5"
+}

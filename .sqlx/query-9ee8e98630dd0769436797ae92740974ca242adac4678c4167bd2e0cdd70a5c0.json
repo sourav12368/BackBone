@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO reports_digest\n               (id, created_by, schedule_id, period_start, period_end, counts, body, status)\n             VALUES ($1,$2,$3,$4::text::date,$5::text::date,$6::text::jsonb,$7,$8)\n             ON CONFLICT (schedule_id, period_start) DO NOTHING\n             RETURNING id",
+  "query": "INSERT INTO reports_digest\n           (id, created_by, schedule_id, period_start, period_end, counts, body, status)\n         VALUES ($1,$2,$3,$4::text::date,$5::text::date,$6::text::jsonb,$7,$8)\n         ON CONFLICT (schedule_id, period_start) DO NOTHING\n         RETURNING id",
   "describe": {
     "columns": [
       {
@@ -31,5 +31,5 @@
       false
     ]
   },
-  "hash": "89cbc1f4edeb5cd2841ac560b65299ac417e3f1a3fb3d2836e4046d904c963dd"
+  "hash": "9ee8e98630dd0769436797ae92740974ca242adac4678c4167bd2e0cdd70a5c0"
 }

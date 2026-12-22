@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO whatsapp_contact\n            (id, created_by, company_id, phone_hash, phone_sealed, phone_tail, display_name, person_id)\n         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)\n         ON CONFLICT (company_id, phone_hash) DO UPDATE SET\n            display_name=COALESCE(whatsapp_contact.display_name, EXCLUDED.display_name),\n            person_id=COALESCE(whatsapp_contact.person_id, EXCLUDED.person_id),\n            updated_at=now()\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "14204671efa401cfb88a30f535b1a068614d76f357eb9da1c7d4f1d5c2bf3641"
+}

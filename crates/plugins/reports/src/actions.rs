@@ -4,7 +4,7 @@ use backbone_core::actions::{
     Access, Action, ActionError, ActionEvent, AuthorityKind, Event, Scope, Tx, Validate,
 };
 use backbone_core::calls;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -275,14 +275,77 @@ fn may_act_for(access: &Access, person: Uuid) -> bool {
     person == access.actor || access.scope == Scope::All
 }
 
+/// The `digest.built` event for a digest that was just made, none otherwise.
+fn built_events(built: Option<Uuid>) -> Vec<Event> {
+    built
+        .map(|subject| Event {
+            kind: "digest.built",
+            subject,
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Build the latest finished period of one schedule of `company`, once, for both the session
+/// action and the system one. `created_by` must be a person. Returns the new digest's id, or
+/// `None` when it is not due or already exists. The counts follow the schedule person's own
+/// current `reports.view` scope; without it the period is recorded as skipped.
+async fn build_period(
+    created_by: Uuid,
+    schedule: Uuid,
+    company: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<Option<Uuid>, ActionError> {
+    let found = period(schedule, company, tx).await?;
+    if !found.due {
+        return Ok(None);
+    }
+    let id = Uuid::now_v7();
+    let (status, counts) = match view_scope(found.person, company, tx).await? {
+        Some(scope) => (
+            "queued",
+            count_events(tx, company, found.person, scope, &found.start, &found.end).await?,
+        ),
+        None => ("skipped", Vec::new()),
+    };
+    let map: serde_json::Map<String, serde_json::Value> = counts
+        .iter()
+        .map(|c| (c.kind.to_owned(), json!(c.total)))
+        .collect();
+    let body = KINDS
+        .iter()
+        .filter_map(|(kind, _)| {
+            let n = counts.iter().find(|c| c.kind == *kind)?.total;
+            Some(format!("{kind} {n}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let inserted = sqlx::query_scalar!(
+        "INSERT INTO reports_digest
+           (id, created_by, schedule_id, period_start, period_end, counts, body, status)
+         VALUES ($1,$2,$3,$4::text::date,$5::text::date,$6::text::jsonb,$7,$8)
+         ON CONFLICT (schedule_id, period_start) DO NOTHING
+         RETURNING id",
+        id,
+        created_by,
+        schedule,
+        found.start,
+        found.end,
+        serde_json::Value::Object(map).to_string(),
+        body,
+        status
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(inserted)
+}
+
 /// Build the latest finished period of one schedule, once. Returns the new digest's id, or
 /// `None` when it was already built or is not due yet. The counts follow the schedule
 /// person's own `reports.view` scope; if they no longer hold it the period is recorded as
 /// skipped, so it is not retried.
 ///
-/// Decision 0033 allows only two scheduled operations and ties them to a project, so this
-/// runs under a session: the worker function [`crate::deliver::build_due`] calls it with the
-/// session of a person who may act for the schedule.
+/// This is the manual path, under a session. Unattended building is [`DigestBuildDue`].
 pub struct DigestBuild;
 
 impl Action for DigestBuild {
@@ -312,61 +375,141 @@ impl Action for DigestBuild {
         tx: &mut Tx<'_>,
     ) -> Result<(Option<Uuid>, Vec<Event>), ActionError> {
         let company = access.company_id(tx).await?;
-        let found = period(input.schedule, company, tx).await?;
-        if !found.due {
-            return Ok((None, Vec::new()));
-        }
-        let id = Uuid::now_v7();
-        let (status, counts) = match view_scope(found.person, company, tx).await? {
-            Some(scope) => (
-                "queued",
-                count_events(tx, company, found.person, scope, &found.start, &found.end).await?,
-            ),
-            None => ("skipped", Vec::new()),
-        };
-        let map: serde_json::Map<String, serde_json::Value> = counts
-            .iter()
-            .map(|c| (c.kind.to_owned(), json!(c.total)))
-            .collect();
-        let body = KINDS
-            .iter()
-            .filter_map(|(kind, _)| {
-                let n = counts.iter().find(|c| c.kind == *kind)?.total;
-                Some(format!("{kind} {n}"))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let inserted = sqlx::query_scalar!(
-            "INSERT INTO reports_digest
-               (id, created_by, schedule_id, period_start, period_end, counts, body, status)
-             VALUES ($1,$2,$3,$4::text::date,$5::text::date,$6::text::jsonb,$7,$8)
-             ON CONFLICT (schedule_id, period_start) DO NOTHING
-             RETURNING id",
-            id,
-            access.actor,
-            input.schedule,
-            found.start,
-            found.end,
-            serde_json::Value::Object(map).to_string(),
-            body,
-            status
-        )
-        .fetch_optional(&mut **tx)
-        .await?;
-        match inserted {
-            Some(id) => Ok((
-                Some(id),
-                vec![Event {
-                    kind: "digest.built",
-                    subject: id,
-                }],
-            )),
-            None => Ok((None, Vec::new())),
-        }
+        let built = build_period(access.actor, input.schedule, company, tx).await?;
+        Ok((built, built_events(built)))
     }
 
     fn audit_subject(_: &Access, input: &BuildInput) -> Option<Uuid> {
         Some(input.schedule)
+    }
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BuildDueInput {}
+
+impl Validate for BuildDueInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
+/// Build every digest that is due, across the enabled schedules of every company, once per
+/// schedule and period. Runs as the system (decision 0046): the company of each digest is
+/// read from its schedule row, and the counts follow the schedule person's own current
+/// `reports.view` scope, exactly as [`DigestBuild`] does. `CAPABILITY` is a label only.
+/// Returns how many digests were made, skipped periods included.
+pub struct DigestBuildDue;
+
+impl Action for DigestBuildDue {
+    const NAME: &'static str = "reports.digest_build_due";
+    const CAPABILITY: &'static str = "reports.view";
+    const AUTHORITY: AuthorityKind = AuthorityKind::System;
+    const CHANGES_ACCESS: bool = false;
+    type Input = BuildDueInput;
+    type Output = usize;
+
+    async fn authorize(
+        _: &Access,
+        _: &BuildDueInput,
+        _: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        _: &Access,
+        _: BuildDueInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(usize, Vec<Event>), ActionError> {
+        let schedules = sqlx::query!(
+            "SELECT id, company_id, person_id FROM reports_digest_schedule
+             WHERE enabled ORDER BY id"
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut events = Vec::new();
+        for s in schedules {
+            // The digest is recorded against the person it is for: the system is no person.
+            let built = build_period(s.person_id, s.id, s.company_id, tx).await?;
+            events.extend(built_events(built));
+        }
+        Ok((events.len(), events))
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Sent,
+    Failed,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct MarkInput {
+    pub digest: Uuid,
+    pub outcome: Outcome,
+}
+
+impl Validate for MarkInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.digest.is_nil() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// Record how delivering a queued digest went. Only a `queued` digest changes, so a second
+/// worker that raced this one gets `NotFound` and changes nothing. A failed digest is not
+/// retried.
+pub struct DigestMark;
+
+impl Action for DigestMark {
+    const NAME: &'static str = "reports.digest_mark";
+    const CAPABILITY: &'static str = "reports.view";
+    const AUTHORITY: AuthorityKind = AuthorityKind::System;
+    const CHANGES_ACCESS: bool = false;
+    type Input = MarkInput;
+    type Output = ();
+
+    async fn authorize(_: &Access, _: &MarkInput, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        _: &Access,
+        input: MarkInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<((), Vec<Event>), ActionError> {
+        let sent = input.outcome == Outcome::Sent;
+        let done = sqlx::query!(
+            "UPDATE reports_digest
+             SET status=CASE WHEN $2 THEN 'sent' ELSE 'failed' END,
+                 sent_at=CASE WHEN $2 THEN now() END, updated_at=now()
+             WHERE id=$1 AND status='queued'",
+            input.digest,
+            sent
+        )
+        .execute(&mut **tx)
+        .await?;
+        if done.rows_affected() != 1 {
+            return Err(ActionError::NotFound);
+        }
+        let events = if sent {
+            vec![Event {
+                kind: "digest.sent",
+                subject: input.digest,
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(((), events))
+    }
+
+    fn audit_subject(_: &Access, input: &MarkInput) -> Option<Uuid> {
+        Some(input.digest)
     }
 }
 
@@ -386,6 +529,7 @@ impl Validate for WhatsappInput {
 }
 
 struct Queued {
+    company: Uuid,
     person: Uuid,
     frequency: String,
     period_start: String,
@@ -394,24 +538,21 @@ struct Queued {
     body: String,
 }
 
-async fn queued_whatsapp(
-    digest: Uuid,
-    company: Uuid,
-    tx: &mut Tx<'_>,
-) -> Result<Queued, ActionError> {
+/// The queued WhatsApp digest and, from its schedule row, the company it belongs to.
+async fn queued_whatsapp(digest: Uuid, tx: &mut Tx<'_>) -> Result<Queued, ActionError> {
     let row = sqlx::query!(
-        r#"SELECT s.person_id, s.frequency, d.period_start::text AS "period_start!",
+        r#"SELECT s.company_id, s.person_id, s.frequency, d.period_start::text AS "period_start!",
                   d.period_end::text AS "period_end!", d.counts::text AS "counts!", d.body
            FROM reports_digest d JOIN reports_digest_schedule s ON s.id = d.schedule_id
-           WHERE d.id=$1 AND s.company_id=$2 AND s.channel='whatsapp' AND d.status='queued'
+           WHERE d.id=$1 AND s.channel='whatsapp' AND d.status='queued'
            FOR UPDATE OF d"#,
-        digest,
-        company
+        digest
     )
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(ActionError::NotFound)?;
     Ok(Queued {
+        company: row.company_id,
         person: row.person_id,
         frequency: row.frequency,
         period_start: row.period_start,
@@ -422,29 +563,27 @@ async fn queued_whatsapp(
 }
 
 /// Hand one queued WhatsApp digest to the WhatsApp plugin, which sends its template to a
-/// number that has opted in and refuses any other. The digest is marked sent in the same
-/// transaction, so a refusal leaves it queued. Nothing here talks to the network.
+/// number that has opted in and refuses any other. Runs as the system (decision 0046): the
+/// company comes from the digest's schedule row and is passed to the call, which a person's
+/// own call must match. The digest is marked sent in the same transaction, so a refusal
+/// leaves it queued. Nothing here talks to the network.
 pub struct DigestWhatsappSend;
 
 impl Action for DigestWhatsappSend {
     const NAME: &'static str = "reports.digest_whatsapp_send";
-    const CAPABILITY: &'static str = "reports.edit";
-    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CAPABILITY: &'static str = "reports.view";
+    const AUTHORITY: AuthorityKind = AuthorityKind::System;
     const CHANGES_ACCESS: bool = false;
     type Input = WhatsappInput;
     type Output = ();
 
     async fn authorize(
-        access: &Access,
+        _: &Access,
         input: &WhatsappInput,
         tx: &mut Tx<'_>,
     ) -> Result<Scope, ActionError> {
-        let company = access.company_id(tx).await?;
-        let queued = queued_whatsapp(input.digest, company, tx).await?;
-        if !may_act_for(access, queued.person) {
-            return Err(ActionError::Denied);
-        }
-        Ok(access.scope)
+        queued_whatsapp(input.digest, tx).await?;
+        Ok(Scope::Own)
     }
 
     async fn execute(
@@ -460,14 +599,14 @@ impl Action for DigestWhatsappSend {
         input: WhatsappInput,
         tx: &mut Tx<'_>,
     ) -> Result<((), Vec<ActionEvent>), ActionError> {
-        let company = access.company_id(tx).await?;
-        let queued = queued_whatsapp(input.digest, company, tx).await?;
+        let queued = queued_whatsapp(input.digest, tx).await?;
         let out = calls::invoke(
             "reports",
             "whatsapp.digest_send",
             access,
             tx,
             json!({
+                "company": queued.company,
                 "person": queued.person,
                 "digest": input.digest,
                 "frequency": queued.frequency,
