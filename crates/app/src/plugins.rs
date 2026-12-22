@@ -74,7 +74,8 @@ pub fn start_files(pool: PgPool) -> Result<(), backbone_core::actions::ActionErr
     let Some(stores) = backbone_core::actions::files::FileStores::from_env()? else {
         return Ok(());
     };
-    stores.install();
+    let stores = std::sync::Arc::new(stores);
+    stores.as_ref().clone().install();
     tokio::spawn(async move {
         loop {
             if backbone_core::actions::files::expire_all_reserved(&pool, 3600)
@@ -82,6 +83,13 @@ pub fn start_files(pool: PgPool) -> Result<(), backbone_core::actions::ActionErr
                 .is_err()
             {
                 eprintln!("files.expire_failed");
+            }
+            // Object files whose row is failed or missing, once they are an hour old.
+            if backbone_core::actions::files::sweep_orphan_objects(&pool, &stores.objects, 3600)
+                .await
+                .is_err()
+            {
+                eprintln!("files.sweep_failed");
             }
             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
         }

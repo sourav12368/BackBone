@@ -4963,6 +4963,20 @@ async fn plugin_uploads_are_checked_before_the_plugin_sees_them_and_downloads_ca
     );
     assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0);
 
+    // Eight uploads a minute per session: this session has made six requests that got this
+    // far, so two more go through and the next is told to wait, without reaching the plugin.
+    let before = count();
+    for _ in 0..2 {
+        assert_eq!(
+            up(vec![ORIGIN], Some(cookie), good.clone()).await.0,
+            StatusCode::SEE_OTHER
+        );
+    }
+    let (status, _, _) = up(vec![ORIGIN], Some(cookie), good.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(count(), before + 2);
+    assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0);
+
     // Downloads: attachment, nosniff, no caching, a safe generated name plus an encoded real one.
     let (status, headers, body) =
         send_bytes(&router, get("/app/leads/download/one", Some(cookie))).await;

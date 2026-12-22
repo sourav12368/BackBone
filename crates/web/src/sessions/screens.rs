@@ -2499,6 +2499,7 @@ pub(super) async fn plugin_do(
 /// staged bytes are discarded afterwards whatever happened.
 pub(super) async fn plugin_upload(
     State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
     multipart: Result<Multipart, MultipartRejection>,
@@ -2510,6 +2511,9 @@ pub(super) async fn plugin_upload(
     let Ok(hash) = session_hash(&headers) else {
         return plugin_do_refusal(auth, false, StatusCode::UNAUTHORIZED).await;
     };
+    if let Err(status) = super::upload_allowed(&auth, peer, &hash) {
+        return plugin_do_refusal(auth, false, status).await;
+    }
     let Ok(mut multipart) = multipart else {
         return plugin_do_refusal(auth, false, StatusCode::BAD_REQUEST).await;
     };
@@ -2753,6 +2757,7 @@ async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode
         StatusCode::NOT_FOUND => "page-missing",
         StatusCode::SERVICE_UNAVAILABLE => "settings-retry",
         StatusCode::UNAUTHORIZED => "session-expired",
+        StatusCode::TOO_MANY_REQUESTS => "upload-limited",
         _ => "access-denied",
     };
     render(auth, Page::Error(key), status).await
