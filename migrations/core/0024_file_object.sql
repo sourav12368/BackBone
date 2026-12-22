@@ -16,8 +16,11 @@ CREATE TABLE file_object (
         CHECK (state IN ('reserved', 'quarantined', 'ready', 'failed')),
     storage_key text UNIQUE CHECK (storage_key ~ '^[0-9a-f]{32,64}$'),
     ready_at timestamptz,
-    CHECK ((state IN ('quarantined', 'ready')) = (storage_key IS NOT NULL)),
-    CHECK ((state IN ('quarantined', 'ready')) = (detected_type IS NOT NULL)),
+    -- A failed file keeps its key and type if it had them, so staged bytes can still be cleaned up.
+    CHECK (state NOT IN ('quarantined', 'ready') OR storage_key IS NOT NULL),
+    CHECK (state NOT IN ('quarantined', 'ready') OR detected_type IS NOT NULL),
+    CHECK (state <> 'reserved' OR (storage_key IS NULL AND detected_type IS NULL)),
+    CHECK ((storage_key IS NULL) = (detected_type IS NULL)),
     CHECK ((state = 'ready') = (ready_at IS NOT NULL))
 );
 

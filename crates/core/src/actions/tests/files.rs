@@ -527,3 +527,36 @@ async fn old_reservations_expire_and_recent_or_staged_ones_do_not(pool: PgPool) 
     assert_eq!(state(&pool, stale).await, "failed");
     assert_eq!(state(&pool, fresh).await, "reserved");
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn failing_a_quarantined_file_releases_its_quota_and_keeps_its_key(pool: PgPool) {
+    seed(&pool).await;
+    set_quota(&pool, 100).await;
+    let d = dirs();
+    let staged = stage(&d, 64);
+    let key = ObjectKey::generate();
+    let id = reserve(&pool, 64).await.unwrap();
+    run::<Probe>(&boss(&pool), staged_op("quarantine", id, &staged, &key))
+        .await
+        .unwrap();
+    // The quota is held while it is quarantined.
+    assert_eq!(reserve(&pool, 40).await.err(), Some(ActionError::Conflict));
+    let fail = Op {
+        id: Some(id),
+        ..op("fail")
+    };
+    run::<Probe>(&boss(&pool), fail.clone()).await.unwrap();
+    assert_eq!(state(&pool, id).await, "failed");
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT storage_key FROM file_object WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept.as_deref(), Some(key.as_str()));
+    // Failing again is harmless and writes no second state change.
+    run::<Probe>(&boss(&pool), fail).await.unwrap();
+    assert_eq!(state(&pool, id).await, "failed");
+    // The quota came back.
+    reserve(&pool, 40).await.unwrap();
+}
