@@ -99,7 +99,6 @@ fn blocks(
     out
 }
 
-<<<<<<< HEAD
 /// Lead follow-ups due in the next week that the caller owns. The section is left out for
 /// someone who cannot see Leads or when Leads is switched off; any other failure is real.
 async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
@@ -121,9 +120,6 @@ async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
     ])
 }
 
-async fn personal(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
-    let page = personal_task_groups(ctx, PersonalTaskQuery::default()).await?;
-=======
 /// Candidate pages are walked from the start because the cursors are opaque: page `n` costs
 /// `n + 1` bounded queries, so `n` is capped.
 const MAX_PAGE: usize = 50;
@@ -186,7 +182,6 @@ pub async fn personal(
         query.after = Some(after);
         page = personal_task_groups(ctx, query).await?;
     }
->>>>>>> origin/issue-142-duty-screen
     let g = &page.groups;
     let all: Vec<&TaskReference> = [&g.overdue, &g.today, &g.this_week, &g.this_month]
         .into_iter()
@@ -209,11 +204,8 @@ pub async fn personal(
         &titles,
         None,
     ));
-<<<<<<< HEAD
-    out.extend(lead_follow_ups(ctx).await?);
-=======
     out.extend(pager("", page_index, page.next_after.is_some()));
->>>>>>> origin/issue-142-duty-screen
+    out.extend(lead_follow_ups(ctx).await?);
     Ok(Screen {
         title: "my-work-title",
         blocks: out,
