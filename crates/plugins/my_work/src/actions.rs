@@ -54,6 +54,9 @@ pub struct DutyInput {
     pub starts_on: String,
     /// `YYYY-MM-DD`, not before `starts_on`. Empty means it never stops.
     pub ends_on: Option<String>,
+    /// Where its tasks will go. A duty without one is never scheduled (decision 0036).
+    #[serde(default)]
+    pub project: Option<Uuid>,
 }
 
 impl Validate for DutyInput {
@@ -70,7 +73,7 @@ impl Validate for DutyInput {
             &self.starts_on,
             self.ends_on.as_deref(),
         )?;
-        if self.assignee.is_nil() {
+        if self.assignee.is_nil() || self.project.is_some_and(|project| project.is_nil()) {
             return Err(ActionError::Invalid);
         }
         Ok(())
@@ -142,9 +145,34 @@ impl Action for DutySave {
         let title = input.title.trim();
         let (cadence, weekday, month_day) = input.cadence.columns();
         if input.id.is_some() {
+            // Anything that changes what the duty does starts a new revision and ends any
+            // go-ahead given for the old one, in this same transaction. A title change does
+            // neither (decision 0036).
+            let changed = sqlx::query_scalar!(
+                r#"SELECT (assignee_id IS DISTINCT FROM $2 OR cadence IS DISTINCT FROM $3
+                    OR weekday IS DISTINCT FROM $4 OR month_day IS DISTINCT FROM $5
+                    OR starts_on IS DISTINCT FROM $6::text::date
+                    OR ends_on IS DISTINCT FROM $7::text::date
+                    OR project_id IS DISTINCT FROM $8) AS "changed!"
+                   FROM my_work_duty WHERE id=$1"#,
+                id,
+                input.assignee,
+                cadence,
+                weekday,
+                month_day,
+                input.starts_on,
+                input.ends_on,
+                input.project
+            )
+            .fetch_one(&mut **tx)
+            .await?;
+            if changed {
+                backbone_core::actions::scheduler::revoke(access, tx, "my_work", id).await?;
+            }
             sqlx::query!(
                 "UPDATE my_work_duty SET assignee_id=$1, title=$2, cadence=$3, weekday=$4, month_day=$5,
-                 starts_on=$6::text::date, ends_on=$7::text::date, updated_at=now() WHERE id=$8",
+                 starts_on=$6::text::date, ends_on=$7::text::date, project_id=$9,
+                 revision = revision + $10, updated_at=now() WHERE id=$8",
                 input.assignee,
                 title,
                 cadence,
@@ -152,15 +180,17 @@ impl Action for DutySave {
                 month_day,
                 input.starts_on,
                 input.ends_on,
-                id
+                id,
+                input.project,
+                i32::from(changed)
             )
             .execute(&mut **tx)
             .await?;
         } else {
             sqlx::query!(
                 "INSERT INTO my_work_duty
-                 (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::date,$9::text::date)",
+                 (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, project_id)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::date,$9::text::date,$10)",
                 id,
                 access.actor,
                 input.assignee,
@@ -169,7 +199,8 @@ impl Action for DutySave {
                 weekday,
                 month_day,
                 input.starts_on,
-                input.ends_on
+                input.ends_on,
+                input.project
             )
             .execute(&mut **tx)
             .await?;

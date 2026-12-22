@@ -7,6 +7,9 @@ Table `my_work_duty` (migration `migrations/my_work/0001_duties.sql`): a recurri
 - Capability `my_work.duties`. The assignee, and for an edit the current assignee, must be inside the caller's scope: `own` is the caller only, `team` is people who share an active team, `all` is every active person.
 - An unknown duty, or an assignee who is unknown, inactive or erased, is refused as not found; one outside the scope is denied. Both leave the database unchanged.
 - Event `duty.changed`, with one audit entry from the runner.
+- Optional `project` is where the duty's tasks will go (migration `0003_duty_destination.sql`, decision 0036). Saving it grants nothing and is not yet checked against Projects: that check, and the explicit go-ahead, arrive with the cross-plugin calls of decision 0041. A duty with no project is never scheduled.
+- `revision` starts at 1 and rises by one in the same transaction whenever the assignee, cadence, weekday, month day, start date, end date or project changes. That save also withdraws any live go-ahead the duty holds (`core::scheduler::revoke`), so a changed duty must be agreed again. A new title alone keeps both.
+- Table `my_work_occurrence(duty_id, local_date, duty_revision, task_id, created_at)` with primary key `(duty_id, local_date)` is the once-per-date record; the app role can read and insert it, never change or delete it. Nothing writes it yet.
 - Creating tasks from a duty on schedule is a separate action (#142).
 
 ## Occurrence dates

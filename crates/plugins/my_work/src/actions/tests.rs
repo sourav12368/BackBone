@@ -63,6 +63,7 @@ fn duty(title: &str, assignee: Uuid, cadence: Cadence) -> DutyInput {
         cadence,
         starts_on: "2027-01-04".into(),
         ends_on: None,
+        project: None,
     }
 }
 
@@ -361,4 +362,99 @@ async fn scope_all_never_reaches_a_duty_or_person_of_another_company(pool: PgPoo
     .await
     .unwrap();
     assert_eq!(title, "Foreign duty");
+}
+
+async fn revision_and_project(pool: &PgPool, id: Uuid) -> (i32, Option<Uuid>) {
+    sqlx::query_as("SELECT revision, project_id FROM my_work_duty WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A go-ahead on the duty as it is now, written the way the scheduler module writes one.
+async fn go_ahead(pool: &PgPool, duty: Uuid, project: Uuid) {
+    sqlx::query(
+        "INSERT INTO scheduler_delegation
+            (id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id)
+         SELECT gen_random_uuid(), $1, company_id, $1, 'my_work', $2, 1, $3, $4
+         FROM person WHERE id=$1",
+    )
+    .bind(OWNER)
+    .bind(duty)
+    .bind(project)
+    .bind(MATE)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn live_go_aheads(pool: &PgPool, duty: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM scheduler_delegation
+         WHERE plugin='my_work' AND subject=$1 AND revoked_at IS NULL",
+    )
+    .bind(duty)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_change_to_what_a_duty_does_starts_a_revision_and_ends_its_go_ahead(pool: PgPool) {
+    fixture(&pool, "team").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let project = Uuid::from_u128(0x77);
+    let mut input = duty("Open the till", MATE, Cadence::Daily);
+    input.project = Some(project);
+    let id = run::<DutySave>(&c, input.clone()).await.unwrap();
+    assert_eq!(revision_and_project(&pool, id).await, (1, Some(project)));
+    go_ahead(&pool, id, project).await;
+
+    // A new title alone keeps the revision and the go-ahead.
+    let mut edit = DutyInput {
+        id: Some(id),
+        title: "Open the front till".into(),
+        ..input.clone()
+    };
+    run::<DutySave>(&c, edit.clone()).await.unwrap();
+    assert_eq!(revision_and_project(&pool, id).await, (1, Some(project)));
+    assert_eq!(live_go_aheads(&pool, id).await, 1);
+
+    // Each of these changes what the duty does: revision +1 and the go-ahead is withdrawn.
+    let changes: [fn(&mut DutyInput); 5] = [
+        |e| e.assignee = OWNER,
+        |e| e.cadence = Cadence::Weekly { weekday: 2 },
+        |e| e.starts_on = "2027-02-01".into(),
+        |e| e.ends_on = Some("2027-12-31".into()),
+        |e| e.project = None,
+    ];
+    let mut expected = 1;
+    for change in changes {
+        if live_go_aheads(&pool, id).await == 0 {
+            go_ahead(&pool, id, project).await;
+        }
+        assert_eq!(live_go_aheads(&pool, id).await, 1);
+        change(&mut edit);
+        run::<DutySave>(&c, edit.clone()).await.unwrap();
+        expected += 1;
+        assert_eq!(revision_and_project(&pool, id).await.0, expected);
+        assert_eq!(live_go_aheads(&pool, id).await, 0);
+        // Saving the same thing again changes nothing.
+        run::<DutySave>(&c, edit.clone()).await.unwrap();
+        assert_eq!(revision_and_project(&pool, id).await.0, expected);
+    }
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_nil_project_is_refused_and_writes_nothing(pool: PgPool) {
+    fixture(&pool, "team").await;
+    let before = counts(&pool).await;
+    let mut input = duty("Open the till", MATE, Cadence::Daily);
+    input.project = Some(Uuid::nil());
+    assert_eq!(
+        run::<DutySave>(&ctx(&pool, &OWNER_HASH), input).await.err(),
+        Some(ActionError::Invalid)
+    );
+    assert_eq!(counts(&pool).await, before);
 }
