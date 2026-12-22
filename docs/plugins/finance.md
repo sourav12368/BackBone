@@ -53,7 +53,7 @@ A recurring template (`finance_recurring` and `finance_recurring_line`) says wha
 
 - `screens::screen` gives `/app/finance` (invoices with total, owing and status, filtered by `invoices/<unpaid|overdue|paid|draft>`) and `/app/finance/customers`. They use the same scoped queries as the rest.
 - The app runs `mail::deliver_queued` every 30 seconds when `SMTP_RELAY` and `SMTP_FROM` are set. Without them queued rows wait.
-- `recurring_run` and `overdue_mark` are not scheduled yet: that needs core changes proposed in decision 0045.
+- `recurring_run` and `overdue_mark` are not scheduled yet: that waits on the system authority in decision 0046.
 
 ## Personal data and retention
 
