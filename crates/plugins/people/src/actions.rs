@@ -7,6 +7,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 pub mod employee;
+pub mod attendance;
 
 /// The caller's company. Scope `all` means everyone in this company, never another one.
 pub(crate) async fn actor_company(actor: Uuid, tx: &mut Tx<'_>) -> Result<Uuid, ActionError> {
