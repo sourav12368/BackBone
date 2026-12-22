@@ -492,6 +492,8 @@ my-work-empty = Nothing here.
 my-work-col-task = Task
 my-work-col-person = Assigned to
 my-work-col-due = Due
+my-work-col-lead = Lead
+my-work-leads = Lead follow-ups
 my-work-team-title = Team
 my-work-team-intro = Tasks of the people you manage, with what is overdue first.
 

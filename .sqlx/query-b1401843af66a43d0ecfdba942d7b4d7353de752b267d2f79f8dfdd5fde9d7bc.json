@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH today AS (\n               SELECT (now() AT TIME ZONE timezone)::date AS d FROM company WHERE id=$2\n           )\n           SELECT l.id AS \"lead!\", l.name AS \"name!\",\n                  to_char(l.next_follow_up_on, 'YYYY-MM-DD') AS \"due_on!\",\n                  (l.next_follow_up_on < t.d) AS \"overdue!\"\n           FROM leads_lead l, today t\n           WHERE l.company_id=$2 AND l.owner_id=$1 AND l.status='open'\n             AND l.next_follow_up_on <= t.d + $3::int\n           ORDER BY l.next_follow_up_on, l.id\n           LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lead!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "due_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "overdue!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "b1401843af66a43d0ecfdba942d7b4d7353de752b267d2f79f8dfdd5fde9d7bc"
+}

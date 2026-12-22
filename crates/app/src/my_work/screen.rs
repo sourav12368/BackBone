@@ -10,6 +10,8 @@ use backbone_plugin_projects::queries::{TaskFilter, list_tasks};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+const LEAD_WINDOW_DAYS: i32 = 7;
+
 const GROUPS: [&str; 4] = [
     "my-work-overdue",
     "my-work-today",
@@ -97,6 +99,27 @@ fn blocks(
     out
 }
 
+/// Lead follow-ups due in the next week that the caller owns. The section is left out for
+/// someone who cannot see Leads or when Leads is switched off; any other failure is real.
+async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
+    let rows = match backbone_plugin_leads::followups::due(ctx, LEAD_WINDOW_DAYS).await {
+        Ok(rows) => rows,
+        Err(ActionError::Denied | ActionError::PluginDisabled) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(vec![
+        Block::Heading("my-work-leads"),
+        Block::Table {
+            head: vec!["my-work-col-lead", "my-work-col-due"],
+            rows: rows
+                .into_iter()
+                .map(|r| vec![Cell::Text(r.name), Cell::Text(r.due_on)])
+                .collect(),
+            empty: "my-work-empty",
+        },
+    ])
+}
+
 async fn personal(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
     let page = personal_task_groups(ctx, PersonalTaskQuery::default()).await?;
     let g = &page.groups;
@@ -117,6 +140,7 @@ async fn personal(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         &titles,
         None,
     ));
+    out.extend(lead_follow_ups(ctx).await?);
     Ok(Screen {
         title: "my-work-title",
         blocks: out,
