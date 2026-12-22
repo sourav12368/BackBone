@@ -219,6 +219,18 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, created_at, updated_at) ON my_work_duty TO app';
         EXECUTE 'GRANT INSERT (id, created_by, assignee_id, title, cadence, weekday, month_day, starts_on, ends_on) ON my_work_duty TO app';
         EXECUTE 'GRANT UPDATE (assignee_id, title, cadence, weekday, month_day, starts_on, ends_on, updated_at) ON my_work_duty TO app';
+        -- Destination and revision arrive with the third my_work migration (decision 0036).
+        IF EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema='public' AND table_name='my_work_duty' AND column_name='revision') THEN
+            EXECUTE 'GRANT SELECT (project_id, revision) ON my_work_duty TO app';
+            EXECUTE 'GRANT INSERT (project_id) ON my_work_duty TO app';
+            EXECUTE 'GRANT UPDATE (project_id, revision) ON my_work_duty TO app';
+        END IF;
+    END IF;
+    IF to_regclass('public.my_work_occurrence') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON my_work_occurrence FROM app';
+        EXECUTE 'GRANT SELECT (duty_id, local_date, duty_revision, task_id, created_at) ON my_work_occurrence TO app';
+        EXECUTE 'GRANT INSERT (duty_id, local_date, duty_revision, task_id) ON my_work_occurrence TO app';
     END IF;
     IF to_regclass('public.my_work_task_projection') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON my_work_task_projection FROM app';

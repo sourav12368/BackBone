@@ -260,7 +260,19 @@ fn assert_safe_pdf_bytes(pdf: &[u8]) {
         "/EmbeddedFiles",
         "/RichMedia",
     ] {
-        if let Some(pos) = raw.find(forbidden) {
+        // A PDF name ends at a delimiter. The random font subset tag (`/JSVIHK+Font`) must
+        // not be read as the `/JS` action key.
+        let whole_name = |pos: usize| {
+            !raw[pos + forbidden.len()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_alphanumeric() || matches!(next, '+' | '-' | '_'))
+        };
+        if let Some(pos) = raw
+            .match_indices(forbidden)
+            .map(|(pos, _)| pos)
+            .find(|pos| whole_name(*pos))
+        {
             let lo = pos.saturating_sub(24);
             let hi = (pos + 40).min(raw.len());
             panic!("unexpected PDF token {forbidden} near {:?}", &raw[lo..hi]);
