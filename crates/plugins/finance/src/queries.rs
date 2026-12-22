@@ -416,6 +416,7 @@ pub struct InvoiceDetail {
     pub customer_name: String,
     pub credit: bool,
     pub reverse_charge: bool,
+    pub note: String,
     pub net_minor: i64,
     pub vat_minor: i64,
     pub lines: Vec<LineRow>,
@@ -431,7 +432,7 @@ pub async fn invoice_detail(ctx: &Ctx<'_>, invoice: Uuid) -> Result<InvoiceDetai
         .next()
         .ok_or(ActionError::NotFound)?;
     let head = sqlx::query(
-        "SELECT c.name, i.kind, i.reverse_charge, i.net_minor, i.vat_minor
+        "SELECT c.name, i.kind, i.reverse_charge, i.note, i.net_minor, i.vat_minor
          FROM finance_invoice i JOIN finance_customer c ON c.id = i.customer_id WHERE i.id = $1",
     )
     .bind(invoice)
@@ -451,8 +452,110 @@ pub async fn invoice_detail(ctx: &Ctx<'_>, invoice: Uuid) -> Result<InvoiceDetai
         customer_name: head.try_get("name")?,
         credit: kind == "credit",
         reverse_charge: head.try_get("reverse_charge")?,
+        note: head.try_get("note")?,
         net_minor: head.try_get("net_minor")?,
         vat_minor: head.try_get("vat_minor")?,
+        lines: lines
+            .iter()
+            .map(|r| {
+                Ok(LineRow {
+                    description: r.try_get("description")?,
+                    quantity_milli: r.try_get("quantity_milli")?,
+                    unit_price_minor: r.try_get("unit_price_minor")?,
+                    vat_bp: r.try_get("vat_bp")?,
+                    net_minor: r.try_get("net_minor")?,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()?,
+    })
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CustomerDetail {
+    pub id: Uuid,
+    pub name: String,
+    pub email: Option<String>,
+    pub address: String,
+    pub country: String,
+    pub vat_number: Option<String>,
+    pub reverse_charge: bool,
+}
+
+/// One customer to edit. One the caller may not see, or from another company, is `NotFound`.
+pub async fn customer_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<CustomerDetail, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let r = sqlx::query(
+        "SELECT i.id, i.name, i.email, i.address, i.country, i.vat_number, i.reverse_charge
+         FROM finance_customer i JOIN person me ON me.id = $1 AND me.company_id = i.company_id
+         WHERE i.id = $3 AND ($2 = 'all' OR i.owner_id = $1
+           OR ($2 = 'team' AND EXISTS (
+                SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                WHERE a.person_id = $1 AND b.person_id = i.owner_id)))",
+    )
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    tx.commit().await?;
+    Ok(CustomerDetail {
+        id: r.try_get("id")?,
+        name: r.try_get("name")?,
+        email: r.try_get("email")?,
+        address: r.try_get("address")?,
+        country: r.try_get("country")?,
+        vat_number: r.try_get("vat_number")?,
+        reverse_charge: r.try_get("reverse_charge")?,
+    })
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct EstimateDetail {
+    pub id: Uuid,
+    pub customer: Uuid,
+    pub currency: String,
+    pub status: String,
+    /// `YYYY-MM-DD`
+    pub valid_until: Option<String>,
+    pub note: String,
+    pub lines: Vec<LineRow>,
+}
+
+/// One estimate with its lines, for editing. One the caller may not see is `NotFound`.
+pub async fn estimate_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<EstimateDetail, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let r = sqlx::query(
+        "SELECT i.id, i.customer_id, i.currency, i.status, i.valid_until::text AS valid_until, i.note
+         FROM finance_estimate i JOIN person me ON me.id = $1 AND me.company_id = i.company_id
+         WHERE i.id = $3 AND ($2 = 'all' OR i.owner_id = $1
+           OR ($2 = 'team' AND EXISTS (
+                SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                WHERE a.person_id = $1 AND b.person_id = i.owner_id)))",
+    )
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    let lines = sqlx::query(
+        "SELECT description, quantity_milli, unit_price_minor, vat_bp, net_minor
+         FROM finance_estimate_line WHERE estimate_id = $1 ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(EstimateDetail {
+        id: r.try_get("id")?,
+        customer: r.try_get("customer_id")?,
+        currency: r.try_get("currency")?,
+        status: r.try_get("status")?,
+        valid_until: r.try_get("valid_until")?,
+        note: r.try_get("note")?,
         lines: lines
             .iter()
             .map(|r| {

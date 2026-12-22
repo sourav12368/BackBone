@@ -29,7 +29,7 @@ async fn invoices_and_customers_list_what_the_caller_may_see(pool: PgPool) {
         0
     );
     let named = customers(&ctx(&pool, &OWNER_HASH)).await.unwrap();
-    assert_eq!(cells(&named)[0][0], Cell::Text("Acme Ltd".into()));
+    assert!(matches!(&cells(&named)[0][0], Cell::Link { text, .. } if text == "Acme Ltd"));
     // A team mate on own scope sees none of it.
     assert!(cells(&invoices(&ctx(&pool, &MATE_HASH), "").await.unwrap()).is_empty());
     assert!(cells(&customers(&ctx(&pool, &MATE_HASH)).await.unwrap()).is_empty());
@@ -102,10 +102,14 @@ async fn the_forms_run_the_whole_flow_through_the_actions(pool: PgPool) {
         &form(&[
             ("customer", &customer),
             ("currency", "GBP"),
-            ("description", "Work"),
-            ("quantity", "2.5"),
-            ("unit_price", "10.00"),
-            ("vat", "20"),
+            ("line1_description", "Work"),
+            ("line1_quantity", "2.5"),
+            ("line1_unit_price", "10.00"),
+            ("line1_vat", "20"),
+            ("line2_description", "Parts"),
+            ("line2_quantity", "1"),
+            ("line2_unit_price", "5.00"),
+            ("line2_vat", "0"),
         ]),
     )
     .await
@@ -167,7 +171,7 @@ async fn the_forms_run_the_whole_flow_through_the_actions(pool: PgPool) {
             .any(|b| matches!(b, Block::Form { .. }))
     );
     assert!(matches!(
-        estimate_form(&c).await.unwrap().blocks[2],
+        estimate_form(&c, None).await.unwrap().blocks[2],
         Block::Form { .. }
     ));
 }
@@ -204,4 +208,193 @@ async fn forms_refuse_bad_input_unknown_actions_and_missing_grants(pool: PgPool)
         invoice_page(&c, "zzz").await,
         Err(ActionError::NotFound)
     ));
+}
+
+fn kit() -> backbone_core::brand::Kit {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../brand");
+    backbone_core::brand::Kit::load(
+        &root,
+        "default",
+        include_str!("../../../../web/locales/en-GB.ftl"),
+    )
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn customers_estimates_and_drafts_can_be_edited_and_issued_ones_cannot(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let customer = new_customer(&pool, &OWNER_HASH, "Acme Ltd")
+        .await
+        .to_string();
+    // Customer: the edit page is prefilled, and saving with the id edits it.
+    let page = customer_form(Some(
+        customer_detail(&c, customer.parse().unwrap())
+            .await
+            .unwrap(),
+    ));
+    let Block::Form { fields, .. } = &page.blocks[1] else {
+        panic!()
+    };
+    assert!(
+        fields
+            .iter()
+            .any(|f| f.name == "name" && f.kind == FieldKind::Text("Acme Ltd".into()))
+    );
+    act(
+        &c,
+        "customer_save",
+        &form(&[
+            ("id", &customer),
+            ("name", "Acme Limited"),
+            ("country", "GB"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let name: String = sqlx::query_scalar("SELECT name FROM finance_customer")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "Acme Limited");
+
+    // Estimate with three lines, then edit it down to two.
+    let est = act(
+        &c,
+        "estimate_save",
+        &form(&[
+            ("customer", &customer),
+            ("currency", "EUR"),
+            ("valid_until", "2027-02-01"),
+            ("note", "Thanks"),
+            ("line1_description", "A"),
+            ("line1_quantity", "1"),
+            ("line1_unit_price", "10"),
+            ("line1_vat", "20"),
+            ("line3_description", "C"),
+            ("line3_quantity", "2"),
+            ("line3_unit_price", "5.50"),
+            ("line3_vat", "0"),
+            ("line5_description", "E"),
+            ("line5_quantity", "1"),
+            ("line5_unit_price", "1"),
+            ("line5_vat", "0"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let detail = estimate_detail(&c, est.parse().unwrap()).await.unwrap();
+    assert_eq!(detail.lines.len(), 3);
+    assert_eq!(detail.note, "Thanks");
+    let again = act(
+        &c,
+        "estimate_save",
+        &form(&[
+            ("id", &est),
+            ("customer", &customer),
+            ("currency", "EUR"),
+            ("line1_description", "A"),
+            ("line1_quantity", "1"),
+            ("line1_unit_price", "10"),
+            ("line1_vat", "20"),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, est);
+    assert_eq!(
+        estimate_detail(&c, est.parse().unwrap())
+            .await
+            .unwrap()
+            .lines
+            .len(),
+        1
+    );
+    // A half-filled slot is refused, not guessed.
+    let half = act(
+        &c,
+        "estimate_save",
+        &form(&[
+            ("customer", &customer),
+            ("currency", "EUR"),
+            ("line2_description", "Only words"),
+        ]),
+    )
+    .await;
+    assert_eq!(half, Err(ActionError::Invalid));
+
+    // Draft invoice: edit works, then issuing freezes it.
+    let invoice = act(&c, "estimate_convert", &form(&[("estimate", &est)]))
+        .await
+        .unwrap();
+    assert!(invoice_edit_form(&c, &invoice).await.is_ok());
+    act(
+        &c,
+        "invoice_save",
+        &form(&[
+            ("invoice", &invoice),
+            ("note", "Updated"),
+            ("line1_description", "Z"),
+            ("line1_quantity", "3"),
+            ("line1_unit_price", "2"),
+            ("line1_vat", "0"),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        invoice_detail(&c, invoice.parse().unwrap())
+            .await
+            .unwrap()
+            .row
+            .gross_minor,
+        600
+    );
+    act(
+        &c,
+        "invoice_issue",
+        &form(&[("invoice", &invoice), ("due_on", "2099-01-31")]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        invoice_edit_form(&c, &invoice).await,
+        Err(ActionError::Conflict)
+    ));
+    assert_eq!(
+        act(
+            &c,
+            "invoice_save",
+            &form(&[
+                ("invoice", &invoice),
+                ("line1_description", "Q"),
+                ("line1_quantity", "1"),
+                ("line1_unit_price", "1"),
+                ("line1_vat", "0")
+            ])
+        )
+        .await,
+        Err(ActionError::Conflict)
+    );
+    // The page now offers a PDF link, and the download hook returns a real PDF.
+    let page = invoice_page(&c, &invoice).await.unwrap();
+    assert!(page.blocks.iter().any(|b| matches!(
+        b,
+        Block::Link {
+            label: "finance-download-pdf",
+            ..
+        }
+    )));
+    crate::set_kit(kit());
+    let got = download(&c, &invoice).await.unwrap();
+    assert_eq!(got.content_type, "application/pdf");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut &got.file, &mut bytes).unwrap();
+    assert!(bytes.starts_with(b"%PDF"));
+    assert_eq!(bytes.len() as u64, got.size_bytes);
+    // A draft has no PDF, another person's invoice is not found, a bad id is refused.
+    let draft_c = new_customer(&pool, &OWNER_HASH, "Draft Co").await;
+    let draft = draft_invoice(&pool, &OWNER_HASH, draft_c).await.to_string();
+    assert!(download(&c, &draft).await.is_err());
+    assert!(download(&c, "nope").await.is_err());
 }

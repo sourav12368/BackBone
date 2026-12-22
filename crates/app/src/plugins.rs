@@ -57,6 +57,13 @@ pub fn register_screens() {
         backbone_plugin_finance::ID,
         backbone_plugin_finance::screens::act,
     );
+    backbone_core::screens::register_files(
+        backbone_plugin_finance::ID,
+        backbone_plugin_finance::screens::FILE_HOOKS,
+    );
+    if let Ok(kit) = backbone_web::load_kit() {
+        backbone_plugin_finance::set_kit(kit);
+    }
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,

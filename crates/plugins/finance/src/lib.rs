@@ -14,6 +14,17 @@ use sqlx::PgPool;
 
 pub const ID: &str = "finance";
 
+static KIT: std::sync::OnceLock<backbone_core::brand::Kit> = std::sync::OnceLock::new();
+
+/// Hand the brand kit to the plugin once at start-up; invoice PDFs are drawn from it.
+pub fn set_kit(kit: backbone_core::brand::Kit) {
+    let _ = KIT.set(kit);
+}
+
+pub(crate) fn kit() -> Option<&'static backbone_core::brand::Kit> {
+    KIT.get()
+}
+
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../../migrations/finance");
 
 /// Create or update this plugin's own tables.
