@@ -51,7 +51,7 @@ pub(crate) async fn is_member(
 
 /// Who may work on a project's tasks: its members, and anyone whose scope covers its owner.
 /// The project must belong to the caller's company; the company is returned for further lookups.
-pub(super) async fn require_worker(
+pub(crate) async fn require_worker(
     access: &Access,
     project: Uuid,
     tx: &mut Tx<'_>,
