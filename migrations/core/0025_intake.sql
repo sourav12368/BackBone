@@ -8,7 +8,7 @@ CREATE TABLE intake_source (
     created_by uuid NOT NULL REFERENCES person,
     company_id uuid NOT NULL REFERENCES company,
     plugin text NOT NULL CHECK (plugin <> ''),
-    kind text NOT NULL CHECK (kind IN ('web_form','meta_lead_ads')),
+    kind text NOT NULL CHECK (kind IN ('web_form','meta_lead_ads','whatsapp')),
     name text NOT NULL CHECK (name <> ''),
     secret_sealed bytea NOT NULL,
     revoked_at timestamptz

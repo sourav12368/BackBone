@@ -17,7 +17,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 /// The only actions that may declare [`AuthorityKind::SignedSource`].
-pub const SIGNED_ACTIONS: [&str; 1] = ["leads.intake"];
+pub const SIGNED_ACTIONS: [&str; 2] = ["leads.intake", "whatsapp.webhook_receive"];
 
 const SECRET_BYTES: usize = 32;
 const NAME_MAX: usize = 60;
@@ -39,10 +39,12 @@ impl FieldKey {
         Self(Zeroizing::new([7u8; 32]))
     }
 
-    fn seal(&self, id: Uuid, secret: &[u8]) -> Result<Vec<u8>, ActionError> {
+    /// Seal `bytes` for one use. `purpose` and `id` are bound in as associated data, so a value
+    /// sealed for one purpose or row cannot be opened as another.
+    pub fn seal(&self, purpose: &str, id: Uuid, secret: &[u8]) -> Result<Vec<u8>, ActionError> {
         let cipher = XChaCha20Poly1305::new((&*self.0).into());
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let aad = format!("intake.secret:{id}");
+        let aad = format!("{purpose}:{id}");
         let sealed = cipher
             .encrypt(
                 &nonce,
@@ -55,10 +57,16 @@ impl FieldKey {
         Ok([nonce.as_slice(), &sealed].concat())
     }
 
-    fn open(&self, id: Uuid, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, ActionError> {
+    /// Open a value sealed by [`FieldKey::seal`] with the same purpose and id.
+    pub fn open(
+        &self,
+        purpose: &str,
+        id: Uuid,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ActionError> {
         let (nonce, body) = sealed.split_at_checked(24).ok_or(ActionError::Denied)?;
         let cipher = XChaCha20Poly1305::new((&*self.0).into());
-        let aad = format!("intake.secret:{id}");
+        let aad = format!("{purpose}:{id}");
         cipher
             .decrypt(
                 nonce.into(),
@@ -69,6 +77,17 @@ impl FieldKey {
             )
             .map(Zeroizing::new)
             .map_err(|_| ActionError::Denied)
+    }
+
+    /// A keyed hash of `bytes` for one purpose (for example matching an identifier without
+    /// storing it). The same purpose and bytes always give the same digest; another purpose
+    /// gives an unrelated one.
+    pub fn hmac(&self, purpose: &str, bytes: &[u8]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*self.0).expect("any key length");
+        mac.update(purpose.as_bytes());
+        mac.update(&[0]);
+        mac.update(bytes);
+        mac.finalize().into_bytes().into()
     }
 }
 
@@ -119,7 +138,7 @@ pub async fn verify(
     .fetch_optional(pool)
     .await?
     .ok_or(ActionError::Denied)?;
-    let secret = key.open(source, &row.secret_sealed)?;
+    let secret = key.open("intake.secret", source, &row.secret_sealed)?;
     let given = decode_signature(signature).ok_or(ActionError::Denied)?;
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(&secret).map_err(|_| ActionError::Denied)?;
@@ -266,7 +285,7 @@ impl Validate for ConnectInput {
             || name.chars().any(char::is_control)
             || !matches!(
                 (self.plugin.as_str(), self.kind.as_str()),
-                ("leads", "web_form" | "meta_lead_ads")
+                ("leads", "web_form" | "meta_lead_ads") | ("whatsapp", "whatsapp")
             )
             || self.sealed.is_empty()
         {
@@ -351,7 +370,7 @@ pub async fn connect(
     let id = Uuid::now_v7();
     let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
     getrandom::fill(secret.as_mut()).map_err(|_| ActionError::Storage)?;
-    let sealed = key.seal(id, secret.as_ref())?;
+    let sealed = key.seal("intake.secret", id, secret.as_ref())?;
     run::<Connect>(
         ctx,
         ConnectInput {

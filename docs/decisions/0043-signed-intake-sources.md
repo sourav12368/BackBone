@@ -22,3 +22,7 @@ M4 needs leads to arrive without a person at the keyboard: a web form on the cli
 ## Consequences
 
 An intake source is only as trusted as the person who connected it, and loses its power when they do. Adding another signed action is a core change with an ADR. Rotating a secret means connecting a new source and revoking the old one. The Meta route is not mounted until a Graph fetcher exists, because a route that always fails would make Meta retry forever.
+
+## Addendum: sharing the field key and a WhatsApp source
+
+`FieldKey::seal` and `open` take a purpose, bound in as associated data with the row id, and `FieldKey::hmac` gives a keyed hash for matching an identifier without storing it. `intake_source.kind` also allows `whatsapp` (plugin `whatsapp`), and `whatsapp.webhook_receive` joins `SIGNED_ACTIONS`. The WhatsApp plugin finds a lead by phone through the registered call `leads.lead_find_by_phone` (decision 0041), which only `whatsapp` may invoke.
