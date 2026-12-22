@@ -9,7 +9,9 @@ use backbone_core::screens::{
 use backbone_plugin_automation::actions::rules::{
     DismissDeadLetter, DismissInput, SaveInput, SaveRule, SwitchInput, SwitchRule,
 };
-use backbone_plugin_automation::queries::{dead_letters, list_rules, run_history};
+use backbone_plugin_automation::catalogue::Step;
+use backbone_plugin_automation::model::{Condition, Draft, Field, Interval, Op, Trigger};
+use backbone_plugin_automation::queries::{dead_letters, list_rules, rule_draft, run_history};
 use backbone_plugin_automation::templates;
 use backbone_plugin_projects::queries::my_projects;
 use uuid::Uuid;
@@ -20,6 +22,10 @@ fn nav() -> Vec<Block> {
         Block::Link {
             label: "automation-rule-new",
             to: "new".to_owned(),
+        },
+        Block::Link {
+            label: "automation-build-title",
+            to: "build".to_owned(),
         },
         Block::Link {
             label: "automation-history-title",
@@ -37,9 +43,14 @@ fn screen_for<'a>(ctx: &'a Ctx<'a>, rest: &'a str) -> ScreenFuture<'a> {
         match rest.trim_matches('/') {
             "" => home(ctx).await,
             "new" => new_rule(ctx).await,
+            "build" => editor(ctx, None).await,
             "history" => history(ctx).await,
             "dead" => dead(ctx).await,
             other => {
+                if let Some(id) = other.strip_prefix("edit/") {
+                    let id = id.parse().map_err(|_| ActionError::NotFound)?;
+                    return editor(ctx, Some(id)).await;
+                }
                 if let Some(id) = other.strip_prefix("rule/") {
                     return switch(ctx, id).await;
                 }
@@ -251,6 +262,10 @@ async fn switch(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
                 label: "automation-title",
                 to: String::new(),
             },
+            Block::Link {
+                label: "automation-edit-link",
+                to: format!("edit/{id}"),
+            },
             Block::Form {
                 action: "rule_switch",
                 back: String::new(),
@@ -357,6 +372,11 @@ pub fn act<'a>(
                 .await?;
                 Ok(id.to_string())
             }
+            "rule_edit" => {
+                let me = current_person(ctx).await?;
+                let id = run::<SaveRule>(ctx, edit_input(form, me)?).await?;
+                Ok(id.to_string())
+            }
             "rule_switch" => {
                 only(form, &["id", "enabled"])?;
                 let id = one(form, "id")?.parse().map_err(|_| ActionError::Invalid)?;
@@ -372,5 +392,321 @@ pub fn act<'a>(
             }
             _ => Err(ActionError::NotFound),
         }
+    })
+}
+
+/// Slots on the editor form. Empty slots are skipped; a half-filled one is refused.
+const CONDITION_SLOTS: usize = 3;
+const STEP_SLOTS: usize = 3;
+
+fn trigger_label(kind: &str) -> &'static str {
+    match kind {
+        "task.completed" => "automation-trigger-task-completed",
+        "task.overdue" => "automation-trigger-task-overdue",
+        "project.created" => "automation-trigger-project-created",
+        "lead.created" => "automation-trigger-lead-created",
+        "lead.stage_changed" => "automation-trigger-lead-stage-changed",
+        "followup.due" => "automation-trigger-followup-due",
+        "followup.missed" => "automation-trigger-followup-missed",
+        "employee.joined" => "automation-trigger-employee-joined",
+        "leave.requested" => "automation-trigger-leave-requested",
+        "leave.decided" => "automation-trigger-leave-decided",
+        "invoice.issued" => "automation-trigger-invoice-issued",
+        "payment.received" => "automation-trigger-payment-received",
+        "invoice.overdue" => "automation-trigger-invoice-overdue",
+        _ => "automation-trigger-other",
+    }
+}
+
+fn trigger_value(trigger: &Trigger) -> String {
+    match trigger {
+        Trigger::Event(kind) => format!("event:{kind}"),
+        Trigger::Schedule(interval) => format!("schedule:{}", interval.as_str()),
+    }
+}
+
+fn field_value(field: Field) -> &'static str {
+    match field {
+        Field::Weekday => "weekday",
+        Field::Hour => "hour",
+    }
+}
+
+fn op_value(op: Op) -> &'static str {
+    match op {
+        Op::Is => "is",
+        Op::IsNot => "is_not",
+        Op::AtLeast => "at_least",
+        Op::AtMost => "at_most",
+    }
+}
+
+fn choice(options: &[(&str, &'static str)], value: &str) -> FieldKind {
+    FieldKind::Choice {
+        value: value.to_owned(),
+        options: options
+            .iter()
+            .map(|(v, l)| ((*v).to_owned(), Cell::Label(l)))
+            .collect(),
+    }
+}
+
+/// Field names for slot `n` (1-based), fixed so the form and the reader agree.
+fn slot(prefix: &str, n: usize, part: &str) -> &'static str {
+    const C_FIELD: [&str; 3] = ["c1_field", "c2_field", "c3_field"];
+    const C_OP: [&str; 3] = ["c1_op", "c2_op", "c3_op"];
+    const C_VALUE: [&str; 3] = ["c1_value", "c2_value", "c3_value"];
+    const S_PROJECT: [&str; 3] = ["s1_project", "s2_project", "s3_project"];
+    const S_TITLE: [&str; 3] = ["s1_title", "s2_title", "s3_title"];
+    const S_DAYS: [&str; 3] = ["s1_days", "s2_days", "s3_days"];
+    let names = match (prefix, part) {
+        ("c", "field") => C_FIELD,
+        ("c", "op") => C_OP,
+        ("c", "value") => C_VALUE,
+        ("s", "project") => S_PROJECT,
+        ("s", "title") => S_TITLE,
+        _ => S_DAYS,
+    };
+    names[n - 1]
+}
+
+async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> {
+    let existing = match id {
+        Some(id) => Some(rule_draft(ctx, id).await?),
+        None => None,
+    };
+    let (draft, enabled) = match &existing {
+        Some((d, e)) => (Some(d), *e),
+        None => (None, false),
+    };
+    let mut triggers: Vec<(String, Cell)> = backbone_plugin_automation::actions::listened_kinds()
+        .into_iter()
+        .map(|k| (format!("event:{k}"), Cell::Label(trigger_label(&k))))
+        .collect();
+    for (interval, label) in [
+        (Interval::Daily, "automation-interval-daily"),
+        (Interval::Weekly, "automation-interval-weekly"),
+        (Interval::Monthly, "automation-interval-monthly"),
+    ] {
+        triggers.push((
+            format!("schedule:{}", interval.as_str()),
+            Cell::Label(label),
+        ));
+    }
+    let mut projects = vec![(String::new(), Cell::Label("automation-new-no-project"))];
+    projects.extend(
+        my_projects(ctx)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, name)| (id.to_string(), Cell::Text(name))),
+    );
+    let mut fields = Vec::new();
+    if let Some(id) = id {
+        fields.push(field("id", "", None, FieldKind::Hidden(id.to_string())));
+    }
+    fields.push(field(
+        "name",
+        "automation-new-name",
+        None,
+        FieldKind::Text(draft.map(|d| d.name.clone()).unwrap_or_default()),
+    ));
+    fields.push(field(
+        "trigger",
+        "automation-build-when",
+        None,
+        FieldKind::Choice {
+            value: draft.map(|d| trigger_value(&d.trigger)).unwrap_or_default(),
+            options: triggers,
+        },
+    ));
+    for n in 1..=CONDITION_SLOTS {
+        let c = draft.and_then(|d| d.conditions.get(n - 1));
+        fields.push(field(
+            slot("c", n, "field"),
+            "automation-build-if",
+            Some("automation-build-if-help"),
+            choice(
+                &[
+                    ("", "automation-build-none"),
+                    ("weekday", "automation-build-weekday"),
+                    ("hour", "automation-build-hour"),
+                ],
+                c.map_or("", |c| field_value(c.field)),
+            ),
+        ));
+        fields.push(field(
+            slot("c", n, "op"),
+            "automation-build-op",
+            None,
+            choice(
+                &[
+                    ("is", "automation-op-is"),
+                    ("is_not", "automation-op-is-not"),
+                    ("at_least", "automation-op-at-least"),
+                    ("at_most", "automation-op-at-most"),
+                ],
+                c.map_or("is", |c| op_value(c.op)),
+            ),
+        ));
+        fields.push(field(
+            slot("c", n, "value"),
+            "automation-build-value",
+            None,
+            FieldKind::Text(c.map(|c| c.value.to_string()).unwrap_or_default()),
+        ));
+    }
+    for n in 1..=STEP_SLOTS {
+        let step = draft.and_then(|d| d.steps.get(n - 1));
+        let (project, title, days) = match step {
+            Some(Step::CreateTask {
+                project,
+                title,
+                due_in_days,
+                ..
+            }) => (project.to_string(), title.clone(), due_in_days.to_string()),
+            None => Default::default(),
+        };
+        fields.push(field(
+            slot("s", n, "project"),
+            "automation-build-then",
+            Some("automation-build-then-help"),
+            FieldKind::Choice {
+                value: project,
+                options: projects.clone(),
+            },
+        ));
+        fields.push(field(
+            slot("s", n, "title"),
+            "automation-build-task-title",
+            None,
+            FieldKind::Text(title),
+        ));
+        fields.push(field(
+            slot("s", n, "days"),
+            "automation-build-task-days",
+            None,
+            FieldKind::Text(days),
+        ));
+    }
+    fields.push(field(
+        "enabled",
+        "automation-new-enabled",
+        None,
+        FieldKind::Check(enabled),
+    ));
+    Ok(Screen {
+        title: "automation-build-title",
+        blocks: vec![
+            Block::Text("automation-build-intro"),
+            Block::Link {
+                label: "automation-title",
+                to: String::new(),
+            },
+            Block::Form {
+                action: "rule_edit",
+                back: String::new(),
+                fields,
+                submit: "automation-rule-save",
+            },
+        ],
+    })
+}
+
+fn parse_trigger(value: &str) -> Result<Trigger, ActionError> {
+    match value.split_once(':') {
+        Some(("event", kind)) => Ok(Trigger::Event(kind.to_owned())),
+        Some(("schedule", interval)) => Interval::parse(interval)
+            .map(Trigger::Schedule)
+            .ok_or(ActionError::Invalid),
+        _ => Err(ActionError::Invalid),
+    }
+}
+
+fn parse_conditions(form: &[(String, String)]) -> Result<Vec<Condition>, ActionError> {
+    let mut out = Vec::new();
+    for n in 1..=CONDITION_SLOTS {
+        let field_name = maybe(form, slot("c", n, "field"))?.unwrap_or_default();
+        let value = maybe(form, slot("c", n, "value"))?
+            .unwrap_or_default()
+            .trim();
+        if field_name.is_empty() && value.is_empty() {
+            continue;
+        }
+        let field = match field_name {
+            "weekday" => Field::Weekday,
+            "hour" => Field::Hour,
+            _ => return Err(ActionError::Invalid),
+        };
+        let op = match one(form, slot("c", n, "op"))? {
+            "is" => Op::Is,
+            "is_not" => Op::IsNot,
+            "at_least" => Op::AtLeast,
+            "at_most" => Op::AtMost,
+            _ => return Err(ActionError::Invalid),
+        };
+        out.push(Condition {
+            field,
+            op,
+            value: value.parse().map_err(|_| ActionError::Invalid)?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_steps(form: &[(String, String)], me: Uuid) -> Result<Vec<Step>, ActionError> {
+    let mut out = Vec::new();
+    for n in 1..=STEP_SLOTS {
+        let project = maybe(form, slot("s", n, "project"))?.unwrap_or_default();
+        let title = maybe(form, slot("s", n, "title"))?
+            .unwrap_or_default()
+            .trim();
+        let days = maybe(form, slot("s", n, "days"))?
+            .unwrap_or_default()
+            .trim();
+        if project.is_empty() && title.is_empty() && days.is_empty() {
+            continue;
+        }
+        out.push(Step::CreateTask {
+            project: project.parse().map_err(|_| ActionError::Invalid)?,
+            // The new tasks are for the person saving the rule.
+            assignee: me,
+            title: title.to_owned(),
+            due_in_days: days.parse().map_err(|_| ActionError::Invalid)?,
+        });
+    }
+    Ok(out)
+}
+
+/// The posted editor form as the save action's input. Unknown fields are invalid, and so is
+/// a half-filled slot.
+pub fn edit_input(form: &[(String, String)], me: Uuid) -> Result<SaveInput, ActionError> {
+    let mut known: Vec<&str> = vec!["id", "name", "trigger", "enabled"];
+    for n in 1..=CONDITION_SLOTS {
+        known.extend([
+            slot("c", n, "field"),
+            slot("c", n, "op"),
+            slot("c", n, "value"),
+        ]);
+    }
+    for n in 1..=STEP_SLOTS {
+        known.extend([
+            slot("s", n, "project"),
+            slot("s", n, "title"),
+            slot("s", n, "days"),
+        ]);
+    }
+    only(form, &known)?;
+    Ok(SaveInput {
+        id: maybe(form, "id")?
+            .map(|v| v.parse().map_err(|_| ActionError::Invalid))
+            .transpose()?,
+        draft: Draft {
+            name: one(form, "name")?.trim().to_owned(),
+            trigger: parse_trigger(one(form, "trigger")?)?,
+            conditions: parse_conditions(form)?,
+            steps: parse_steps(form, me)?,
+        },
+        enabled: tick(form, "enabled")?,
     })
 }

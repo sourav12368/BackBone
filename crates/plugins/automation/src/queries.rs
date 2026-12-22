@@ -203,3 +203,37 @@ pub async fn open_dead_letter_count(pool: &PgPool, company: Uuid) -> Result<i64,
     .fetch_one(pool)
     .await?)
 }
+
+/// One rule as the editor shows it: its selections and whether it is on. Only a rule whose
+/// owner the reader's scope covers can be opened.
+pub async fn rule_draft(
+    ctx: &Ctx<'_>,
+    id: Uuid,
+) -> Result<(crate::model::Draft, bool), ActionError> {
+    let (mut tx, access, company) = begin(ctx).await?;
+    let row: Option<RuleRow> = sqlx::query_as(
+        "SELECT created_by, enabled, trigger_event, trigger_schedule, name, conditions, steps
+         FROM automation_rule WHERE id=$1 AND company_id=$2",
+    )
+    .bind(id)
+    .bind(company)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (owner, enabled, event, schedule, name, conditions, steps) =
+        row.ok_or(ActionError::NotFound)?;
+    if !sees(&access, owner, &mut tx).await? {
+        return Err(ActionError::NotFound);
+    }
+    let rule = crate::actions::engine::decode(id, owner, event, schedule, name, conditions, steps);
+    Ok((rule.draft?, enabled))
+}
+
+type RuleRow = (
+    Uuid,
+    bool,
+    Option<String>,
+    Option<String>,
+    String,
+    Value,
+    Value,
+);
