@@ -250,6 +250,7 @@ dependencies = [
  "flate2",
  "fluent-bundle",
  "hex",
+ "hmac 0.12.1",
  "krilla",
  "png",
  "rustix",
@@ -314,8 +315,14 @@ name = "backbone-plugin-people"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "getrandom 0.4.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -348,6 +355,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "tokio-util",
  "tower",
  "uuid",
  "zeroize",

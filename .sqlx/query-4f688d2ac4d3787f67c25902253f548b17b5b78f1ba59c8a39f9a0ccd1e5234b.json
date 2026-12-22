@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT end_date IS NOT NULL AS \"ended!\",\n                      $3::text::date >= start_date AS \"after_start!\"\n               FROM people_employee WHERE person_id=$1 AND company_id=$2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ended!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "after_start!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "4f688d2ac4d3787f67c25902253f548b17b5b78f1ba59c8a39f9a0ccd1e5234b"
+}

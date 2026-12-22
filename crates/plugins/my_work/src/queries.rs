@@ -463,3 +463,69 @@ pub async fn team_candidates(
 
 #[cfg(test)]
 mod tests;
+
+/// One duty as the duties screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DutyRow {
+    pub id: Uuid,
+    pub title: String,
+    pub assignee: Uuid,
+    /// `daily`, `weekly` or `monthly`
+    pub cadence: String,
+    pub weekday: Option<i16>,
+    pub month_day: Option<i16>,
+    /// `YYYY-MM-DD`
+    pub starts_on: String,
+    pub ends_on: Option<String>,
+    pub project: Option<Uuid>,
+    /// The day the go-ahead for this very revision was given, if it still stands.
+    pub go_ahead_on: Option<String>,
+}
+
+/// Duties whose assignee is inside the caller's `my_work.duties` scope, in the caller's
+/// company, most recently changed first, at most 200.
+pub async fn duties(ctx: &Ctx<'_>) -> Result<Vec<DutyRow>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "my_work", "my_work.duties", &mut tx).await?;
+    let scope = match access.scope {
+        Scope::Own => "own",
+        Scope::Team => "team",
+        Scope::All => "all",
+    };
+    let rows = sqlx::query!(
+        r#"SELECT d.id, d.title, d.assignee_id, d.cadence, d.weekday, d.month_day,
+                  d.starts_on::text AS "starts_on!", d.ends_on::text AS ends_on, d.project_id,
+                  (SELECT sd.created_at::date::text FROM scheduler_delegation sd
+                   WHERE sd.plugin = 'my_work' AND sd.subject = d.id AND sd.revoked_at IS NULL
+                     AND sd.revision = d.revision LIMIT 1) AS go_ahead_on
+           FROM my_work_duty d
+           JOIN person a ON a.id = d.assignee_id
+           JOIN person me ON me.id = $1 AND me.company_id = a.company_id
+           WHERE ($2 = 'all' OR d.assignee_id = $1
+               OR ($2 = 'team' AND EXISTS (
+                    SELECT 1 FROM active_team_member x JOIN active_team_member y USING (team_id)
+                    WHERE x.person_id = $1 AND y.person_id = d.assignee_id)))
+           ORDER BY d.updated_at DESC, d.id
+           LIMIT 200"#,
+        access.actor,
+        scope
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| DutyRow {
+            id: r.id,
+            title: r.title,
+            assignee: r.assignee_id,
+            cadence: r.cadence,
+            weekday: r.weekday,
+            month_day: r.month_day,
+            starts_on: r.starts_on,
+            ends_on: r.ends_on,
+            project: r.project_id,
+            go_ahead_on: r.go_ahead_on,
+        })
+        .collect())
+}

@@ -63,9 +63,15 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 
 | Code name | Default label | Meaning |
 | --- | --- | --- |
-| `Employee` | Staff profile | HR record for a Person: job, manager, pay details |
+| `Employee` | Staff profile | HR record for a Person: job, manager, country, dates, sealed identity numbers |
+| `IdentityNumber` | ID number | A staff member's ID or national insurance number, sealed at field level and shown masked |
+| `StaffDocument` | Staff document | A file such as a contract linked to a staff profile |
 | `Attendance` | Attendance | Check-in and check-out records |
 | `Leave` | Leave | Time off, requested and approved |
+| `LeaveType` | Leave type | A kind of time off, such as Annual, paid or unpaid |
+| `LeaveBalance` | Leave balance | A person's yearly allowance in whole days for one leave type |
+| `Holiday` | Public holiday | A day that is not a working day in one country |
+| `ApprovalLink` | Approval link | A single-use, expiring link that lets one named approver decide one leave request |
 | `PayItem` | Pay item | One named salary formula, such as Base or Overtime |
 | `PayrollRun` | Payroll | One month's pay calculation: draft, review, approved, locked |
 | `Payslip` | Payslip | One person's result of a payroll run, with workings shown |
