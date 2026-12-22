@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE family AS (\n               SELECT id FROM leads_lead WHERE id=$1 AND company_id=$2\n               UNION\n               SELECT l.id FROM leads_lead l JOIN family f ON l.merged_into=f.id\n               WHERE l.company_id=$2)\n               SELECT l.owner_id AS \"owner!\" FROM leads_lead l JOIN family f USING (id)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "owner_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c64edba3c588b9437403e426e4a7e0b49850c5ce9f14df81dc0b97eeddd74889"
+}

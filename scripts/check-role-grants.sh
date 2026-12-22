@@ -282,7 +282,10 @@ verify_leads_grants() {
     expect_app_denied "duplicate TRUNCATE" "TRUNCATE leads_duplicate;"
     run_app_sql "INSERT INTO leads_contact (id, created_by, lead_id, kind, note, happened_on)
                  VALUES (gen_random_uuid(), '$person_id', '$lead_id', 'call', 'Rang about the date', '2027-01-04');" >/dev/null
-    expect_app_denied "contact UPDATE" "UPDATE leads_contact SET note = 'x';"
+    expect_app_denied "contact UPDATE lead" "UPDATE leads_contact SET lead_id = lead_id;"
+    expect_app_denied "contact UPDATE created_by" "UPDATE leads_contact SET created_by = created_by;"
+    run_app_sql "UPDATE leads_contact SET note = 'Erased', erased_at = now();" >/dev/null
+    run_app_sql "UPDATE leads_lead SET name = 'Erased lead', email = NULL, email_norm = NULL, erased_at = now() WHERE id = '$lead_id';" >/dev/null
     expect_app_denied "contact DELETE" "DELETE FROM leads_contact;"
     expect_app_denied "contact TRUNCATE" "TRUNCATE leads_contact;"
     local target_source="00000000-0000-4000-8000-000000000052"

@@ -5,6 +5,7 @@ pub mod calls;
 pub mod contact;
 pub mod contact_log;
 pub mod duplicates;
+pub mod erase;
 pub mod followups;
 pub mod import;
 pub mod intake;

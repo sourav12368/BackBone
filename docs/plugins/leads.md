@@ -16,5 +16,6 @@ Pipelines with client-named stages, leads, sources, round-robin assignment, dupl
 
 - The Meta Graph client, the Meta webhook verification handshake, and mounting the Meta route (they need the owner's Meta page token and verify token).
 - Rate limits on the public intake endpoint (M10), clean-up of old `intake_delivery` rows.
-- Erasure and retention of lead personal data (tracked separately).
+- Retention: leads are not yet a category in the closed retention set (decision 0026), so nothing deletes old leads on a timer; erasure on request is built (`leads.lead_erase`, export with `leads::erase::export`).
+- The person-level privacy export and erase (`gdpr`) cover staff, not leads; a lead's request goes through the lead actions above.
 - Leads screens.
