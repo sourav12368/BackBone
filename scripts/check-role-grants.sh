@@ -217,6 +217,91 @@ verify_role_deny_grants() {
     test "$privs" = "t|f|f|t|t|t|t|f|f|t|t|t|f|f|f"
 }
 
+verify_intake_grants() {
+    local source_id="00000000-0000-4000-8000-000000000051"
+    run_app_sql "INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed)
+                 VALUES ('$source_id', '$person_id', '$company_id', 'leads', 'web_form', 'Website', '\\x00');" >/dev/null
+    run_app_sql "UPDATE intake_source SET revoked_at = now(), updated_at = now() WHERE id = '$source_id';" >/dev/null
+    run_app_sql "INSERT INTO intake_delivery (source_id, delivery_id) VALUES ('$source_id', 'sub-1');" >/dev/null
+    expect_app_denied "source DELETE" "DELETE FROM intake_source WHERE id = '$source_id';"
+    expect_app_denied "source TRUNCATE" "TRUNCATE intake_source;"
+    expect_app_denied "source UPDATE secret" "UPDATE intake_source SET secret_sealed = '\\x01' WHERE id = '$source_id';"
+    expect_app_denied "source UPDATE company" "UPDATE intake_source SET company_id = company_id WHERE id = '$source_id';"
+    expect_app_denied "source INSERT revoked" \
+        "INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', 'leads', 'web_form', 'x', '\\x00', now());"
+    expect_app_denied "delivery UPDATE" "UPDATE intake_delivery SET delivery_id = 'x';"
+    expect_app_denied "delivery DELETE" "DELETE FROM intake_delivery;"
+    expect_app_denied "delivery TRUNCATE" "TRUNCATE intake_delivery;"
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
+DO $$
+BEGIN
+    IF to_regclass('public.leads_intake_target') IS NOT NULL THEN
+        DELETE FROM leads_intake_target;
+    END IF;
+    DELETE FROM intake_delivery;
+    DELETE FROM intake_source;
+END
+$$;
+SQL
+}
+
+verify_leads_grants() {
+    local pipeline_id="00000000-0000-4000-8000-000000000041" stage_id="00000000-0000-4000-8000-000000000042"
+    run_app_sql "INSERT INTO leads_pipeline (id, created_by, company_id, name)
+                 VALUES ('$pipeline_id', '$person_id', '$company_id', 'Weddings');" >/dev/null
+    run_app_sql "INSERT INTO leads_stage (id, created_by, pipeline_id, name, position, kind)
+                 VALUES ('$stage_id', '$person_id', '$pipeline_id', 'New', 1, 'open');" >/dev/null
+    run_app_sql "UPDATE leads_stage SET name = 'Enquiry', position = 1, updated_at = now() WHERE id = '$stage_id';" >/dev/null
+    run_app_sql "UPDATE leads_pipeline SET name = 'Weddings 2027', last_assigned_to = '$person_id', updated_at = now() WHERE id = '$pipeline_id';" >/dev/null
+    expect_app_denied "pipeline DELETE" "DELETE FROM leads_pipeline WHERE id = '$pipeline_id';"
+    expect_app_denied "pipeline TRUNCATE" "TRUNCATE leads_pipeline;"
+    expect_app_denied "pipeline UPDATE company" "UPDATE leads_pipeline SET company_id = company_id WHERE id = '$pipeline_id';"
+    expect_app_denied "stage UPDATE pipeline" "UPDATE leads_stage SET pipeline_id = pipeline_id WHERE id = '$stage_id';"
+    expect_app_denied "stage TRUNCATE" "TRUNCATE leads_stage;"
+    local source_id="00000000-0000-4000-8000-000000000043" lead_id="00000000-0000-4000-8000-000000000044"
+    run_app_sql "INSERT INTO leads_source (id, created_by, company_id, name) VALUES ('$source_id', '$person_id', '$company_id', 'Open day');" >/dev/null
+    run_app_sql "UPDATE leads_source SET name = 'Open evening', updated_at = now() WHERE id = '$source_id';" >/dev/null
+    run_app_sql "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, email_norm, next_follow_up_on)
+                 VALUES ('$lead_id', '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$source_id', '$person_id', 'Ann Example', 'Ann@Example.invalid', 'ann@example.invalid', '2027-01-15');" >/dev/null
+    run_app_sql "UPDATE leads_lead SET status = 'won', next_follow_up_on = NULL, updated_at = now() WHERE id = '$lead_id';" >/dev/null
+    expect_app_denied "lead INSERT merged" \
+        "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, owner_id, name, email_norm, status, merged_into) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$person_id', 'x', 'x@example.invalid', 'merged', '$lead_id');"
+    expect_app_denied "lead DELETE" "DELETE FROM leads_lead WHERE id = '$lead_id';"
+    expect_app_denied "lead TRUNCATE" "TRUNCATE leads_lead;"
+    expect_app_denied "lead UPDATE company" "UPDATE leads_lead SET company_id = company_id WHERE id = '$lead_id';"
+    expect_app_denied "lead UPDATE created_by" "UPDATE leads_lead SET created_by = created_by WHERE id = '$lead_id';"
+    expect_app_denied "source DELETE" "DELETE FROM leads_source WHERE id = '$source_id';"
+    expect_app_denied "source TRUNCATE" "TRUNCATE leads_source;"
+    local other_id="00000000-0000-4000-8000-000000000045"
+    run_app_sql "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, owner_id, name, phone, phone_norm, next_follow_up_on)
+                 VALUES ('$other_id', '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$person_id', 'Bob Example', '020 7946 0018', '02079460018', '2027-01-15');" >/dev/null
+    run_app_sql "INSERT INTO leads_duplicate (id, created_by, lead_id, other_id, matched_on)
+                 VALUES (gen_random_uuid(), '$person_id', '$other_id', '$lead_id', 'email');" >/dev/null
+    expect_app_denied "duplicate UPDATE" "UPDATE leads_duplicate SET matched_on = 'phone';"
+    expect_app_denied "duplicate DELETE" "DELETE FROM leads_duplicate;"
+    expect_app_denied "duplicate TRUNCATE" "TRUNCATE leads_duplicate;"
+    run_app_sql "INSERT INTO leads_contact (id, created_by, lead_id, kind, note, happened_on)
+                 VALUES (gen_random_uuid(), '$person_id', '$lead_id', 'call', 'Rang about the date', '2027-01-04');" >/dev/null
+    expect_app_denied "contact UPDATE lead" "UPDATE leads_contact SET lead_id = lead_id;"
+    expect_app_denied "contact UPDATE created_by" "UPDATE leads_contact SET created_by = created_by;"
+    run_app_sql "UPDATE leads_contact SET note = 'Erased', erased_at = now();" >/dev/null
+    run_app_sql "UPDATE leads_lead SET name = 'Erased lead', email = NULL, email_norm = NULL, erased_at = now() WHERE id = '$lead_id';" >/dev/null
+    expect_app_denied "contact DELETE" "DELETE FROM leads_contact;"
+    expect_app_denied "contact TRUNCATE" "TRUNCATE leads_contact;"
+    local target_source="00000000-0000-4000-8000-000000000052"
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed)
+        VALUES ('$target_source', '$person_id', '$company_id', 'leads', 'web_form', 'Target', '\\x00');" >/dev/null
+    run_app_sql "INSERT INTO leads_intake_target (intake_source_id, created_by, pipeline_id) VALUES ('$target_source', '$person_id', '$pipeline_id');" >/dev/null
+    run_app_sql "UPDATE leads_intake_target SET lead_source_id = '$source_id', updated_at = now() WHERE intake_source_id = '$target_source';" >/dev/null
+    expect_app_denied "target DELETE" "DELETE FROM leads_intake_target;"
+    expect_app_denied "target TRUNCATE" "TRUNCATE leads_intake_target;"
+    expect_app_denied "target UPDATE source" "UPDATE leads_intake_target SET intake_source_id = intake_source_id;"
+    # The check runs again after the upgrade path; start that run from empty tables.
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        DELETE FROM leads_intake_target; DELETE FROM intake_source WHERE id = '$target_source'; DELETE FROM leads_contact; DELETE FROM leads_duplicate; DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
+}
+
 verify_projects_grants() {
     local project_id="00000000-0000-4000-8000-000000000031" member_id="00000000-0000-4000-8000-000000000032"
     run_app_sql "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on)
@@ -435,10 +520,14 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_intake_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
 run_init_app
 verify_projects_grants
+apply_plugin_migrations leads
+run_init_app
+verify_leads_grants
 # The my_work migrations arrive step by step (0001 duties then 0002 projection upgrade).
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0001_duties.sql >/dev/null
 run_init_app
@@ -461,6 +550,9 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
+GRANT ALL ON intake_source, intake_delivery TO app;
+GRANT ALL ON leads_intake_target TO app;
+GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate, leads_contact TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT ALL ON automation_rule, automation_run, automation_dead_letter TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
@@ -469,10 +561,12 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_intake_grants
 verify_duty_grants
 verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
+verify_leads_grants
 verify_automation_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects and automation grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object projects, leads and automation grants on fresh install and upgrade."

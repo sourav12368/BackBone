@@ -1961,7 +1961,7 @@ fn document(
             let blocks=screen.blocks.iter().map(|block|match block{
                 backbone_core::screens::Block::Heading(key)=>view!{<h2 class="text-lg font-semibold">{t(key)}</h2>}.into_any(),
                 backbone_core::screens::Block::Text(key)=>view!{<p class="text-base-content/80">{t(key)}</p>}.into_any(),
-                backbone_core::screens::Block::Section(heading)=>view!{<h2 class="text-lg font-semibold">{cell(heading)}</h2>}.into_any(),
+                backbone_core::screens::Block::Section(heading)=>view!{<h2 class="text-lg font-semibold">{cell_view(heading)}</h2>}.into_any(),
                 backbone_core::screens::Block::Link{label,to}=>{
                     let safe=to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'));
                     if safe&&!to.contains("//"){
@@ -1986,6 +1986,10 @@ fn document(
                         view!{<ul class="grid gap-3">{items}</ul>}.into_any()
                     }
                 },
+                backbone_core::screens::Block::Value{label,value}=>view!{
+                    <div class="grid gap-1"><span class="font-semibold">{t(label)}</span>
+                        <code class="rounded-box bg-base-200 p-2 break-all select-all">{value.clone()}</code></div>
+                }.into_any(),
                 backbone_core::screens::Block::Form{action,back,fields,submit}=>{
                     use backbone_core::screens::FieldKind;
                     let post=format!("/app/{plugin_id}/do/{action}");
@@ -1997,6 +2001,10 @@ fn document(
                             FieldKind::Text(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="text" name=name value=value.clone() maxlength="120"/>{help}</label>
+                            }.into_any(),
+                            FieldKind::Area(value)=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <textarea class="textarea textarea-bordered w-full font-mono" rows="8" name=name>{value.clone()}</textarea>{help}</label>
                             }.into_any(),
                             FieldKind::Date(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
@@ -2478,7 +2486,14 @@ pub(super) async fn plugin_do(
         Ok((key, _)) => (
             StatusCode::SEE_OTHER,
             [
-                (header::LOCATION, format!("/app/{key}/{back}")),
+                (
+                    header::LOCATION,
+                    if back.is_empty() {
+                        format!("/app/{key}")
+                    } else {
+                        format!("/app/{key}/{back}")
+                    },
+                ),
                 (header::CACHE_CONTROL, "no-store".to_owned()),
             ],
         )
@@ -2643,7 +2658,14 @@ pub(super) async fn plugin_upload(
         Ok(()) => (
             StatusCode::SEE_OTHER,
             [
-                (header::LOCATION, format!("/app/{key}/{back}")),
+                (
+                    header::LOCATION,
+                    if back.is_empty() {
+                        format!("/app/{key}")
+                    } else {
+                        format!("/app/{key}/{back}")
+                    },
+                ),
                 (header::CACHE_CONTROL, "no-store".to_owned()),
             ],
         )
@@ -2753,6 +2775,8 @@ async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode
         StatusCode::NOT_FOUND => "page-missing",
         StatusCode::SERVICE_UNAVAILABLE => "settings-retry",
         StatusCode::UNAUTHORIZED => "session-expired",
+        StatusCode::BAD_REQUEST => "form-invalid",
+        StatusCode::CONFLICT => "form-conflict",
         _ => "access-denied",
     };
     render(auth, Page::Error(key), status).await

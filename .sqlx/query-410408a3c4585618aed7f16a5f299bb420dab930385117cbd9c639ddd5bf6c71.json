@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_lead SET owner_id=$1, updated_at=now() WHERE id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "410408a3c4585618aed7f16a5f299bb420dab930385117cbd9c639ddd5bf6c71"
+}

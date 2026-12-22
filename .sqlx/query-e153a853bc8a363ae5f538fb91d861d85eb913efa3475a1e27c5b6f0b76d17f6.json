@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE intake_source SET revoked_at=COALESCE(revoked_at, now()), updated_at=now()\n             WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e153a853bc8a363ae5f538fb91d861d85eb913efa3475a1e27c5b6f0b76d17f6"
+}

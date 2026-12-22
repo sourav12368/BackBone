@@ -45,6 +45,9 @@ pub enum Block {
         column_field: &'static str,
         columns: Vec<BoardColumn>,
     },
+    /// A label and a value that came from data, shown set apart so it can be copied, such as a
+    /// secret that is shown once.
+    Value { label: &'static str, value: String },
     /// A form that posts its fields to the plugin action `action`
     /// (`POST /app/{id}/do/{action}`); after success the browser returns to `back`.
     Form {
@@ -79,6 +82,8 @@ pub struct FormField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldKind {
     Text(String),
+    /// Several lines of text, such as a pasted file.
+    Area(String),
     /// `YYYY-MM-DD`
     Date(String),
     /// A single choice. `options` are `(value, shown text)`; an empty value means "none".

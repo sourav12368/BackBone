@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_char((now() AT TIME ZONE timezone)::date + $2::int,'YYYY-MM-DD') AS \"d!\"\n           FROM company WHERE id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "d!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "769e1be652ae93ddf557067b3b9f325b4fcc41880182b4a039b21bc5141b40e0"
+}

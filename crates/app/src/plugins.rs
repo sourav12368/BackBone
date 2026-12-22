@@ -52,6 +52,14 @@ pub fn register_screens() {
         backbone_plugin_my_work::ID,
         backbone::my_work::screen::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_leads::ID,
+        backbone_plugin_leads::screens::screen,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_leads::ID,
+        backbone_plugin_leads::screens::act,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
@@ -73,7 +81,9 @@ pub fn register_screens() {
 
 /// Hand each linked plugin's cross-plugin calls to core (decision 0041). Call once at start-up.
 pub fn register_calls() -> std::io::Result<()> {
-    backbone_plugin_projects::calls::register().map_err(|_| std::io::Error::other("calls.register"))
+    backbone_plugin_projects::calls::register()
+        .map_err(|_| std::io::Error::other("calls.register"))?;
+    backbone_plugin_leads::calls::register().map_err(|_| std::io::Error::other("calls.register"))
 }
 
 /// Open the file stores named by `FILES_DIR` (uploads are off when it is unset) and, every ten

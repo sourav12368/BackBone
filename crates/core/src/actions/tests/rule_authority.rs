@@ -169,6 +169,7 @@ async fn a_session_cannot_ask_for_another_persons_access(pool: PgPool) {
         scope: Scope::All,
         session_id: None,
         consumer: None,
+        signed_source: None,
     };
     let mut tx = pool.begin().await.unwrap();
     assert_eq!(
