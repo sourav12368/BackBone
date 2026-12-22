@@ -13,10 +13,11 @@ use std::sync::{LazyLock, RwLock};
 
 /// Every call that exists, with the one plugin that may invoke it. A name that is not here
 /// cannot be registered or invoked; adding one is a core change with a decision record.
-pub const CALLS: [(&str, &str); 3] = [
+pub const CALLS: [(&str, &str); 4] = [
     ("projects.destination_check", "my_work"),
     ("projects.task_create_scheduled", "my_work"),
     ("leads.lead_find_by_phone", "whatsapp"),
+    ("whatsapp.digest_send", "reports"),
 ];
 
 /// What a call returns: a JSON value, and events for the calling action to write.

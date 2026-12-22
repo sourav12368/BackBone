@@ -223,6 +223,7 @@ dependencies = [
  "backbone-plugin-payroll",
  "backbone-plugin-people",
  "backbone-plugin-projects",
+ "backbone-plugin-reports",
  "backbone-web",
  "backbone-worker",
  "hex",
@@ -336,6 +337,19 @@ name = "backbone-plugin-projects"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "backbone-plugin-reports"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "lettre",
  "serde",
  "serde_json",
  "sqlx",
