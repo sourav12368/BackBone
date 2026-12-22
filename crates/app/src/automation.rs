@@ -258,6 +258,12 @@ async fn switch(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
         title: "automation-rule-title",
         blocks: vec![
             Block::Section(Cell::Text(rule.name)),
+            // What is true now, apart from the switch below, which says what saving will do.
+            Block::Text(if rule.enabled {
+                "automation-rule-is-on"
+            } else {
+                "automation-rule-is-off"
+            }),
             Block::Link {
                 label: "automation-title",
                 to: String::new(),

@@ -214,7 +214,17 @@ pub async fn run_rules(
             summary.skipped += 1;
             continue;
         }
+        // Past the cap the rule stops before it writes anything, and is listed as not finished.
+        let busy = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM automation_run
+             WHERE company_id=$1 AND created_at > now() - interval '1 minute'",
+        )
+        .bind(company)
+        .fetch_one(&mut **tx)
+        .await?
+            > crate::guard::RUNS_PER_MINUTE;
         let result = match draft {
+            _ if busy => Err((ActionError::Conflict, 0, Vec::new())),
             Some(draft) => {
                 run_steps(access, company, rule.created_by, draft, run, subject, tx).await
             }
@@ -234,7 +244,11 @@ pub async fn run_rules(
                 summary.ran += 1;
             }
             Err((error, step, outcome)) => {
-                let code = error_code(&error);
+                let code = if busy {
+                    "rate_limited"
+                } else {
+                    error_code(&error)
+                };
                 sqlx::query(
                     "UPDATE automation_run SET status='failed', outcome=$2, error_code=$3,
                             failed_step=$4, updated_at=now() WHERE id=$1",

@@ -29,6 +29,11 @@ Each rule runs in its own savepoint. For each step the runner asks core for the 
 
 A rule may not start on an event its own steps write (`task.created` for `create_task`).
 
+## Loops and bursts
+- A rule may not listen for what its own steps write (checked on the draft).
+- Saving or switching on a rule is refused with a conflict when, together with the company's other enabled rules, it would close a circle: A writes what B listens for and B writes what A listens for, through any number of rules (`guard::closes_a_loop`, run after the write in the same transaction). Rules on a timer are never heard by other rules.
+- At most 120 rule runs per company in any minute (`guard::RUNS_PER_MINUTE`). A run past the cap writes nothing and is recorded as failed with the code `rate_limited`, so it shows under rules that did not finish. Easy to change: one constant.
+
 ## Catalogue
 
 | Step | Call | Needs |

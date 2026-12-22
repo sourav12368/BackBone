@@ -525,3 +525,32 @@ async fn a_lead_step_needs_a_lead_event_and_the_creators_grant(pool: PgPool) {
         Err(ActionError::Denied)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_company_past_the_run_cap_stops_before_writing_and_says_so(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let rule = save(&app, draft(on("task.overdue"), &["Chase"]), true)
+        .await
+        .unwrap();
+    // A burst already used the minute's runs.
+    sqlx::query(
+        "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key, status)
+         SELECT gen_random_uuid(), $1, $2, $3, 'burst:' || n, 'succeeded'
+         FROM generate_series(1, $4) AS n",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(rule)
+    .bind(crate::guard::RUNS_PER_MINUTE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let done = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((done[0].ran, done[0].failed), (0, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 0);
+    let list = queries::dead_letters(&ctx(&app, &OWNER_HASH))
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].error_label, "automation-error-rate-limited");
+}
