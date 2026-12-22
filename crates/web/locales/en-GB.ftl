@@ -22,6 +22,7 @@ access-denied = You don’t have access. Ask an admin for help.
 session-expired = Your session has ended. Sign in again.
 sign-in-failed = Check your email address, password and authenticator code, then try again.
 sign-in-limited = Too many attempts. Wait a minute and try again.
+upload-limited = You have sent a lot of files in a short time. Wait a minute and try again.
 export-limited = You asked for too many downloads. Wait a minute and try again.
 export-too-large = This download is too large to create here. Ask an admin to help you get your data.
 sign-in-info = Enter your work email and password.
