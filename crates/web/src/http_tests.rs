@@ -4721,6 +4721,9 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(String::from_utf8(bytes).unwrap(), r#"{"column":"doing"}"#);
+    // The page a form falls back to opens, with the slash it is redirected to.
+    let (status, _) = send(&router, get("/app/reports/", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
     // A plain form is redirected back to a page of the same plugin, and only to one.
     for (back, location) in [
         ("board", "/app/reports/board"),
