@@ -9,6 +9,7 @@ mod events;
 mod files;
 mod managed_staff;
 mod projects_view_all;
+mod rule_authority;
 mod scheduler;
 
 const ACTOR: Uuid = Uuid::from_u128(1);
