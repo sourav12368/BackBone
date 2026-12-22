@@ -95,6 +95,7 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
     let mut key = Zeroizing::new([0; 32]);
     let encoded = Zeroizing::new(std::env::var("FIELD_KEY").map_err(|_| invalid())?);
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    backbone_core::fields::install(&key).map_err(|_| invalid())?;
     build(pool, kit, origin, key)
 }
 

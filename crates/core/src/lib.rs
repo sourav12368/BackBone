@@ -5,6 +5,7 @@ pub mod brand;
 pub mod calls;
 pub mod csv;
 pub mod dates;
+pub mod fields;
 pub mod db;
 pub mod plugin;
 pub mod screens;
