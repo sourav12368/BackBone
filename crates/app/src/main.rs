@@ -1,5 +1,7 @@
 use backbone_core::db;
 #[cfg(test)]
+mod automation_tests;
+#[cfg(test)]
 mod overdue_flow_tests;
 mod plugins;
 #[cfg(test)]

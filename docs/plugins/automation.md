@@ -45,5 +45,9 @@ A rule may not start on an event its own steps write (`task.created` for `create
 - Conditions on record fields (lead stage, invoice total, task priority) need a read call from the owning plugin. Today conditions see the weekday and hour in company time only.
 - Triggers on `lead.created`, `invoice.*`, `employee.joined` and the like are accepted and delivered, but nothing publishes them yet.
 - `rule.run_finished` is declared but not written: a worker-authority event has no company, so it cannot be delivered. It needs a company-bound payload variant in core.
-- The rule builder and run history screens need the form support that plugin screens do not have yet (decision 0039 lists forms as later). Run history, rule and dead-letter reads exist and return label keys.
+- A free-form rule builder. The screens add a rule from one of the five starting rules (the project is a choice, the tasks are for the person saving) and switch rules on or off; changing conditions or steps by hand waits for number and multi-step fields in `FieldKind`.
 - Reassigning rules of a person who left.
+
+## Screens
+
+`crates/app/src/automation.rs` (in the app crate because the project choice comes from Projects): `/app/automation` (rules), `new` (add from a starting rule), `rule/<id>` (on or off), `history` and `dead` / `dead/<id>` (mark as seen). Forms post to `rule_from_template`, `rule_switch` and `dead_dismiss`, which run the plugin's own actions as the signed-in person. Tested with the real Projects call in `crates/app/src/automation_tests.rs`.
