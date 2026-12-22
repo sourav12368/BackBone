@@ -7,6 +7,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 pub mod approval;
+pub mod documents;
 pub mod employee;
 pub mod attendance;
 pub mod settings;
