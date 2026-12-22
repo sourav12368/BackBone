@@ -400,6 +400,30 @@ verify_task_projection_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM my_work_task_projection;" >/dev/null
 }
 
+verify_automation_grants() {
+    local rule_id="00000000-0000-4000-8000-000000000061" run_id="00000000-0000-4000-8000-000000000062"
+    local dead_id="00000000-0000-4000-8000-000000000063"
+    run_app_sql "INSERT INTO automation_rule (id, created_by, company_id, name, enabled, trigger_event, conditions, steps)
+                 VALUES ('$rule_id', '$person_id', '$company_id', 'Chase', true, 'task.overdue', '[]', '[{\"action\":\"create_task\"}]');" >/dev/null
+    run_app_sql "UPDATE automation_rule SET name = 'Chase more', enabled = false, revision = revision + 1, updated_at = now() WHERE id = '$rule_id';" >/dev/null
+    run_app_sql "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key)
+                 VALUES ('$run_id', '$person_id', '$company_id', '$rule_id', 'event-1');" >/dev/null
+    run_app_sql "UPDATE automation_run SET status = 'failed', error_code = 'denied', failed_step = 0, updated_at = now() WHERE id = '$run_id';" >/dev/null
+    run_app_sql "INSERT INTO automation_dead_letter (id, created_by, company_id, run_id, rule_id, error_code)
+                 VALUES ('$dead_id', '$person_id', '$company_id', '$run_id', '$rule_id', 'denied');" >/dev/null
+    run_app_sql "UPDATE automation_dead_letter SET dismissed_at = now(), dismissed_by = '$person_id' WHERE id = '$dead_id';" >/dev/null
+    expect_app_denied "rule DELETE" "DELETE FROM automation_rule WHERE id = '$rule_id';"
+    expect_app_denied "rule TRUNCATE" "TRUNCATE automation_rule;"
+    expect_app_denied "rule UPDATE company" "UPDATE automation_rule SET company_id = company_id WHERE id = '$rule_id';"
+    expect_app_denied "run DELETE" "DELETE FROM automation_run WHERE id = '$run_id';"
+    expect_app_denied "run UPDATE rule" "UPDATE automation_run SET rule_id = rule_id WHERE id = '$run_id';"
+    expect_app_denied "run INSERT status" \
+        "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key, status) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$rule_id', 'event-2', 'succeeded');"
+    expect_app_denied "dead letter DELETE" "DELETE FROM automation_dead_letter WHERE id = '$dead_id';"
+    expect_app_denied "dead letter UPDATE code" "UPDATE automation_dead_letter SET error_code = 'x' WHERE id = '$dead_id';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM automation_dead_letter; DELETE FROM automation_run; DELETE FROM automation_rule;" >/dev/null
+}
+
 apply_plugin_migrations() {
     while IFS= read -r migration; do
         "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f "$migration" >/dev/null
@@ -427,6 +451,10 @@ verify_task_projection_grants
 run_init_app
 verify_duty_grants
 verify_occurrence_grants
+# The automation migrations arrive with a later run too.
+apply_plugin_migrations automation
+run_init_app
+verify_automation_grants
 
 # Repeated grants for upgrades must revoke broader privileges and stay idempotent
 verify_disposable_connection
@@ -434,6 +462,7 @@ verify_disposable_connection
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
+GRANT ALL ON automation_rule, automation_run, automation_dead_letter TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
 run_init_app
@@ -444,5 +473,6 @@ verify_duty_grants
 verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
+verify_automation_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects and automation grants on fresh install and upgrade."

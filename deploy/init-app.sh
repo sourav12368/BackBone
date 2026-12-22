@@ -247,6 +247,32 @@ BEGIN
 END
 $$;
 
+-- Automation: tables exist once the automation migrations have run. Rules are saved and
+-- switched by the app; runs and dead letters are written as the worker runs rules. Nothing
+-- is deleted, and the server sets created_at.
+DO $$
+BEGIN
+    IF to_regclass('public.automation_rule') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON automation_rule FROM app';
+        EXECUTE 'GRANT SELECT (id, created_at, updated_at, created_by, company_id, name, enabled, trigger_event, trigger_schedule, conditions, steps, revision) ON automation_rule TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name, enabled, trigger_event, trigger_schedule, conditions, steps) ON automation_rule TO app';
+        EXECUTE 'GRANT UPDATE (created_by, name, enabled, trigger_event, trigger_schedule, conditions, steps, revision, updated_at) ON automation_rule TO app';
+    END IF;
+    IF to_regclass('public.automation_run') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON automation_run FROM app';
+        EXECUTE 'GRANT SELECT (id, created_at, updated_at, created_by, company_id, rule_id, trigger_key, status, outcome, error_code, failed_step) ON automation_run TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, rule_id, trigger_key) ON automation_run TO app';
+        EXECUTE 'GRANT UPDATE (status, outcome, error_code, failed_step, updated_at) ON automation_run TO app';
+    END IF;
+    IF to_regclass('public.automation_dead_letter') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON automation_dead_letter FROM app';
+        EXECUTE 'GRANT SELECT (id, created_at, created_by, company_id, run_id, rule_id, error_code, dismissed_at, dismissed_by) ON automation_dead_letter TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, rule_id, error_code) ON automation_dead_letter TO app';
+        EXECUTE 'GRANT UPDATE (dismissed_at, dismissed_by) ON automation_dead_letter TO app';
+    END IF;
+END
+$$;
+
 -- DPIA register: same shape as the breach register. The app never chooses the
 -- server timestamps, updates only editable columns and appends revisions.
 GRANT SELECT ON dpia_record, dpia_record_read TO app;
