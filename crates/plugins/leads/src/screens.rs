@@ -20,6 +20,53 @@ use backbone_core::screens::{
 };
 use uuid::Uuid;
 
+/// The most stages one pipeline can have is [`crate::pipeline`]'s limit; the form names each
+/// stage's fields by position.
+const STAGE_IDS: [&str; 20] = [
+    "stage_0_id",
+    "stage_1_id",
+    "stage_2_id",
+    "stage_3_id",
+    "stage_4_id",
+    "stage_5_id",
+    "stage_6_id",
+    "stage_7_id",
+    "stage_8_id",
+    "stage_9_id",
+    "stage_10_id",
+    "stage_11_id",
+    "stage_12_id",
+    "stage_13_id",
+    "stage_14_id",
+    "stage_15_id",
+    "stage_16_id",
+    "stage_17_id",
+    "stage_18_id",
+    "stage_19_id",
+];
+const STAGE_NAMES: [&str; 20] = [
+    "stage_0_name",
+    "stage_1_name",
+    "stage_2_name",
+    "stage_3_name",
+    "stage_4_name",
+    "stage_5_name",
+    "stage_6_name",
+    "stage_7_name",
+    "stage_8_name",
+    "stage_9_name",
+    "stage_10_name",
+    "stage_11_name",
+    "stage_12_name",
+    "stage_13_name",
+    "stage_14_name",
+    "stage_15_name",
+    "stage_16_name",
+    "stage_17_name",
+    "stage_18_name",
+    "stage_19_name",
+];
+
 fn text(name: &'static str, label: &'static str, value: &str) -> FormField {
     FormField {
         name,
@@ -496,6 +543,35 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
             .collect(),
         empty: "leads-empty",
     });
+    for p in &pipelines {
+        blocks.push(Block::Section(Cell::Text(p.name.clone())));
+        let mut fields = vec![
+            hidden("id", p.id),
+            text("name", "leads-col-pipeline", &p.name),
+        ];
+        for (i, st) in p.stages.iter().enumerate() {
+            fields.push(hidden(STAGE_IDS[i], st.id));
+            fields.push(text(
+                STAGE_NAMES[i],
+                match st.kind.as_str() {
+                    "won" => "leads-stage-won",
+                    "lost" => "leads-stage-lost",
+                    _ => "leads-stage-open",
+                },
+                &st.name,
+            ));
+        }
+        fields.push(with_help(
+            text("new_open_stage", "leads-stage-new", ""),
+            "leads-stage-edit-help",
+        ));
+        blocks.push(form(
+            "pipeline_edit",
+            "setup",
+            "leads-pipeline-save",
+            fields,
+        ));
+    }
     blocks.push(form(
         "pipeline_new",
         "setup",
@@ -794,6 +870,52 @@ pub fn act<'a>(
                     ctx,
                     PipelineInput {
                         id: None,
+                        name: f.one("name")?.to_owned(),
+                        stages,
+                    },
+                )
+                .await
+                .map(|id| id.to_string())
+            }
+            "pipeline_edit" => {
+                let id = f.id("id")?;
+                // The kind of each stage is read from the pipeline, never from the form.
+                let current = queries::pipelines(ctx)
+                    .await?
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .ok_or(ActionError::NotFound)?;
+                let mut stages = Vec::new();
+                for (i, st) in current.stages.iter().enumerate().take(STAGE_IDS.len()) {
+                    // The id posted must be the stage at that position.
+                    if f.id(STAGE_IDS[i])? != st.id {
+                        return Err(ActionError::Invalid);
+                    }
+                    let kind = match st.kind.as_str() {
+                        "won" => StageKind::Won,
+                        "lost" => StageKind::Lost,
+                        _ => StageKind::Open,
+                    };
+                    // An empty name removes the stage (the action refuses if leads are in it).
+                    if let Some(name) = f.some(STAGE_NAMES[i])? {
+                        stages.push(StageInput {
+                            id: Some(st.id),
+                            name: name.to_owned(),
+                            kind,
+                        });
+                    }
+                }
+                if let Some(extra) = f.some("new_open_stage")? {
+                    let at = stages
+                        .iter()
+                        .rposition(|s| s.kind == StageKind::Open)
+                        .map_or(0, |i| i + 1);
+                    stages.insert(at, stage(extra, StageKind::Open));
+                }
+                run::<Save>(
+                    ctx,
+                    PipelineInput {
+                        id: Some(id),
                         name: f.one("name")?.to_owned(),
                         stages,
                     },

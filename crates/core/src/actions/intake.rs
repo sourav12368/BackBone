@@ -130,20 +130,31 @@ pub async fn verify(
     body: &[u8],
     signature: &str,
 ) -> Result<Verified, ActionError> {
+    // A signature that cannot be a SHA-256 digest is refused before the database is touched.
+    let given = decode_signature(signature)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or(ActionError::Denied)?;
     let row = sqlx::query!(
         "SELECT company_id, plugin, kind, created_by, secret_sealed
          FROM intake_source WHERE id=$1 AND revoked_at IS NULL",
         source
     )
     .fetch_optional(pool)
-    .await?
-    .ok_or(ActionError::Denied)?;
-    let secret = key.open("intake.secret", source, &row.secret_sealed)?;
-    let given = decode_signature(signature).ok_or(ActionError::Denied)?;
+    .await?;
+    // An unknown or revoked source does the same work as a known one, so the time taken does
+    // not say which sources exist.
+    let (secret, row) = match row {
+        Some(row) => (
+            key.open("intake.secret", source, &row.secret_sealed)?,
+            Some(row),
+        ),
+        None => (Zeroizing::new(vec![0u8; SECRET_BYTES]), None),
+    };
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(&secret).map_err(|_| ActionError::Denied)?;
     mac.update(body);
     mac.verify_slice(&given).map_err(|_| ActionError::Denied)?;
+    let row = row.ok_or(ActionError::Denied)?;
     Ok(Verified {
         source,
         company_id: row.company_id,

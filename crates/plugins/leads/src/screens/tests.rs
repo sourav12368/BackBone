@@ -325,3 +325,80 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_pipelines_stages_can_be_renamed_added_and_removed_from_the_setup_page(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    open_lead(&pool, "Ann Example", MATE, 3).await;
+    let before = queries::pipelines(&c).await.unwrap();
+    let p = &before[0];
+    assert_eq!(p.stages.len(), 3);
+    let page = blocks_text(&screen(&c, "setup").await.unwrap());
+    assert!(page.contains("stage_0_name") && page.contains("pipeline_edit"));
+    let ids: Vec<String> = p.stages.iter().map(|s| s.id.to_string()).collect();
+    let pid = p.id.to_string();
+    // Rename the first stage, keep the others, add one open stage.
+    act(
+        &c,
+        "pipeline_edit",
+        &post(&[
+            ("id", &pid),
+            ("name", "Weddings"),
+            ("stage_0_id", &ids[0]),
+            ("stage_0_name", "Enquiry"),
+            ("stage_1_id", &ids[1]),
+            ("stage_1_name", "Booked"),
+            ("stage_2_id", &ids[2]),
+            ("stage_2_name", "Not now"),
+            ("new_open_stage", "Quote sent"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let after = queries::pipelines(&c).await.unwrap();
+    let names: Vec<&str> = after[0].stages.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Enquiry", "Quote sent", "Booked", "Not now"]);
+    assert_eq!(after[0].stages[0].id, p.stages[0].id);
+    // Emptying the stage that holds a lead is refused and nothing changes.
+    let ids: Vec<String> = after[0].stages.iter().map(|s| s.id.to_string()).collect();
+    let refused = act(
+        &c,
+        "pipeline_edit",
+        &post(&[
+            ("id", &pid),
+            ("name", "Weddings"),
+            ("stage_0_id", &ids[0]),
+            ("stage_0_name", ""),
+            ("stage_1_id", &ids[1]),
+            ("stage_1_name", "Quote sent"),
+            ("stage_2_id", &ids[2]),
+            ("stage_2_name", "Booked"),
+            ("stage_3_id", &ids[3]),
+            ("stage_3_name", "Not now"),
+        ]),
+    )
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(queries::pipelines(&c).await.unwrap()[0].stages.len(), 4);
+    // A stage id in the wrong place, or a person without company-wide scope, is refused.
+    let swapped = act(
+        &c,
+        "pipeline_edit",
+        &post(&[
+            ("id", &pid),
+            ("name", "Weddings"),
+            ("stage_0_id", &ids[1]),
+            ("stage_0_name", "x"),
+        ]),
+    )
+    .await;
+    assert!(matches!(swapped, Err(ActionError::Invalid)));
+    sqlx::query("UPDATE person_grant SET scope='own' WHERE capability='leads.edit'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let c = ctx(&pool, &MATE_HASH);
+    let denied = act(&c, "pipeline_edit", &post(&[("id", &pid), ("name", "X")])).await;
+    assert!(denied.is_err());
+}
