@@ -226,12 +226,6 @@ impl Action for Capture {
     ) -> Result<(Uuid, Vec<Event>), ActionError> {
         let company = access.company_id(tx).await?;
         check_follow_up(access, &input.next_follow_up_on, tx).await?;
-        let stage = sqlx::query_scalar!(
-            "SELECT id FROM leads_stage WHERE pipeline_id=$1 ORDER BY position LIMIT 1",
-            input.pipeline
-        )
-        .fetch_one(&mut **tx)
-        .await?;
         let email = input.email.as_deref().filter(|t| !t.trim().is_empty());
         let phone = input.phone.as_deref().filter(|t| !t.trim().is_empty());
         let owner = if input.round_robin {
@@ -239,41 +233,22 @@ impl Action for Capture {
         } else {
             input.owner.unwrap_or(access.actor)
         };
-        let id = Uuid::now_v7();
-        sqlx::query!(
-            "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, source_id,
-                owner_id, name, email, phone, email_norm, phone_norm, next_follow_up_on)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::date)",
-            id,
-            access.actor,
+        let new = NewLead {
             company,
-            input.pipeline,
-            stage,
-            input.source,
+            pipeline: input.pipeline,
+            source: input.source,
             owner,
-            clean_name(&input.name)?,
-            email.map(str::trim),
-            phone.map(str::trim),
-            email.and_then(contact::email),
-            phone.and_then(contact::phone),
-            input.next_follow_up_on
-        )
-        .execute(&mut **tx)
-        .await?;
+            name: clean_name(&input.name)?,
+            email,
+            phone,
+            next_follow_up_on: &input.next_follow_up_on,
+        };
+        let (id, flagged) = insert_lead(access.actor, &new, tx).await?;
         let mut events = vec![Event {
             kind: "lead.created",
             subject: id,
         }];
-        let flagged = crate::duplicates::flag(
-            access.actor,
-            company,
-            id,
-            email.and_then(contact::email).as_deref(),
-            phone.and_then(contact::phone).as_deref(),
-            tx,
-        )
-        .await?;
-        if flagged > 0 {
+        if flagged {
             events.push(Event {
                 kind: "lead.duplicate_flagged",
                 subject: id,
@@ -281,6 +256,66 @@ impl Action for Capture {
         }
         Ok((id, events))
     }
+}
+
+/// A lead ready to be filed. `email` and `phone` are as typed and already checked.
+pub(crate) struct NewLead<'a> {
+    pub company: Uuid,
+    pub pipeline: Uuid,
+    pub source: Option<Uuid>,
+    pub owner: Uuid,
+    pub name: &'a str,
+    pub email: Option<&'a str>,
+    pub phone: Option<&'a str>,
+    pub next_follow_up_on: &'a str,
+}
+
+/// File a lead in the first stage of its pipeline and flag duplicates.
+/// Returns its id and whether any duplicate was flagged.
+pub(crate) async fn insert_lead(
+    actor: Uuid,
+    new: &NewLead<'_>,
+    tx: &mut Tx<'_>,
+) -> Result<(Uuid, bool), ActionError> {
+    let stage = sqlx::query_scalar!(
+        "SELECT id FROM leads_stage WHERE pipeline_id=$1 ORDER BY position LIMIT 1",
+        new.pipeline
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let id = Uuid::now_v7();
+    let email_norm = new.email.and_then(contact::email);
+    let phone_norm = new.phone.and_then(contact::phone);
+    sqlx::query!(
+        "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, source_id,
+            owner_id, name, email, phone, email_norm, phone_norm, next_follow_up_on)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::date)",
+        id,
+        actor,
+        new.company,
+        new.pipeline,
+        stage,
+        new.source,
+        new.owner,
+        new.name,
+        new.email.map(str::trim),
+        new.phone.map(str::trim),
+        email_norm,
+        phone_norm,
+        new.next_follow_up_on
+    )
+    .execute(&mut **tx)
+    .await?;
+    let flagged = crate::duplicates::flag(
+        actor,
+        new.company,
+        id,
+        email_norm.as_deref(),
+        phone_norm.as_deref(),
+        tx,
+    )
+    .await?;
+    Ok((id, flagged > 0))
 }
 
 #[cfg(test)]
