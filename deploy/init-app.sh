@@ -282,7 +282,8 @@ END
 $$;
 
 -- Reports digests: the schedule is edited in place and a digest is built once per period, then
--- only its status changes. The app never deletes either, so DELETE is not granted.
+-- only its status changes, and only through reports.digest_mark and the WhatsApp digest send.
+-- The app never deletes either, so DELETE is not granted.
 DO $$
 BEGIN
     IF to_regclass('public.reports_digest_schedule') IS NOT NULL THEN
