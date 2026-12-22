@@ -114,3 +114,63 @@ pub async fn foreign_company(pool: &PgPool) {
     .await
     .unwrap();
 }
+
+/// File one open lead for `owner` with its follow-up `follow_up_in` days from today (UTC),
+/// creating the pipeline on first use.
+pub async fn open_lead(pool: &PgPool, name: &str, owner: Uuid, follow_up_in: i32) -> Uuid {
+    use crate::lead::{Capture, CaptureInput};
+    use crate::pipeline::{PipelineInput, Save, StageInput, StageKind};
+    let c = ctx(pool, &OWNER_HASH);
+    let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM leads_pipeline LIMIT 1")
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+    let pipeline = match existing {
+        Some(id) => id,
+        None => {
+            let stage = |name: &str, kind| StageInput {
+                id: None,
+                name: name.into(),
+                kind,
+            };
+            backbone_core::actions::run::<Save>(
+                &c,
+                PipelineInput {
+                    id: None,
+                    name: "Weddings".into(),
+                    stages: vec![
+                        stage("New", StageKind::Open),
+                        stage("Booked", StageKind::Won),
+                        stage("Not now", StageKind::Lost),
+                    ],
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let day: String =
+        sqlx::query_scalar("SELECT to_char((now() AT TIME ZONE 'UTC')::date + $1,'YYYY-MM-DD')")
+            .bind(follow_up_in)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    backbone_core::actions::run::<Capture>(
+        &c,
+        CaptureInput {
+            pipeline,
+            source: None,
+            name: name.into(),
+            email: Some(format!(
+                "{}@example.invalid",
+                name.to_lowercase().replace(' ', ".")
+            )),
+            phone: None,
+            next_follow_up_on: day,
+            owner: Some(owner),
+            round_robin: false,
+        },
+    )
+    .await
+    .unwrap()
+}

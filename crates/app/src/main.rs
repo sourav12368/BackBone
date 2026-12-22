@@ -1,6 +1,8 @@
 use backbone_core::db;
 mod intake;
 #[cfg(test)]
+mod lead_follow_up_tests;
+#[cfg(test)]
 mod overdue_flow_tests;
 mod plugins;
 #[cfg(test)]
