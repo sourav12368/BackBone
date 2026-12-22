@@ -1,0 +1,24 @@
+# 0042: Signed intake sources
+
+- Status: Proposed
+- Date: 2026-12-22
+- Decided by: Proposed by Claude (easy to change; the owner may amend)
+
+## Context
+
+M4 needs leads to arrive without a person at the keyboard: a web form on the client's site and Meta lead ads. Neither has a session. The rules say every change goes through an action with a permission check, and a request from the internet may not write around that. Decision 0037 solved the same shape for scheduled work: run one named action as the person who set it up, with their grants as they are at that moment.
+
+## Decision
+
+- Core owns the table `intake_source` (one row per connected source: web form or Meta lead ads) and `intake_delivery` (one row per delivery already handled).
+- A person with `admin.settings` and company-wide scope connects a source. A random 32-byte secret is generated, shown once, and stored only sealed with the install's `FIELD_KEY` (XChaCha20-Poly1305, bound to the source id). A dump of the database alone cannot forge a submission. A source is revoked, never deleted.
+- A request proves itself by an HMAC-SHA256 of its exact body with that secret, in hex, optionally prefixed `sha256=`. Verification is constant time and every failure is the same refusal.
+- A verified request may run only the actions listed in `SIGNED_ACTIONS` (today `leads.intake`), through a new `AuthorityKind::SignedSource`. The action runs as the person who connected the source, with that person's current grant and scope, in their company. If they are inactive, lose `leads.edit` or the plugin is switched off, nothing is written. Revoking the source stops requests verified a moment earlier.
+- Each delivery carries an id (the form's `delivery_id`, Meta's `leadgen_id`). It is claimed in the same transaction as the lead, so a retry is acknowledged and files nothing, and a refused payload does not use up its id.
+- The Meta webhook carries only a lead id. The lead is fetched by id and nothing else in the webhook body is filed. The fetch is a function passed in, so tests use a local fixture. The Graph API client itself needs a page access token and is not built (owner-only credentials).
+- Leads go to staff in turn when the connecting person has company-wide scope, otherwise to that person. They are due for follow-up on the day they arrive.
+- The public route has a 64 KiB body limit and no cookie. Rate limits for it belong to the M10 abuse-limit work (#84).
+
+## Consequences
+
+An intake source is only as trusted as the person who connected it, and loses its power when they do. Adding another signed action is a core change with an ADR. Rotating a secret means connecting a new source and revoking the old one. The Meta route is not mounted until a Graph fetcher exists, because a route that always fails would make Meta retry forever.

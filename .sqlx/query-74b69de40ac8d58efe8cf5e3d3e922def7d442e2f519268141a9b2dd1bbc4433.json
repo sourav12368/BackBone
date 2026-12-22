@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT intake_source_id FROM leads_intake_target WHERE intake_source_id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "intake_source_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leads_intake_target",
+            "name": "intake_source_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "74b69de40ac8d58efe8cf5e3d3e922def7d442e2f519268141a9b2dd1bbc4433"
+}

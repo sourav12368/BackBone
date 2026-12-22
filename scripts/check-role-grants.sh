@@ -217,6 +217,34 @@ verify_role_deny_grants() {
     test "$privs" = "t|f|f|t|t|t|t|f|f|t|t|t|f|f|f"
 }
 
+verify_intake_grants() {
+    local source_id="00000000-0000-4000-8000-000000000051"
+    run_app_sql "INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed)
+                 VALUES ('$source_id', '$person_id', '$company_id', 'leads', 'web_form', 'Website', '\\x00');" >/dev/null
+    run_app_sql "UPDATE intake_source SET revoked_at = now(), updated_at = now() WHERE id = '$source_id';" >/dev/null
+    run_app_sql "INSERT INTO intake_delivery (source_id, delivery_id) VALUES ('$source_id', 'sub-1');" >/dev/null
+    expect_app_denied "source DELETE" "DELETE FROM intake_source WHERE id = '$source_id';"
+    expect_app_denied "source TRUNCATE" "TRUNCATE intake_source;"
+    expect_app_denied "source UPDATE secret" "UPDATE intake_source SET secret_sealed = '\\x01' WHERE id = '$source_id';"
+    expect_app_denied "source UPDATE company" "UPDATE intake_source SET company_id = company_id WHERE id = '$source_id';"
+    expect_app_denied "source INSERT revoked" \
+        "INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', 'leads', 'web_form', 'x', '\\x00', now());"
+    expect_app_denied "delivery UPDATE" "UPDATE intake_delivery SET delivery_id = 'x';"
+    expect_app_denied "delivery DELETE" "DELETE FROM intake_delivery;"
+    expect_app_denied "delivery TRUNCATE" "TRUNCATE intake_delivery;"
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
+DO $$
+BEGIN
+    IF to_regclass('public.leads_intake_target') IS NOT NULL THEN
+        DELETE FROM leads_intake_target;
+    END IF;
+    DELETE FROM intake_delivery;
+    DELETE FROM intake_source;
+END
+$$;
+SQL
+}
+
 verify_leads_grants() {
     local pipeline_id="00000000-0000-4000-8000-000000000041" stage_id="00000000-0000-4000-8000-000000000042"
     run_app_sql "INSERT INTO leads_pipeline (id, created_by, company_id, name)
@@ -257,9 +285,18 @@ verify_leads_grants() {
     expect_app_denied "contact UPDATE" "UPDATE leads_contact SET note = 'x';"
     expect_app_denied "contact DELETE" "DELETE FROM leads_contact;"
     expect_app_denied "contact TRUNCATE" "TRUNCATE leads_contact;"
+    local target_source="00000000-0000-4000-8000-000000000052"
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed)
+        VALUES ('$target_source', '$person_id', '$company_id', 'leads', 'web_form', 'Target', '\\x00');" >/dev/null
+    run_app_sql "INSERT INTO leads_intake_target (intake_source_id, created_by, pipeline_id) VALUES ('$target_source', '$person_id', '$pipeline_id');" >/dev/null
+    run_app_sql "UPDATE leads_intake_target SET lead_source_id = '$source_id', updated_at = now() WHERE intake_source_id = '$target_source';" >/dev/null
+    expect_app_denied "target DELETE" "DELETE FROM leads_intake_target;"
+    expect_app_denied "target TRUNCATE" "TRUNCATE leads_intake_target;"
+    expect_app_denied "target UPDATE source" "UPDATE leads_intake_target SET intake_source_id = intake_source_id;"
     # The check runs again after the upgrade path; start that run from empty tables.
     "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
-        DELETE FROM leads_contact; DELETE FROM leads_duplicate; DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
+        DELETE FROM leads_intake_target; DELETE FROM intake_source WHERE id = '$target_source'; DELETE FROM leads_contact; DELETE FROM leads_duplicate; DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
 }
 
 verify_projects_grants() {
@@ -456,6 +493,7 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_intake_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
 run_init_app
@@ -481,6 +519,8 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
+GRANT ALL ON intake_source, intake_delivery TO app;
+GRANT ALL ON leads_intake_target TO app;
 GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate, leads_contact TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
@@ -489,6 +529,7 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_intake_grants
 verify_duty_grants
 verify_occurrence_grants
 verify_task_projection_grants

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO intake_delivery (source_id, delivery_id) VALUES ($1,$2)\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07cd8e6e209c8f1779fdb6521093ec25219ee96e969af47beab3dd61432aa35d"
+}

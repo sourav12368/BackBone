@@ -231,5 +231,6 @@ pub(super) async fn authorize_dispatch(
         scope: parse_scope(found.scope.as_str())?,
         session_id: None,
         consumer: None,
+        signed_source: None,
     })
 }

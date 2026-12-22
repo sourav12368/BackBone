@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO leads_intake_target (intake_source_id, created_by, pipeline_id, lead_source_id)\n             VALUES ($1,$2,$3,$4)\n             ON CONFLICT (intake_source_id) DO UPDATE\n             SET pipeline_id=EXCLUDED.pipeline_id, lead_source_id=EXCLUDED.lead_source_id, updated_at=now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c4d9a1c148d04d5b14d766c87c6ca5f8e98278c4cc0a389d727890014db683c"
+}
