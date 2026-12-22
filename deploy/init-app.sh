@@ -215,6 +215,48 @@ BEGIN
 END
 $$;
 
+-- Leads pipelines, stages, sources and leads: granted once the tables exist. The app never deletes a
+-- pipeline, source or lead; stages that are no longer listed are deleted, so DELETE is granted there.
+DO $$
+BEGIN
+    IF to_regclass('public.leads_pipeline') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_pipeline FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, last_assigned_to, created_at, updated_at) ON leads_pipeline TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name) ON leads_pipeline TO app';
+        EXECUTE 'GRANT UPDATE (name, last_assigned_to, updated_at) ON leads_pipeline TO app';
+    END IF;
+    IF to_regclass('public.leads_stage') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_stage FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, pipeline_id, name, position, kind, created_at, updated_at) ON leads_stage TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, pipeline_id, name, position, kind) ON leads_stage TO app';
+        EXECUTE 'GRANT UPDATE (name, position, kind, updated_at) ON leads_stage TO app';
+        EXECUTE 'GRANT DELETE ON leads_stage TO app';
+    END IF;
+    IF to_regclass('public.leads_source') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_source FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, created_at, updated_at) ON leads_source TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name) ON leads_source TO app';
+        EXECUTE 'GRANT UPDATE (name, updated_at) ON leads_source TO app';
+    END IF;
+    IF to_regclass('public.leads_lead') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_lead FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, phone, email_norm, phone_norm, status, next_follow_up_on, merged_into, created_at, updated_at) ON leads_lead TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, phone, email_norm, phone_norm, next_follow_up_on) ON leads_lead TO app';
+        EXECUTE 'GRANT UPDATE (stage_id, owner_id, name, email, phone, email_norm, phone_norm, status, next_follow_up_on, merged_into, updated_at) ON leads_lead TO app';
+    END IF;
+    IF to_regclass('public.leads_duplicate') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_duplicate FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, lead_id, other_id, matched_on, created_at) ON leads_duplicate TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, lead_id, other_id, matched_on) ON leads_duplicate TO app';
+    END IF;
+    IF to_regclass('public.leads_contact') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_contact FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, lead_id, kind, note, happened_on, created_at) ON leads_contact TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, lead_id, kind, note, happened_on) ON leads_contact TO app';
+    END IF;
+END
+$$;
+
 -- My Work duties and task projection: tables exist only once the my_work migrations
 -- have run, so grant on first sight and on every later run. Rows are never deleted
 -- by the app, and the server sets created_at/updated_at defaults, so neither is granted.

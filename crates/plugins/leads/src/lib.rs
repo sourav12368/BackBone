@@ -1,4 +1,19 @@
 //! The `leads` plugin. Its manifest is `plugin.toml`; its tables live in `migrations/leads`.
+
+pub mod assign;
+pub mod contact;
+pub mod contact_log;
+pub mod duplicates;
+pub mod import;
+pub mod lead;
+pub mod merge;
+pub mod pipeline;
+pub mod radar;
+pub mod stage_move;
+// Shared fixtures; later lead actions use the parts the pipeline tests do not.
+#[cfg(test)]
+#[allow(dead_code)]
+mod testing;
 use backbone_core::db;
 use sqlx::PgPool;
 

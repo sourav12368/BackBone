@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_lead SET stage_id=$1, status=$2, next_follow_up_on=$3::text::date,\n             updated_at=now() WHERE id=$4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "da0b991cbb5b23ee64048361596e010718717d7bfdfa653db68fc7f797083bbd"
+}

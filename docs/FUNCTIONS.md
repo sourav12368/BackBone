@@ -110,13 +110,19 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 ## leads
 
 | Action | Capability | Does | Events |
+| `leads.pipeline_save` | `leads.edit` | Create or edit a pipeline and replace its stages in order. Company-wide scope only. The first stage is open, and there is at least one won and one lost stage. Names are unique per company. A stage that still holds leads cannot be removed | `pipeline.created`, `pipeline.updated` |
 | --- | --- | --- | --- |
+| `leads.source_save` | `leads.edit` | Create or rename a lead source. Company-wide scope only. Names are unique per company | `source.created`, `source.updated` |
+| `leads.lead_capture` | `leads.edit` | Add a lead in the first stage of a pipeline with a name, an email or phone, and a required next follow-up (today or later in the company's time zone). The owner is the caller unless another person inside the caller's scope is named, or `round_robin` hands it to the next eligible person in turn (company-wide scope only; eligible means active, holds `leads.edit`, not switched off) | `lead.created`, `lead.duplicate_flagged` |
+| `leads.duplicates_of` | `leads.view` (Own/Team/All) | Lists the leads flagged as sharing a normalised email address or phone number with this one, limited to leads whose owner is in scope. Capture flags duplicates and raises `lead.duplicate_flagged`; it never blocks or merges | — |
+| `leads.lead_merge` | `leads.edit` (Own/Team/All) | Folds one lead into another in the same pipeline. The caller's scope must cover both owners. The kept lead gains any email or phone it lacked; the merged lead stays as a record pointing at it, with no follow-up. Its contact log stays readable through the kept lead (`leads.history`) | `lead.merged` |
+| `leads.import_csv` | `leads.edit` | Import a CSV (up to 1 MiB and 1,000 rows) into the first stage of a pipeline. The caller maps the name, email and phone columns by header and sets one follow-up date for every lead. Good rows become leads and duplicates are flagged; bad rows are reported by line with a reason and nothing else changes. `round_robin` needs company-wide scope. One audit entry for the whole import | `lead.created`, `lead.duplicate_flagged` per lead |
 | `leads.ingest_meta` | system (webhook, signature verified) | Fetch lead from Meta by id, dedupe, assign | `lead.created` |
 | `leads.ingest_form` | system (signed source token) | Web form or CSV import, dedupe, assign | `lead.created` |
 | `leads.stage_move` | `leads.edit` (Own/Team/All) | Moves stage; requires next follow-up unless closed | `lead.stage_changed` |
-| `leads.followup_set` | `leads.edit` | Sets next follow-up date and type | `followup.due` (when due) |
-| `leads.log_contact` | `leads.edit` | Call, message or meeting note | `lead.contacted` |
-| `leads.radar` | `leads.view` | Leads and follow-ups going cold, by owner | — |
+| `leads.followup_set` | `leads.edit` | Sets the next follow-up date (today or later) on an open lead. A closed lead is refused | `followup.set` (`followup.due` when due) |
+| `leads.log_contact` | `leads.edit` | Logs a call, message, meeting or note with a date that is today or earlier. Does not move the follow-up | `lead.contacted` |
+| `leads.radar` | `leads.view` (Own/Team/All) | Open leads in scope whose follow-up is overdue or that have had no contact for 14 days, oldest follow-up first | — |
 
 ## people
 
