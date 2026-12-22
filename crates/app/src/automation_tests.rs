@@ -222,3 +222,94 @@ async fn a_rule_whose_project_the_owner_left_goes_to_the_dead_letter_page(pool: 
         Some(ActionError::NotFound)
     );
 }
+
+#[sqlx::test(migrations = false)]
+async fn the_editor_builds_changes_and_refuses_half_filled_rows(pool: PgPool) {
+    setup(&pool).await;
+    let c = ctx(&pool);
+    let page = screen(&c, "build").await.unwrap();
+    assert!(page.blocks.iter().any(|b| matches!(
+        b,
+        Block::Form {
+            action: "rule_edit",
+            ..
+        }
+    )));
+    let base = [
+        ("name", "Late work"),
+        ("trigger", "event:task.overdue"),
+        ("c1_field", "weekday"),
+        ("c1_op", "at_most"),
+        ("c1_value", "7"),
+        ("s1_project", PROJECT),
+        ("s1_title", "Chase it"),
+        ("s1_days", "2"),
+        ("enabled", "on"),
+    ];
+    // A condition with a field but no number, a step with no title and an unknown
+    // trigger are refused without writing.
+    for bad in [
+        vec![("c2_field", "hour")],
+        vec![("s2_project", PROJECT)],
+        vec![("trigger", "event:nonsense.kind")],
+        vec![("c1_value", "9")],
+        vec![("extra", "1")],
+    ] {
+        let mut fields = base.to_vec();
+        for (k, v) in bad {
+            fields.retain(|(key, _)| *key != k);
+            fields.push((k, v));
+        }
+        assert!(
+            act(&c, "rule_edit", &form(&fields)).await.is_err(),
+            "{fields:?}"
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM automation_rule")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    // The good form saves, runs, and opens again with its values filled in.
+    let id = act(&c, "rule_edit", &form(&base)).await.unwrap();
+    overdue_event(&pool).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM projects_task WHERE title='Chase it'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let again = screen(&c, &format!("edit/{id}")).await.unwrap();
+    let Some(Block::Form { fields, .. }) = again
+        .blocks
+        .iter()
+        .find(|b| matches!(b, Block::Form { .. }))
+    else {
+        panic!("form")
+    };
+    assert!(fields.iter().any(|f| f.name == "s1_title"
+        && matches!(&f.kind, backbone_core::screens::FieldKind::Text(t) if t == "Chase it")));
+    // Editing with the id changes the one rule and keeps its history.
+    let mut changed = base.to_vec();
+    changed.push(("id", &id));
+    changed.retain(|(k, v)| !(*k == "s1_title" && *v == "Chase it"));
+    changed.push(("s1_title", "Chase again"));
+    act(&c, "rule_edit", &form(&changed)).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM automation_rule")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM automation_run")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+}
