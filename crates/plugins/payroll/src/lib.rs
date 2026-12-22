@@ -1,6 +1,4 @@
 //! The `payroll` plugin. Its manifest is `plugin.toml`; its tables live in `migrations/payroll`.
-pub mod formula;
-
 use backbone_core::db;
 use sqlx::PgPool;
 
