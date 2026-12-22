@@ -6,6 +6,7 @@ pub mod calc;
 pub mod formula;
 pub mod pdf;
 pub mod queries;
+pub mod screens;
 #[cfg(test)]
 mod testing;
 

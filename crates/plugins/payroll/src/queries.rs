@@ -158,5 +158,218 @@ pub async fn payslip_pdf(ctx: &Ctx<'_>, run: Uuid, person: Uuid) -> Result<Vec<u
     pdf::render(&format!("Payslip {}", slip.period), &lines)
 }
 
+/// Whether the caller holds `capability` at all, for deciding which buttons to offer. It is
+/// never a permission check: every read and action checks again.
+pub async fn holds(ctx: &Ctx<'_>, capability: &str) -> bool {
+    let Ok(mut tx) = ctx.pool.begin().await else {
+        return false;
+    };
+    authorize_read(ctx, "payroll", capability, &mut tx)
+        .await
+        .is_ok()
+}
+
+/// One person's line in a run.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct LineRow {
+    pub person: Uuid,
+    pub name: String,
+    pub gross: i64,
+    pub deductions: i64,
+    pub net: i64,
+}
+
+/// An input the preparer supplied for one person.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct InputRow {
+    pub person_name: String,
+    pub name: String,
+    pub value: i64,
+}
+
+/// One run with everything the run page shows. All-scope view only.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct RunDetail {
+    pub id: Uuid,
+    pub period: String,
+    pub status: String,
+    pub revision: i32,
+    pub stale: bool,
+    pub preparers: Vec<String>,
+    pub approver: Option<String>,
+    pub locker: Option<String>,
+    pub totals: RunRow,
+    pub lines: Vec<LineRow>,
+    pub inputs: Vec<InputRow>,
+}
+
+pub async fn run_detail(ctx: &Ctx<'_>, run: Uuid) -> Result<RunDetail, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "payroll", "payroll.view", &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let r = sqlx::query!(
+        r#"SELECT r.id, r.period, r.status, r.revision, r.stale, r.preparers, r.line_count,
+                  r.gross_total, r.deduction_total, r.net_total,
+                  (SELECT name FROM person WHERE id=r.approved_by) AS approver,
+                  (SELECT name FROM person WHERE id=r.locked_by) AS locker
+           FROM payroll_run r JOIN person me ON me.id=$1 AND me.company_id=r.company_id
+           WHERE r.id=$2"#,
+        access.actor,
+        run
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    let preparers = sqlx::query_scalar!(
+        "SELECT name FROM person WHERE id = ANY($1) ORDER BY name",
+        &r.preparers
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let lines = sqlx::query!(
+        "SELECT l.id, l.person_id, p.name, l.workings_enc FROM payroll_run_line l
+         JOIN person p ON p.id=l.person_id
+         WHERE l.run_id=$1 AND l.revision=$2 ORDER BY p.name, l.person_id LIMIT $3",
+        run,
+        r.revision,
+        LIMIT
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let inputs = sqlx::query!(
+        "SELECT p.name AS person_name, i.name, i.value FROM payroll_run_input i
+         JOIN person p ON p.id=i.person_id WHERE i.run_id=$1 ORDER BY p.name, i.name LIMIT $2",
+        run,
+        LIMIT
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut rows = Vec::with_capacity(lines.len());
+    for l in lines {
+        let w = open_workings(l.id, &l.workings_enc)?;
+        rows.push(LineRow {
+            person: l.person_id,
+            name: l.name,
+            gross: w.gross,
+            deductions: w.deductions,
+            net: w.net,
+        });
+    }
+    tx.commit().await?;
+    Ok(RunDetail {
+        id: r.id,
+        period: r.period.clone(),
+        status: r.status.clone(),
+        revision: r.revision,
+        stale: r.stale,
+        preparers,
+        approver: r.approver,
+        locker: r.locker,
+        totals: RunRow {
+            id: r.id,
+            period: r.period,
+            status: r.status,
+            lines: r.line_count,
+            gross: r.gross_total,
+            deductions: r.deduction_total,
+            net: r.net_total,
+        },
+        lines: rows,
+        inputs: inputs
+            .into_iter()
+            .map(|i| InputRow {
+                person_name: i.person_name,
+                name: i.name,
+                value: i.value,
+            })
+            .collect(),
+    })
+}
+
+/// A person and what pay details are saved for them. The details themselves never leave
+/// storage here; only whether each one is set.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct StaffPay {
+    pub person: Uuid,
+    pub name: String,
+    pub salary_set: bool,
+    pub bank_account_set: bool,
+    pub bank_sort_code_set: bool,
+}
+
+/// Active people of the caller's company with their pay-detail status. Needs `payroll.setup`
+/// at all scope.
+pub async fn staff_pay(ctx: &Ctx<'_>) -> Result<Vec<StaffPay>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "payroll", "payroll.setup", &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let rows = sqlx::query!(
+        r#"SELECT p.id, p.name, s.id IS NOT NULL AS "salary_set!",
+                  s.bank_account_enc IS NOT NULL AS "bank_account_set!",
+                  s.bank_sort_code_enc IS NOT NULL AS "bank_sort_code_set!"
+           FROM person p JOIN person me ON me.id=$1 AND me.company_id=p.company_id
+           LEFT JOIN payroll_salary s ON s.person_id=p.id AND s.company_id=p.company_id
+           WHERE p.status='active' AND p.anonymized_at IS NULL ORDER BY p.name, p.id LIMIT $2"#,
+        access.actor,
+        LIMIT
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| StaffPay {
+            person: r.id,
+            name: r.name,
+            salary_set: r.salary_set,
+            bank_account_set: r.bank_account_set,
+            bank_sort_code_set: r.bank_sort_code_set,
+        })
+        .collect())
+}
+
+/// The scope of the caller's `payroll.view` grant: `All` sees every run, anything narrower
+/// sees only their own approved payslips.
+pub async fn view_scope(ctx: &Ctx<'_>) -> Result<Scope, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "payroll", "payroll.view", &mut tx).await?;
+    Ok(access.scope)
+}
+
+/// People with a salary saved, who can be given run inputs. Needs `payroll.run` at all scope.
+pub async fn paid_people(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "payroll", "payroll.run", &mut tx).await?;
+    if access.scope != Scope::All {
+        return Err(ActionError::Denied);
+    }
+    let rows = sqlx::query!(
+        "SELECT p.id, p.name FROM person p JOIN person me ON me.id=$1 AND me.company_id=p.company_id
+         JOIN payroll_salary s ON s.person_id=p.id AND s.company_id=p.company_id
+         WHERE p.status='active' AND p.anonymized_at IS NULL ORDER BY p.name, p.id LIMIT $2",
+        access.actor,
+        LIMIT
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+/// The current month as `YYYY-MM`, to start the new-run form with. Needs `payroll.run`.
+pub async fn this_month(ctx: &Ctx<'_>) -> Result<String, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    authorize_read(ctx, "payroll", "payroll.run", &mut tx).await?;
+    let month = sqlx::query_scalar!(r#"SELECT to_char(now(), 'YYYY-MM') AS "m!""#)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(month)
+}
+
 #[cfg(test)]
 mod tests;
