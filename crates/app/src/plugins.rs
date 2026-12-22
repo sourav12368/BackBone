@@ -39,6 +39,14 @@ pub async fn migrate_all(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateErro
     Ok(())
 }
 
+/// Hand each linked plugin's screens to the web layer (decision 0039). Call once at start-up.
+pub fn register_screens() {
+    backbone_core::screens::register(
+        backbone_plugin_projects::ID,
+        backbone_plugin_projects::screens::screen,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
