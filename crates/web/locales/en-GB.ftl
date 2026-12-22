@@ -665,7 +665,7 @@ finance-email-body =
 finance-estimates-title = Estimates
 finance-estimates-empty = No estimates yet.
 finance-estimate-new = New estimate
-finance-estimate-intro = One line for now; more lines can be added when the estimate is edited.
+finance-estimate-intro = Fill in as many lines as you need and leave the rest empty.
 finance-estimate-convert = Turn into an invoice
 finance-status-converted = Invoiced
 finance-col-valid = Valid until
@@ -690,3 +690,8 @@ finance-invoice-credit = Credit this invoice
 finance-payment-record = Record a payment
 finance-overdue-check = Check for overdue invoices
 finance-recurring-run = Make the invoices that are due
+
+finance-customer-edit = Edit customer
+finance-estimate-edit = Edit estimate
+finance-invoice-edit = Edit this draft
+finance-download-pdf = Download as PDF

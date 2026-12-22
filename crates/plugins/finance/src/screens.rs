@@ -3,18 +3,22 @@
 use crate::actions::LineInput;
 use crate::actions::customer::{CustomerInput, Save as CustomerSave};
 use crate::actions::estimate::{Convert, ConvertInput, EstimateInput, Save as EstimateSave};
-use crate::actions::invoice::{Credit, CreditInput, Issue, IssueInput};
+use crate::actions::invoice::{
+    Credit, CreditInput, InvoiceInput, Issue, IssueInput, Save as InvoiceSave,
+};
 use crate::actions::payment::{OverdueInput, OverdueMark, PaymentInput, Record};
 use crate::actions::recurring::{Run, RunInput};
 use crate::actions::send::{Send, SendInput};
 use crate::pdf::money;
 use crate::queries::{
-    InvoiceFilter, Status, invoice_detail, list_customers, list_estimates, list_invoices,
+    CustomerDetail, EstimateDetail, InvoiceFilter, LineRow, Status, customer_detail,
+    estimate_detail, invoice_detail, list_customers, list_estimates, list_invoices,
 };
 use crate::totals::Currency;
 use backbone_core::actions::{ActionError, Ctx, run};
 use backbone_core::screens::{
-    Block, Cell, FieldKind, FormField, Screen, ScreenActionFuture, ScreenFuture,
+    Block, Cell, DownloadFile, DownloadFuture, FieldKind, FileHooks, FormField, PendingUpload,
+    Screen, ScreenActionFuture, ScreenFuture, UploadFuture,
 };
 use uuid::Uuid;
 
@@ -121,7 +125,10 @@ async fn customers(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         .into_iter()
         .map(|c| {
             vec![
-                Cell::Text(c.name),
+                Cell::Link {
+                    text: c.name,
+                    to: format!("customers/edit/{}", c.id),
+                },
                 Cell::Text(c.email.unwrap_or_default()),
                 Cell::Text(c.country),
                 if c.reverse_charge {
@@ -160,29 +167,73 @@ fn text_field(name: &'static str, label: &'static str, help: Option<&'static str
     }
 }
 
-fn customer_form() -> Screen {
+fn prefilled(
+    name: &'static str,
+    label: &'static str,
+    help: Option<&'static str>,
+    value: &str,
+) -> FormField {
+    FormField {
+        name,
+        label,
+        help,
+        kind: FieldKind::Text(value.to_owned()),
+    }
+}
+
+fn customer_form(existing: Option<CustomerDetail>) -> Screen {
+    let c = existing.unwrap_or(CustomerDetail {
+        id: Uuid::nil(),
+        name: String::new(),
+        email: None,
+        address: String::new(),
+        country: String::new(),
+        vat_number: None,
+        reverse_charge: false,
+    });
+    let id = if c.id.is_nil() {
+        String::new()
+    } else {
+        c.id.to_string()
+    };
     Screen {
-        title: "finance-customer-new",
+        title: if c.id.is_nil() {
+            "finance-customer-new"
+        } else {
+            "finance-customer-edit"
+        },
         blocks: vec![
             link("finance-customers-title", "customers"),
             Block::Form {
                 action: "customer_save",
                 back: "customers".to_owned(),
                 fields: vec![
-                    text_field("name", "finance-col-name", None),
-                    text_field("email", "finance-col-email", None),
-                    text_field("address", "finance-field-address", None),
-                    text_field(
+                    hidden("id", &id),
+                    prefilled("name", "finance-col-name", None, &c.name),
+                    prefilled(
+                        "email",
+                        "finance-col-email",
+                        None,
+                        c.email.as_deref().unwrap_or(""),
+                    ),
+                    prefilled("address", "finance-field-address", None, &c.address),
+                    prefilled(
                         "country",
                         "finance-col-country",
                         Some("finance-help-country"),
+                        &c.country,
                     ),
-                    text_field("vat_number", "finance-field-vat-number", None),
+                    prefilled(
+                        "vat_number",
+                        "finance-field-vat-number",
+                        None,
+                        c.vat_number.as_deref().unwrap_or(""),
+                    ),
                     FormField {
                         name: "reverse_charge",
                         label: "finance-reverse-charge",
                         help: Some("finance-help-reverse-charge"),
-                        kind: FieldKind::Check(false),
+                        kind: FieldKind::Check(c.reverse_charge),
                     },
                 ],
                 submit: "finance-save",
@@ -201,7 +252,14 @@ async fn estimates(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         .iter()
         .map(|e| {
             vec![
-                Cell::Text(e.customer_name.clone()),
+                if e.status == "draft" {
+                    Cell::Link {
+                        text: e.customer_name.clone(),
+                        to: format!("estimates/edit/{}", e.id),
+                    }
+                } else {
+                    Cell::Text(e.customer_name.clone())
+                },
                 Cell::Text(e.valid_until.clone().unwrap_or_default()),
                 Cell::Text(amount(e.gross_minor, &e.currency)),
                 Cell::Label(if e.status == "draft" {
@@ -247,52 +305,221 @@ fn hidden(name: &'static str, value: &str) -> FormField {
     }
 }
 
-async fn estimate_form(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
+/// How many line slots a form offers. Empty slots are ignored, so a short estimate just
+/// leaves them blank; this works without any script.
+const SLOTS: usize = 6;
+
+const SLOT_NAMES: [[&str; 4]; SLOTS] = [
+    [
+        "line1_description",
+        "line1_quantity",
+        "line1_unit_price",
+        "line1_vat",
+    ],
+    [
+        "line2_description",
+        "line2_quantity",
+        "line2_unit_price",
+        "line2_vat",
+    ],
+    [
+        "line3_description",
+        "line3_quantity",
+        "line3_unit_price",
+        "line3_vat",
+    ],
+    [
+        "line4_description",
+        "line4_quantity",
+        "line4_unit_price",
+        "line4_vat",
+    ],
+    [
+        "line5_description",
+        "line5_quantity",
+        "line5_unit_price",
+        "line5_vat",
+    ],
+    [
+        "line6_description",
+        "line6_quantity",
+        "line6_unit_price",
+        "line6_vat",
+    ],
+];
+
+fn line_fields(lines: &[LineRow]) -> Vec<FormField> {
+    let mut out = Vec::new();
+    for (i, names) in SLOT_NAMES.iter().enumerate() {
+        let (d, q, u, v) = match lines.get(i) {
+            Some(l) => (
+                l.description.clone(),
+                decimal_text(l.quantity_milli, 3),
+                decimal_text(l.unit_price_minor, 2),
+                decimal_text(i64::from(l.vat_bp), 2),
+            ),
+            None => Default::default(),
+        };
+        out.push(prefilled(names[0], "finance-pdf-description", None, &d));
+        out.push(prefilled(
+            names[1],
+            "finance-pdf-quantity",
+            Some("finance-help-quantity"),
+            &q,
+        ));
+        out.push(prefilled(
+            names[2],
+            "finance-pdf-unit-price",
+            Some("finance-help-amount"),
+            &u,
+        ));
+        out.push(prefilled(
+            names[3],
+            "finance-pdf-vat-rate",
+            Some("finance-help-vat"),
+            &v,
+        ));
+    }
+    out
+}
+
+/// The lines typed into the slots. A slot with nothing in description, quantity or price is
+/// skipped; a half-filled one is refused rather than guessed at.
+fn parse_lines(form: &[(String, String)]) -> Result<Vec<LineInput>, ActionError> {
+    let get = |name: &str| -> Result<&str, ActionError> {
+        let mut values = form.iter().filter(|(k, _)| k == name);
+        match (values.next(), values.next()) {
+            (Some((_, v)), None) => Ok(v.trim()),
+            (None, _) => Ok(""),
+            _ => Err(ActionError::Invalid),
+        }
+    };
+    let mut lines = Vec::new();
+    for names in SLOT_NAMES {
+        let (d, q, u, v) = (
+            get(names[0])?,
+            get(names[1])?,
+            get(names[2])?,
+            get(names[3])?,
+        );
+        if d.is_empty() && q.is_empty() && u.is_empty() {
+            continue;
+        }
+        lines.push(LineInput {
+            description: d.to_owned(),
+            quantity_milli: decimal(q, 3)?,
+            unit_price_minor: decimal(u, 2)?,
+            vat_bp: u32::try_from(decimal(v, 2)?).map_err(|_| ActionError::Invalid)?,
+        });
+    }
+    Ok(lines)
+}
+
+async fn estimate_form(
+    ctx: &Ctx<'_>,
+    existing: Option<EstimateDetail>,
+) -> Result<Screen, ActionError> {
+    if existing.as_ref().is_some_and(|e| e.status != "draft") {
+        return Err(ActionError::Conflict);
+    }
+    let customer = existing
+        .as_ref()
+        .map(|e| e.customer.to_string())
+        .unwrap_or_default();
     let options = list_customers(ctx)
         .await?
         .into_iter()
         .map(|c| (c.id.to_string(), Cell::Text(c.name)))
         .collect();
-    let choice = |name, label, options: Vec<(String, Cell)>| FormField {
-        name,
-        label,
-        help: None,
-        kind: FieldKind::Choice {
-            value: String::new(),
-            options,
+    let currency = existing
+        .as_ref()
+        .map_or("GBP", |e| e.currency.as_str())
+        .to_owned();
+    let id = existing
+        .as_ref()
+        .map(|e| e.id.to_string())
+        .unwrap_or_default();
+    let mut fields = vec![
+        hidden("id", &id),
+        FormField {
+            name: "customer",
+            label: "finance-field-customer",
+            help: None,
+            kind: FieldKind::Choice {
+                value: customer,
+                options,
+            },
         },
-    };
+        FormField {
+            name: "currency",
+            label: "finance-field-currency",
+            help: None,
+            kind: FieldKind::Choice {
+                value: currency,
+                options: vec![
+                    ("GBP".to_owned(), Cell::Text("GBP".to_owned())),
+                    ("EUR".to_owned(), Cell::Text("EUR".to_owned())),
+                ],
+            },
+        },
+        FormField {
+            name: "valid_until",
+            label: "finance-col-valid",
+            help: None,
+            kind: FieldKind::Date(
+                existing
+                    .as_ref()
+                    .and_then(|e| e.valid_until.clone())
+                    .unwrap_or_default(),
+            ),
+        },
+    ];
+    fields.extend(line_fields(
+        existing.as_ref().map_or(&[], |e| e.lines.as_slice()),
+    ));
+    fields.push(prefilled(
+        "note",
+        "finance-pdf-notes",
+        None,
+        existing.as_ref().map_or("", |e| e.note.as_str()),
+    ));
     Ok(Screen {
-        title: "finance-estimate-new",
+        title: if existing.is_some() {
+            "finance-estimate-edit"
+        } else {
+            "finance-estimate-new"
+        },
         blocks: vec![
             link("finance-estimates-title", "estimates"),
             Block::Text("finance-estimate-intro"),
             Block::Form {
                 action: "estimate_save",
                 back: "estimates".to_owned(),
-                fields: vec![
-                    choice("customer", "finance-field-customer", options),
-                    choice(
-                        "currency",
-                        "finance-field-currency",
-                        vec![
-                            ("GBP".to_owned(), Cell::Text("GBP".to_owned())),
-                            ("EUR".to_owned(), Cell::Text("EUR".to_owned())),
-                        ],
-                    ),
-                    text_field("description", "finance-pdf-description", None),
-                    text_field(
-                        "quantity",
-                        "finance-pdf-quantity",
-                        Some("finance-help-quantity"),
-                    ),
-                    text_field(
-                        "unit_price",
-                        "finance-pdf-unit-price",
-                        Some("finance-help-amount"),
-                    ),
-                    text_field("vat", "finance-pdf-vat-rate", Some("finance-help-vat")),
-                ],
+                fields,
+                submit: "finance-save",
+            },
+        ],
+    })
+}
+
+/// Edit a draft invoice: its note and lines. An issued invoice is final and is refused.
+async fn invoice_edit_form(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
+    let id: Uuid = id.parse().map_err(|_| ActionError::NotFound)?;
+    let d = invoice_detail(ctx, id).await?;
+    if d.row.status != "draft" {
+        return Err(ActionError::Conflict);
+    }
+    let mut fields = vec![hidden("invoice", &id.to_string())];
+    fields.extend(line_fields(&d.lines));
+    fields.push(prefilled("note", "finance-pdf-notes", None, &d.note));
+    Ok(Screen {
+        title: "finance-invoice-edit",
+        blocks: vec![
+            link("finance-invoices-title", &format!("invoice/{id}")),
+            Block::Form {
+                action: "invoice_save",
+                back: format!("invoice/{id}"),
+                fields,
                 submit: "finance-save",
             },
         ],
@@ -367,18 +594,22 @@ async fn invoice_page(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
         }
     };
     match d.row.status.as_str() {
-        "draft" => blocks.push(form(
-            "invoice_issue",
-            "finance-invoice-issue",
-            vec![FormField {
-                name: "due_on",
-                label: "finance-pdf-due",
-                help: None,
-                kind: FieldKind::Date(String::new()),
-            }],
-        )),
-        "credit" => {}
+        "draft" => {
+            blocks.push(link("finance-invoice-edit", &format!("invoice/{id}/edit")));
+            blocks.push(form(
+                "invoice_issue",
+                "finance-invoice-issue",
+                vec![FormField {
+                    name: "due_on",
+                    label: "finance-pdf-due",
+                    help: None,
+                    kind: FieldKind::Date(String::new()),
+                }],
+            ));
+        }
+        "credit" => blocks.push(link("finance-download-pdf", &format!("download/{id}"))),
         _ => {
+            blocks.push(link("finance-download-pdf", &format!("download/{id}")));
             blocks.push(form("invoice_send", "finance-invoice-send", vec![]));
             if d.row.status != "credited" && d.row.status != "paid" {
                 blocks.push(form(
@@ -456,12 +687,22 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
         match path {
             "" | "invoices" => invoices(ctx, "").await,
             "customers" => customers(ctx).await,
-            "customers/new" => Ok(customer_form()),
+            "customers/new" => Ok(customer_form(None)),
             "estimates" => estimates(ctx).await,
-            "estimates/new" => estimate_form(ctx).await,
+            "estimates/new" => estimate_form(ctx, None).await,
             other => {
+                let uuid = |text: &str| text.parse::<Uuid>().map_err(|_| ActionError::NotFound);
                 if let Some(rest) = other.strip_prefix("invoices/") {
                     invoices(ctx, rest).await
+                } else if let Some(id) = other.strip_prefix("customers/edit/") {
+                    Ok(customer_form(Some(customer_detail(ctx, uuid(id)?).await?)))
+                } else if let Some(id) = other.strip_prefix("estimates/edit/") {
+                    estimate_form(ctx, Some(estimate_detail(ctx, uuid(id)?).await?)).await
+                } else if let Some(id) = other
+                    .strip_prefix("invoice/")
+                    .and_then(|rest| rest.strip_suffix("/edit"))
+                {
+                    invoice_edit_form(ctx, id).await
                 } else if let Some(id) = other.strip_prefix("invoice/") {
                     invoice_page(ctx, id).await
                 } else {
@@ -493,6 +734,14 @@ pub fn act<'a>(
                 .parse::<Uuid>()
                 .map_err(|_| ActionError::Invalid)
         };
+        let optional_id = |wanted: &str| -> Result<Option<Uuid>, ActionError> {
+            let value = field(wanted)?.trim();
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                value.parse().map(Some).map_err(|_| ActionError::Invalid)
+            }
+        };
         let optional = |wanted: &str| -> Result<Option<String>, ActionError> {
             let value = field(wanted)?.trim();
             Ok((!value.is_empty()).then(|| value.to_owned()))
@@ -501,7 +750,7 @@ pub fn act<'a>(
             "customer_save" => run::<CustomerSave>(
                 ctx,
                 CustomerInput {
-                    id: None,
+                    id: optional_id("id")?,
                     name: field("name")?.to_owned(),
                     email: optional("email")?,
                     address: field("address")?.to_owned(),
@@ -515,18 +764,22 @@ pub fn act<'a>(
             "estimate_save" => run::<EstimateSave>(
                 ctx,
                 EstimateInput {
-                    id: None,
+                    id: optional_id("id")?,
                     customer: id("customer")?,
                     currency: field("currency")?.to_owned(),
-                    valid_until: None,
-                    note: String::new(),
-                    lines: vec![LineInput {
-                        description: field("description")?.to_owned(),
-                        quantity_milli: decimal(field("quantity")?, 3)?,
-                        unit_price_minor: decimal(field("unit_price")?, 2)?,
-                        vat_bp: u32::try_from(decimal(field("vat")?, 2)?)
-                            .map_err(|_| ActionError::Invalid)?,
-                    }],
+                    valid_until: optional("valid_until")?,
+                    note: field("note")?.to_owned(),
+                    lines: parse_lines(form)?,
+                },
+            )
+            .await
+            .map(|id| id.to_string()),
+            "invoice_save" => run::<InvoiceSave>(
+                ctx,
+                InvoiceInput {
+                    id: id("invoice")?,
+                    note: field("note")?.to_owned(),
+                    lines: parse_lines(form)?,
                 },
             )
             .await
@@ -588,6 +841,52 @@ pub fn act<'a>(
         }
     })
 }
+
+/// Finance takes no uploads; the hook exists because downloads share the file routes.
+fn upload<'a>(
+    _ctx: &'a Ctx<'a>,
+    _form: &'a [(String, String)],
+    _file: PendingUpload,
+) -> UploadFuture<'a> {
+    Box::pin(async { Err(ActionError::NotFound) })
+}
+
+/// The PDF of an issued invoice, by invoice id. Rendered per request through the same
+/// scoped query as everything else, written to a private temporary file that is unlinked as
+/// soon as it is open, so nothing stays on disk.
+fn download<'a>(ctx: &'a Ctx<'a>, id: &'a str) -> DownloadFuture<'a> {
+    Box::pin(async move {
+        use std::io::Write;
+        let invoice: Uuid = id.parse().map_err(|_| ActionError::NotFound)?;
+        let kit = crate::kit().ok_or(ActionError::Storage)?;
+        let number = list_invoices(ctx, InvoiceFilter::default())
+            .await?
+            .into_iter()
+            .find(|r| r.id == invoice)
+            .and_then(|r| r.number)
+            .ok_or(ActionError::NotFound)?;
+        let pdf = crate::queries::invoice_pdf(ctx, invoice, kit).await?;
+        let path = std::env::temp_dir().join(format!("finance-{}.pdf", Uuid::now_v7()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut out = options.open(&path).map_err(|_| ActionError::Storage)?;
+        out.write_all(&pdf).map_err(|_| ActionError::Storage)?;
+        drop(out);
+        let file = std::fs::File::open(&path).map_err(|_| ActionError::Storage);
+        let _ = std::fs::remove_file(&path);
+        Ok(DownloadFile {
+            name: number,
+            content_type: "application/pdf",
+            size_bytes: pdf.len() as u64,
+            file: file?,
+        })
+    })
+}
+
+/// What the web layer calls for downloads on Finance screens.
+pub const FILE_HOOKS: FileHooks = FileHooks { upload, download };
 
 #[cfg(test)]
 mod tests;
