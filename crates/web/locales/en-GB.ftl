@@ -544,3 +544,37 @@ finance-col-name = Name
 finance-col-email = Email
 finance-col-country = Country
 finance-col-vat = VAT
+
+finance-pdf-invoice = Invoice
+finance-pdf-credit = Credit note
+finance-pdf-number = Number
+finance-pdf-issued = Issue date
+finance-pdf-due = Due date
+finance-pdf-bill-to = Bill to
+finance-pdf-description = Description
+finance-pdf-quantity = Qty
+finance-pdf-unit-price = Unit price
+finance-pdf-vat-rate = VAT
+finance-pdf-net = Net
+finance-pdf-total-net = Net total
+finance-pdf-total-vat = VAT
+finance-pdf-total = Total
+finance-pdf-reverse-charge = Reverse charge: the customer accounts for VAT.
+finance-pdf-notes = Notes
+finance-pdf-continued = continued
+finance-pdf-page = Page { $page } of { $total }
+finance-email-subject = { $kind ->
+    [credit] Credit note { $number } from { $brand }
+   *[invoice] Invoice { $number } from { $brand }
+ }
+finance-email-body =
+    Hello,
+
+    Please find your { $kind ->
+        [credit] credit note
+       *[invoice] invoice
+     } { $number } from { $brand } attached as a PDF.
+    The total is { $total }.
+
+    Thank you,
+    { $brand }

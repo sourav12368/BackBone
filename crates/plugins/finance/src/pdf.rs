@@ -43,6 +43,7 @@ const TOTAL_TOKEN: &str = "\u{1}TOTAL\u{1}";
 pub struct Brand {
     pub name: String,
     pub palette: PrintPalette,
+    pub labels: Labels,
 }
 
 /// Every word printed on the document, so a translation or a rewording is one change.
@@ -69,6 +70,40 @@ pub struct Labels {
     pub page: String,
 }
 
+impl Labels {
+    /// The printed words, from the brand kit's dictionary.
+    pub fn from_kit(kit: &backbone_core::brand::Kit) -> Result<Self, ActionError> {
+        let t = |key: &str| kit.text(key).map_err(|_| ActionError::Storage);
+        Ok(Self {
+            invoice_title: t("finance-pdf-invoice")?,
+            credit_title: t("finance-pdf-credit")?,
+            number: t("finance-pdf-number")?,
+            issued: t("finance-pdf-issued")?,
+            due: t("finance-pdf-due")?,
+            bill_to: t("finance-pdf-bill-to")?,
+            description: t("finance-pdf-description")?,
+            quantity: t("finance-pdf-quantity")?,
+            unit_price: t("finance-pdf-unit-price")?,
+            vat_rate: t("finance-pdf-vat-rate")?,
+            net: t("finance-pdf-net")?,
+            total_net: t("finance-pdf-total-net")?,
+            total_vat: t("finance-pdf-total-vat")?,
+            total_gross: t("finance-pdf-total")?,
+            reverse_charge: t("finance-pdf-reverse-charge")?,
+            notes: t("finance-pdf-notes")?,
+            continued: t("finance-pdf-continued")?,
+            page: kit
+                .text_with(
+                    "finance-pdf-page",
+                    &[("page", "{page}"), ("total", "{total}")],
+                )
+                .map_err(|_| ActionError::Storage)?,
+        })
+    }
+}
+
+/// English fixtures for tests; production words come from [`Labels::from_kit`].
+#[cfg(test)]
 impl Default for Labels {
     fn default() -> Self {
         let s = |t: &str| t.to_owned();
@@ -526,7 +561,7 @@ fn draw_rule(surface: &mut krilla::surface::Surface<'_>, y: f32, thickness: f32,
 
 /// Render an issued invoice or credit note. Refuses documents over the page or byte caps.
 pub fn render_invoice(inv: &InvoiceDoc, brand: &Brand) -> Result<Vec<u8>, ActionError> {
-    render_with(inv, brand, &Labels::default(), MAX_PAGES, MAX_BYTES)
+    render_with(inv, brand, &brand.labels, MAX_PAGES, MAX_BYTES)
 }
 
 pub(crate) fn render_with(
@@ -658,7 +693,7 @@ pub(crate) fn render_with(
 /// decoding the compressed PDF.
 #[cfg(test)]
 pub(crate) fn drawn_text(inv: &InvoiceDoc, brand: &Brand) -> Vec<Vec<String>> {
-    build(inv, brand, &Labels::default(), MAX_PAGES)
+    build(inv, brand, &brand.labels, MAX_PAGES)
         .unwrap()
         .into_iter()
         .map(|ops| {

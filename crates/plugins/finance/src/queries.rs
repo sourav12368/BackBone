@@ -1,6 +1,6 @@
 //! Reads. Every query resolves the caller's scope first and filters in SQL.
 //! Status and balance are worked out here from the invoice and its payments, never stored.
-use crate::pdf::{Brand, DocLine, InvoiceDoc, render_invoice};
+use crate::pdf::{Brand, DocLine, InvoiceDoc, Labels, render_invoice};
 use crate::totals::Currency;
 use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
 use backbone_core::brand::Kit;
@@ -109,7 +109,11 @@ pub(crate) async fn brand_for(
     } else {
         name
     };
-    Ok(Brand { name, palette })
+    Ok(Brand {
+        name,
+        palette,
+        labels: Labels::from_kit(kit)?,
+    })
 }
 
 /// Render in a blocking task so a large document never stalls the async runtime.

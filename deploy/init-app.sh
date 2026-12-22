@@ -251,8 +251,8 @@ BEGIN
     IF to_regclass('public.finance_number_counter') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON finance_number_counter FROM app';
         EXECUTE 'GRANT SELECT (company_id, kind, next_value) ON finance_number_counter TO app';
-        EXECUTE 'GRANT INSERT (company_id, kind) ON finance_number_counter TO app';
-        EXECUTE 'GRANT UPDATE (next_value) ON finance_number_counter TO app';
+        EXECUTE 'REVOKE ALL ON FUNCTION finance_next_number(uuid, text) FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION finance_next_number(uuid, text) TO app';
     END IF;
     IF to_regclass('public.finance_payment') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON finance_payment FROM app';

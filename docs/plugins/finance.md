@@ -54,3 +54,15 @@ A recurring template (`finance_recurring` and `finance_recurring_line`) says wha
 - `screens::screen` gives `/app/finance` (invoices with total, owing and status, filtered by `invoices/<unpaid|overdue|paid|draft>`) and `/app/finance/customers`. They are read-only and use the same scoped queries as the rest. Forms wait for `Block::Form` (PR 364).
 - The app runs `mail::deliver_queued` every 30 seconds when `SMTP_RELAY` and `SMTP_FROM` are set. Without them queued rows wait.
 - `recurring_run` and `overdue_mark` are not scheduled yet: that needs core changes proposed in decision 0045.
+
+## Personal data and retention
+
+Customer names, emails and addresses, the `bill_to` copy on invoices and the addresses in `finance_invoice_email` are personal data when the customer is a person. Issued invoices and credit records must be kept for tax law, so they cannot be erased on request; that is a legal-obligation retention, to be recorded in the retention rules and processing register. Draft estimates, unused customers and sent-email addresses can be erased or anonymised once their purpose ends. The rule is written down here and tracked in an issue; no erasure code exists yet.
+
+## Numbering safety
+
+The app role cannot write `finance_number_counter`. `finance_next_number(company, kind)` (a `SECURITY DEFINER` function, migration 0005) is the only way to take a number and only moves the counter forward by one.
+
+## Wording
+
+Everything printed on the PDF and written in the email comes from the brand kit's dictionary (`finance-pdf-*`, `finance-email-*` in `en-GB.ftl`).

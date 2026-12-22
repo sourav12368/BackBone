@@ -161,21 +161,11 @@ impl Validate for IssueInput {
 /// transaction ends, so two issues at once never get the same number, and a rolled-back
 /// issue never uses one up.
 async fn next_number(tx: &mut Tx<'_>, company: Uuid, kind: &str) -> Result<String, ActionError> {
-    sqlx::query(
-        "INSERT INTO finance_number_counter (company_id, kind) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-    )
-    .bind(company)
-    .bind(kind)
-    .execute(&mut **tx)
-    .await?;
-    let taken: i64 = sqlx::query_scalar(
-        "UPDATE finance_number_counter SET next_value = next_value + 1
-         WHERE company_id=$1 AND kind=$2 RETURNING next_value - 1",
-    )
-    .bind(company)
-    .bind(kind)
-    .fetch_one(&mut **tx)
-    .await?;
+    let taken: i64 = sqlx::query_scalar("SELECT finance_next_number($1,$2)")
+        .bind(company)
+        .bind(kind)
+        .fetch_one(&mut **tx)
+        .await?;
     let prefix = if kind == "credit" { "CN" } else { "INV" };
     Ok(format!("{prefix}-{taken:06}"))
 }
