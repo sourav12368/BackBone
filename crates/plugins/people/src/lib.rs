@@ -3,6 +3,8 @@ use backbone_core::db;
 use sqlx::PgPool;
 
 pub mod actions;
+#[cfg(test)]
+mod app_role_tests;
 pub mod queries;
 #[cfg(test)]
 mod testing;

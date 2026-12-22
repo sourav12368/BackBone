@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*)::int AS \"n!\"\n           FROM generate_series($3::text::date, $4::text::date, interval '1 day') AS d(day)\n           CROSS JOIN (\n               SELECT COALESCE(e.country, c.country) AS country\n               FROM company c LEFT JOIN people_employee e ON e.person_id=$1 AND e.company_id=c.id\n               WHERE c.id=$2) home\n           WHERE extract(isodow FROM d.day) < 6\n             AND NOT EXISTS (SELECT 1 FROM people_holiday h\n                             WHERE h.company_id=$2 AND h.country=home.country AND h.on_date=d.day::date)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f7c5b378ab3237bec09276775d8e9b94a766848f78a44d2d20dde1ad0e7f9988"
+}

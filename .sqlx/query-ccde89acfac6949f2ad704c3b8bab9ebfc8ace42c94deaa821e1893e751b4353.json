@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE people_employee SET id_number_enc=COALESCE($2, id_number_enc),\n             national_insurance_enc=COALESCE($3, national_insurance_enc), updated_at=now()\n             WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ccde89acfac6949f2ad704c3b8bab9ebfc8ace42c94deaa821e1893e751b4353"
+}

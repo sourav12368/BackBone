@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.id, e.person_id, p.name, e.job_title, e.manager_id,\n                  COALESCE(e.country, c.country)::text AS \"country!\",\n                  e.start_date::text AS \"start_date!\", e.end_date::text AS end_date\n           FROM people_employee e\n           JOIN person me ON me.id = $1\n           JOIN company c ON c.id = me.company_id AND c.id = e.company_id\n           JOIN person p ON p.id = e.person_id\n           WHERE ($3::uuid IS NULL OR e.person_id = $3)\n             AND ($2 = 'all' OR e.person_id = $1\n               OR ($2 = 'team' AND EXISTS (\n                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)\n                    WHERE a.person_id = $1 AND b.person_id = e.person_id)))\n           ORDER BY p.name, e.id\n           LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_employee",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "person_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_employee",
+            "name": "person_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "job_title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people_employee",
+            "name": "job_title"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "manager_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_employee",
+            "name": "manager_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "country!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "start_date!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "end_date",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7e5813b402d47c5a50c08cb549ed543cd58490961cc72bd4136b3eae5e211d94"
+}

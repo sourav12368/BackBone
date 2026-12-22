@@ -288,6 +288,65 @@ verify_projects_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_time_log; DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
 }
 
+verify_people_grants() {
+    local emp="00000000-0000-4000-8000-000000000061" att="00000000-0000-4000-8000-000000000062"
+    local lt="00000000-0000-4000-8000-000000000063" hol="00000000-0000-4000-8000-000000000064"
+    local bal="00000000-0000-4000-8000-000000000065" req="00000000-0000-4000-8000-000000000066"
+    local link="00000000-0000-4000-8000-000000000067" doc="00000000-0000-4000-8000-000000000068"
+    local file="00000000-0000-4000-8000-000000000069"
+    run_app_sql "INSERT INTO people_employee (id, created_by, company_id, person_id, job_title, start_date)
+                 VALUES ('$emp', '$person_id', '$company_id', '$person_id', 'Clerk', '2027-01-04');" >/dev/null
+    run_app_sql "UPDATE people_employee SET job_title = 'Senior clerk', id_number_enc = decode('00', 'hex'), updated_at = now() WHERE id = '$emp';" >/dev/null
+    test "$(run_app_sql "SELECT job_title FROM people_employee WHERE id = '$emp' FOR UPDATE;")" = "Senior clerk"
+    expect_app_denied "employee DELETE" "DELETE FROM people_employee WHERE id = '$emp';"
+    expect_app_denied "employee TRUNCATE" "TRUNCATE people_employee;"
+    expect_app_denied "employee UPDATE person" "UPDATE people_employee SET person_id = person_id WHERE id = '$emp';"
+    expect_app_denied "employee UPDATE company" "UPDATE people_employee SET company_id = company_id WHERE id = '$emp';"
+    expect_app_denied "employee INSERT identity" \
+        "INSERT INTO people_employee (id, created_by, company_id, person_id, job_title, start_date, id_number_enc) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'x', '2027-01-04', decode('00', 'hex'));"
+    run_app_sql "INSERT INTO people_attendance (id, created_by, company_id, person_id, work_date, checked_in_at)
+                 VALUES ('$att', '$person_id', '$company_id', '$person_id', '2027-01-04', now());" >/dev/null
+    run_app_sql "UPDATE people_attendance SET checked_out_at = now() WHERE id = '$att';" >/dev/null
+    expect_app_denied "attendance UPDATE check-in" "UPDATE people_attendance SET checked_in_at = now() WHERE id = '$att';"
+    expect_app_denied "attendance DELETE" "DELETE FROM people_attendance WHERE id = '$att';"
+    expect_app_denied "attendance TRUNCATE" "TRUNCATE people_attendance;"
+    run_app_sql "INSERT INTO people_leave_type (id, created_by, company_id, name, paid, default_days)
+                 VALUES ('$lt', '$person_id', '$company_id', 'Annual', true, 25);" >/dev/null
+    run_app_sql "UPDATE people_leave_type SET name = 'Annual leave', default_days = 20, updated_at = now() WHERE id = '$lt';" >/dev/null
+    expect_app_denied "leave type DELETE" "DELETE FROM people_leave_type WHERE id = '$lt';"
+    expect_app_denied "leave type UPDATE company" "UPDATE people_leave_type SET company_id = company_id WHERE id = '$lt';"
+    run_app_sql "INSERT INTO people_holiday (id, created_by, company_id, country, on_date, name)
+                 VALUES ('$hol', '$person_id', '$company_id', 'GB', '2027-01-06', 'Midweek Day');" >/dev/null
+    expect_app_denied "holiday UPDATE" "UPDATE people_holiday SET name = 'x' WHERE id = '$hol';"
+    expect_app_denied "holiday TRUNCATE" "TRUNCATE people_holiday;"
+    run_app_sql "INSERT INTO people_leave_balance (id, created_by, company_id, person_id, leave_type_id, year, allowance_days)
+                 VALUES ('$bal', '$person_id', '$company_id', '$person_id', '$lt', 2027, 10);" >/dev/null
+    run_app_sql "UPDATE people_leave_balance SET allowance_days = 12, updated_at = now() WHERE id = '$bal';" >/dev/null
+    expect_app_denied "balance DELETE" "DELETE FROM people_leave_balance WHERE id = '$bal';"
+    expect_app_denied "balance UPDATE person" "UPDATE people_leave_balance SET person_id = person_id WHERE id = '$bal';"
+    run_app_sql "INSERT INTO people_leave_request (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days)
+                 VALUES ('$req', '$person_id', '$company_id', '$person_id', '$lt', '2027-01-04', '2027-01-08', 4);" >/dev/null
+    expect_app_denied "request INSERT status" \
+        "INSERT INTO people_leave_request (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days, status) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', '$lt', '2027-02-01', '2027-02-01', 1, 'approved');"
+    run_app_sql "UPDATE people_leave_request SET status = 'approved', decided_by = '$person_id', decided_at = now(), updated_at = now() WHERE id = '$req';" >/dev/null
+    expect_app_denied "request UPDATE days" "UPDATE people_leave_request SET days = 1 WHERE id = '$req';"
+    expect_app_denied "request DELETE" "DELETE FROM people_leave_request WHERE id = '$req';"
+    run_app_sql "INSERT INTO people_approval_link (id, created_by, company_id, request_id, approver_id, token_hash, expires_at)
+                 VALUES ('$link', '$person_id', '$company_id', '$req', '$person_id', decode(repeat('ab', 32), 'hex'), now() + interval '1 day');" >/dev/null
+    test "$(run_app_sql "WITH spent AS (UPDATE people_approval_link SET used_at = now(), used_by = '$person_id' WHERE token_hash = decode(repeat('ab', 32), 'hex') AND used_at IS NULL AND expires_at > now() RETURNING request_id) SELECT request_id FROM spent;")" = "$req"
+    expect_app_denied "link UPDATE token" "UPDATE people_approval_link SET token_hash = token_hash WHERE id = '$link';"
+    expect_app_denied "link UPDATE expiry" "UPDATE people_approval_link SET expires_at = now() + interval '9 days' WHERE id = '$link';"
+    expect_app_denied "link DELETE" "DELETE FROM people_approval_link WHERE id = '$link';"
+    run_app_sql "INSERT INTO file_object (id, created_by, company_id, size_bytes)
+                 VALUES ('$file', '$person_id', '$company_id', 10);" >/dev/null
+    run_app_sql "INSERT INTO people_document (id, created_by, company_id, person_id, file_id, kind, name)
+                 VALUES ('$doc', '$person_id', '$company_id', '$person_id', '$file', 'contract', 'contract.pdf');" >/dev/null
+    run_app_sql "UPDATE people_document SET unlinked_at = now(), unlinked_by = '$person_id' WHERE id = '$doc';" >/dev/null
+    expect_app_denied "document UPDATE name" "UPDATE people_document SET name = 'x' WHERE id = '$doc';"
+    expect_app_denied "document DELETE" "DELETE FROM people_document WHERE id = '$doc';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM people_document; DELETE FROM file_object WHERE id = '$file'; DELETE FROM people_approval_link; DELETE FROM people_leave_request; DELETE FROM people_leave_balance; DELETE FROM people_holiday; DELETE FROM people_leave_type; DELETE FROM people_attendance; DELETE FROM people_employee;" >/dev/null
+}
+
 verify_duty_grants() {
     local person_id_app=$person_id duty_id="00000000-0000-4000-8000-000000000021"
     run_app_sql "INSERT INTO my_work_duty (id, created_by, assignee_id, title, cadence, starts_on)
@@ -415,6 +474,10 @@ verify_file_grants
 apply_plugin_migrations projects
 run_init_app
 verify_projects_grants
+# The people migrations arrive with a later run too.
+apply_plugin_migrations people
+run_init_app
+verify_people_grants
 # The my_work migrations arrive step by step (0001 duties then 0002 projection upgrade).
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0001_duties.sql >/dev/null
 run_init_app
@@ -433,6 +496,7 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
+GRANT ALL ON people_employee, people_attendance, people_leave_type, people_holiday, people_leave_balance, people_leave_request, people_approval_link, people_document TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -444,5 +508,6 @@ verify_duty_grants
 verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
+verify_people_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object and projects grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects and people grants on fresh install and upgrade."
