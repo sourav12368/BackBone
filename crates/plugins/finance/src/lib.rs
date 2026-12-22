@@ -1,6 +1,4 @@
 //! The `finance` plugin. Its manifest is `plugin.toml`; its tables live in `migrations/finance`.
-pub mod totals;
-
 use backbone_core::db;
 use sqlx::PgPool;
 
