@@ -226,8 +226,13 @@ dependencies = [
  "backbone-plugin-projects",
  "backbone-web",
  "backbone-worker",
+ "hex",
+ "hmac 0.12.1",
+ "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "tower",
  "uuid",
 ]
 
@@ -250,7 +255,9 @@ dependencies = [
  "chacha20poly1305",
  "flate2",
  "fluent-bundle",
+ "getrandom 0.4.4",
  "hex",
+ "hmac 0.12.1",
  "krilla",
  "png",
  "rustix",
@@ -297,8 +304,14 @@ name = "backbone-plugin-leads"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "hex",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

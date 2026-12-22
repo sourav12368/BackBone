@@ -10,6 +10,8 @@ use backbone_plugin_projects::queries::{TaskFilter, list_tasks};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+const LEAD_WINDOW_DAYS: i32 = 7;
+
 const GROUPS: [&str; 4] = [
     "my-work-overdue",
     "my-work-today",
@@ -97,8 +99,89 @@ fn blocks(
     out
 }
 
-async fn personal(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
-    let page = personal_task_groups(ctx, PersonalTaskQuery::default()).await?;
+/// Lead follow-ups due in the next week that the caller owns. The section is left out for
+/// someone who cannot see Leads or when Leads is switched off; any other failure is real.
+async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
+    let rows = match backbone_plugin_leads::followups::due(ctx, LEAD_WINDOW_DAYS).await {
+        Ok(rows) => rows,
+        Err(ActionError::Denied | ActionError::PluginDisabled) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(vec![
+        Block::Heading("my-work-leads"),
+        Block::Table {
+            head: vec!["my-work-col-lead", "my-work-col-due"],
+            rows: rows
+                .into_iter()
+                .map(|r| vec![Cell::Text(r.name), Cell::Text(r.due_on)])
+                .collect(),
+            empty: "my-work-empty",
+        },
+    ])
+}
+
+/// Candidate pages are walked from the start because the cursors are opaque: page `n` costs
+/// `n + 1` bounded queries, so `n` is capped.
+const MAX_PAGE: usize = 50;
+
+/// Which page of the candidate list a path asks for: `` is the first, `page/<n>` the later ones
+/// (`n` from 1). Anything else, such as `page/0`, `page/01` or a huge number, is invalid so a
+/// mistyped address never silently shows page one.
+fn page_number(rest: &str) -> Result<usize, ActionError> {
+    if rest.is_empty() {
+        return Ok(0);
+    }
+    let digits = rest.strip_prefix("page/").ok_or(ActionError::NotFound)?;
+    let number: usize = digits.parse().map_err(|_| ActionError::Invalid)?;
+    if number == 0 || number > MAX_PAGE || number.to_string() != digits {
+        return Err(ActionError::Invalid);
+    }
+    Ok(number)
+}
+
+/// The links under the groups: the previous page, if there is one, and the next, if there is
+/// more. `base` is the screen's own path (`` or `team`).
+fn pager(base: &str, page: usize, more: bool) -> Vec<Block> {
+    let at = |n: usize| match (base.is_empty(), n) {
+        (true, 0) => String::new(),
+        (false, 0) => base.to_owned(),
+        (true, n) => format!("page/{n}"),
+        (false, n) => format!("{base}/page/{n}"),
+    };
+    let mut out = Vec::new();
+    if page > 0 {
+        out.push(Block::Link {
+            label: "my-work-previous",
+            to: at(page - 1),
+        });
+    }
+    if more {
+        out.push(Block::Link {
+            label: "my-work-next",
+            to: at(page + 1),
+        });
+    }
+    out
+}
+
+pub async fn personal(
+    ctx: &Ctx<'_>,
+    page_index: usize,
+    limit: Option<usize>,
+) -> Result<Screen, ActionError> {
+    let mut query = PersonalTaskQuery {
+        limit,
+        ..PersonalTaskQuery::default()
+    };
+    let mut page = personal_task_groups(ctx, query).await?;
+    for _ in 0..page_index {
+        // Asking past the last page is a miss, not an empty page.
+        let Some(after) = page.next_after else {
+            return Err(ActionError::NotFound);
+        };
+        query.after = Some(after);
+        page = personal_task_groups(ctx, query).await?;
+    }
     let g = &page.groups;
     let all: Vec<&TaskReference> = [&g.overdue, &g.today, &g.this_week, &g.this_month]
         .into_iter()
@@ -121,14 +204,31 @@ async fn personal(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         &titles,
         None,
     ));
+    out.extend(pager("", page_index, page.next_after.is_some()));
+    out.extend(lead_follow_ups(ctx).await?);
     Ok(Screen {
         title: "my-work-title",
         blocks: out,
     })
 }
 
-async fn team(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
-    let page = team_task_groups(ctx, TeamTaskQuery::default()).await?;
+pub async fn team(
+    ctx: &Ctx<'_>,
+    page_index: usize,
+    limit: Option<usize>,
+) -> Result<Screen, ActionError> {
+    let mut query = TeamTaskQuery {
+        limit,
+        ..TeamTaskQuery::default()
+    };
+    let mut page = team_task_groups(ctx, query).await?;
+    for _ in 0..page_index {
+        let Some(after) = page.next_after else {
+            return Err(ActionError::NotFound);
+        };
+        query.after = Some(after);
+        page = team_task_groups(ctx, query).await?;
+    }
     let g = &page.groups;
     let all: Vec<&TaskReference> = [&g.overdue, &g.today, &g.this_week, &g.this_month]
         .into_iter()
@@ -148,19 +248,22 @@ async fn team(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         &titles,
         Some(&names),
     ));
+    out.extend(pager("team", page_index, page.next_after.is_some()));
     Ok(Screen {
         title: "my-work-team-title",
         blocks: out,
     })
 }
 
-/// `/app/my_work` and `/app/my_work/team`.
+/// `/app/my_work`, `/app/my_work/page/<n>`, `/app/my_work/team` and `/app/my_work/team/page/<n>`.
 pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
     Box::pin(async move {
-        match path {
-            "" => personal(ctx).await,
-            "team" => team(ctx).await,
-            _ => Err(ActionError::NotFound),
+        if path == "team" {
+            return team(ctx, 0, None).await;
         }
+        if let Some(rest) = path.strip_prefix("team/") {
+            return team(ctx, page_number(rest)?, None).await;
+        }
+        personal(ctx, page_number(path)?, None).await
     })
 }
