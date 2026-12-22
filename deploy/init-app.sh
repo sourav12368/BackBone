@@ -209,6 +209,26 @@ BEGIN
 END
 $$;
 
+-- Leads pipelines and stages: granted once the tables exist. The app never deletes a
+-- pipeline; stages that are no longer listed are deleted, so DELETE is granted there.
+DO $$
+BEGIN
+    IF to_regclass('public.leads_pipeline') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_pipeline FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, created_at, updated_at) ON leads_pipeline TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name) ON leads_pipeline TO app';
+        EXECUTE 'GRANT UPDATE (name, updated_at) ON leads_pipeline TO app';
+    END IF;
+    IF to_regclass('public.leads_stage') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_stage FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, pipeline_id, name, position, kind, created_at, updated_at) ON leads_stage TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, pipeline_id, name, position, kind) ON leads_stage TO app';
+        EXECUTE 'GRANT UPDATE (name, position, kind, updated_at) ON leads_stage TO app';
+        EXECUTE 'GRANT DELETE ON leads_stage TO app';
+    END IF;
+END
+$$;
+
 -- My Work duties and task projection: tables exist only once the my_work migrations
 -- have run, so grant on first sight and on every later run. Rows are never deleted
 -- by the app, and the server sets created_at/updated_at defaults, so neither is granted.

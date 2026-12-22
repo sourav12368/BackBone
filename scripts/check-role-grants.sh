@@ -217,6 +217,22 @@ verify_role_deny_grants() {
     test "$privs" = "t|f|f|t|t|t|t|f|f|t|t|t|f|f|f"
 }
 
+verify_leads_grants() {
+    local pipeline_id="00000000-0000-4000-8000-000000000041" stage_id="00000000-0000-4000-8000-000000000042"
+    run_app_sql "INSERT INTO leads_pipeline (id, created_by, company_id, name)
+                 VALUES ('$pipeline_id', '$person_id', '$company_id', 'Weddings');" >/dev/null
+    run_app_sql "INSERT INTO leads_stage (id, created_by, pipeline_id, name, position, kind)
+                 VALUES ('$stage_id', '$person_id', '$pipeline_id', 'New', 1, 'open');" >/dev/null
+    run_app_sql "UPDATE leads_stage SET name = 'Enquiry', position = 1, updated_at = now() WHERE id = '$stage_id';" >/dev/null
+    run_app_sql "UPDATE leads_pipeline SET name = 'Weddings 2027', updated_at = now() WHERE id = '$pipeline_id';" >/dev/null
+    expect_app_denied "pipeline DELETE" "DELETE FROM leads_pipeline WHERE id = '$pipeline_id';"
+    expect_app_denied "pipeline TRUNCATE" "TRUNCATE leads_pipeline;"
+    expect_app_denied "pipeline UPDATE company" "UPDATE leads_pipeline SET company_id = company_id WHERE id = '$pipeline_id';"
+    expect_app_denied "stage UPDATE pipeline" "UPDATE leads_stage SET pipeline_id = pipeline_id WHERE id = '$stage_id';"
+    expect_app_denied "stage TRUNCATE" "TRUNCATE leads_stage;"
+    run_app_sql "DELETE FROM leads_stage WHERE id = '$stage_id';" >/dev/null
+}
+
 verify_projects_grants() {
     local project_id="00000000-0000-4000-8000-000000000031" member_id="00000000-0000-4000-8000-000000000032"
     run_app_sql "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on)
@@ -402,6 +418,9 @@ verify_file_grants
 apply_plugin_migrations projects
 run_init_app
 verify_projects_grants
+apply_plugin_migrations leads
+run_init_app
+verify_leads_grants
 # The my_work migrations arrive step by step (0001 duties then 0002 projection upgrade).
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0001_duties.sql >/dev/null
 run_init_app
@@ -420,6 +439,7 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
+GRANT ALL ON leads_pipeline, leads_stage TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -431,5 +451,6 @@ verify_duty_grants
 verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
+verify_leads_grants
 
 echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object and projects grants on fresh install and upgrade."

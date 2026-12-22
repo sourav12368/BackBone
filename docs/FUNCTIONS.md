@@ -110,6 +110,7 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 ## leads
 
 | Action | Capability | Does | Events |
+| `leads.pipeline_save` | `leads.edit` | Create or edit a pipeline and replace its stages in order. Company-wide scope only. The first stage is open, and there is at least one won and one lost stage. Names are unique per company. A stage that still holds leads cannot be removed | `pipeline.created`, `pipeline.updated` |
 | --- | --- | --- | --- |
 | `leads.ingest_meta` | system (webhook, signature verified) | Fetch lead from Meta by id, dedupe, assign | `lead.created` |
 | `leads.ingest_form` | system (signed source token) | Web form or CSV import, dedupe, assign | `lead.created` |
