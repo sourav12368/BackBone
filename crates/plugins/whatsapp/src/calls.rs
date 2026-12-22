@@ -2,7 +2,7 @@
 //! transaction and queues one template message to the person's own number, and only if that
 //! number opted in.
 use crate::send::queue;
-use backbone_core::actions::{Access, ActionError, ActionEvent, Tx};
+use backbone_core::actions::{Access, ActionError, ActionEvent, Tx, system::ACTOR as SYSTEM_ACTOR};
 use backbone_core::calls::{self, CallFuture, CallOutput};
 use backbone_core::marketing::{self, Channel};
 use serde::Deserialize;
@@ -21,6 +21,9 @@ pub fn register() -> Result<(), ActionError> {
 struct Input {
     person: Uuid,
     text: String,
+    /// The company the digest belongs to, read by Reports from its own row. Needed when the
+    /// call runs as the system, which belongs to no company; a person's call must match theirs.
+    company: Uuid,
 }
 
 fn digest_send<'a, 'b>(access: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> CallFuture<'a> {
@@ -29,7 +32,12 @@ fn digest_send<'a, 'b>(access: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> 
         if input.person.is_nil() {
             return Err(ActionError::Invalid);
         }
-        let company = access.company_id(tx).await?;
+        let company = match access.company_id(tx).await {
+            Ok(own) if own == input.company => own,
+            Ok(_) => return Err(ActionError::Denied),
+            Err(_) if access.actor == SYSTEM_ACTOR => input.company,
+            Err(error) => return Err(error),
+        };
         let contact = sqlx::query!(
             "SELECT id, phone_hash FROM whatsapp_contact WHERE company_id=$1 AND person_id=$2
              ORDER BY created_at LIMIT 1 FOR SHARE",

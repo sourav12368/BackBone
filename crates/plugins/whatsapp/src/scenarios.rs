@@ -402,7 +402,7 @@ async fn a_digest_goes_only_to_an_opted_in_staff_number(pool: PgPool) {
             let mut tx = pool.begin().await.unwrap();
             let access = backbone_core::actions::authorize_read(&ctx(&pool, &ADMIN_HASH), "whatsapp", "whatsapp.view", &mut tx).await.unwrap();
             let out = calls::invoke("reports", "whatsapp.digest_send", &access, &mut tx,
-                json!({"person": person, "text": "Tasks created: 3\nLeads created: 1"})).await;
+                json!({"person": person, "company": COMPANY, "text": "Tasks created: 3\nLeads created: 1"})).await;
             tx.commit().await.unwrap();
             out.map(|o| o.value)
         }
