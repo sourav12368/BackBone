@@ -661,3 +661,32 @@ finance-email-body =
 
     Thank you,
     { $brand }
+
+finance-estimates-title = Estimates
+finance-estimates-empty = No estimates yet.
+finance-estimate-new = New estimate
+finance-estimate-intro = One line for now; more lines can be added when the estimate is edited.
+finance-estimate-convert = Turn into an invoice
+finance-status-converted = Invoiced
+finance-col-valid = Valid until
+finance-customer-new = New customer
+finance-save = Save
+finance-field-address = Address
+finance-field-vat-number = VAT number
+finance-field-customer = Customer
+finance-field-currency = Currency
+finance-field-paid-on = Paid on
+finance-field-amount = Amount
+finance-field-method = How it was paid
+finance-field-reference = Reference
+finance-help-country = Two capital letters, such as GB or IE.
+finance-help-reverse-charge = Tick if this customer accounts for the VAT themselves.
+finance-help-quantity = For example 1 or 2.5.
+finance-help-amount = For example 12.50.
+finance-help-vat = The rate in percent, for example 20.
+finance-invoice-issue = Issue this invoice
+finance-invoice-send = Email this invoice
+finance-invoice-credit = Credit this invoice
+finance-payment-record = Record a payment
+finance-overdue-check = Check for overdue invoices
+finance-recurring-run = Make the invoices that are due
