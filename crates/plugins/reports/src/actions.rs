@@ -391,6 +391,7 @@ struct Queued {
     period_start: String,
     period_end: String,
     counts: serde_json::Value,
+    body: String,
 }
 
 async fn queued_whatsapp(
@@ -400,7 +401,7 @@ async fn queued_whatsapp(
 ) -> Result<Queued, ActionError> {
     let row = sqlx::query!(
         r#"SELECT s.person_id, s.frequency, d.period_start::text AS "period_start!",
-                  d.period_end::text AS "period_end!", d.counts::text AS "counts!"
+                  d.period_end::text AS "period_end!", d.counts::text AS "counts!", d.body
            FROM reports_digest d JOIN reports_digest_schedule s ON s.id = d.schedule_id
            WHERE d.id=$1 AND s.company_id=$2 AND s.channel='whatsapp' AND d.status='queued'
            FOR UPDATE OF d"#,
@@ -416,6 +417,7 @@ async fn queued_whatsapp(
         period_start: row.period_start,
         period_end: row.period_end,
         counts: serde_json::from_str(&row.counts).map_err(|_| ActionError::Storage)?,
+        body: row.body,
     })
 }
 
@@ -472,6 +474,7 @@ impl Action for DigestWhatsappSend {
                 "period_start": queued.period_start,
                 "period_end": queued.period_end,
                 "counts": queued.counts,
+                "text": queued.body,
             }),
         )
         .await?;
