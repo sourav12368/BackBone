@@ -169,6 +169,8 @@ pub(crate) fn build(
         .route("/admin/gdpr", get(screens::gdpr_tools))
         .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
+        // A form without a `back` page is sent here, so it has to open the plugin home too.
+        .route("/app/{id}/", get(screens::plugin_home))
         .route("/app/{id}/do/{action}", post(screens::plugin_do))
         .route("/app/{id}/download/{item}", get(screens::plugin_download))
         .route("/app/{id}/{*page}", get(screens::plugin_page))
