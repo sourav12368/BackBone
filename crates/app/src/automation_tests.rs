@@ -1,0 +1,224 @@
+//! Automation and Projects working together through the real call (decisions 0041 and 0042),
+//! and the automation screens and forms: the one place both plugins are linked.
+use crate::plugins::{migrate_all, register_calls};
+use backbone::automation::{act, screen};
+use backbone_core::actions::deliveries::{self, ClaimInput, FanOutInput};
+use backbone_core::actions::{ActionError, Ctx, run_consumer};
+use backbone_core::screens::Block;
+use backbone_plugin_automation::actions::consume::{ConsumeInput, RunForEvent};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+static OWNER_HASH: [u8; 32] = [0x11; 32];
+const OWNER: &str = "00000000-0000-0000-0000-000000000011";
+const PROJECT: &str = "00000000-0000-0000-0000-0000000000c1";
+
+async fn setup(pool: &PgPool) {
+    migrate_all(pool).await.unwrap();
+    register_calls().unwrap();
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+        VALUES ('00000000-0000-0000-0000-0000000000a1','00000000-0000-0000-0000-000000000011','One','UTC','GBP',1,'GB');
+        INSERT INTO person (id,company_id,created_by,name,email,status)
+        VALUES ('00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-0000000000a1','00000000-0000-0000-0000-000000000011','Owner','o@example.invalid','active');
+        INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+        SELECT gen_random_uuid(),id,id,decode(repeat(right(id::text,2),32),'hex'),now()+interval '1 hour' FROM person;
+        INSERT INTO plugin_state (id,created_by,plugin,enabled) VALUES
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','automation',true),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','my_work',true),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','projects',true);
+        INSERT INTO person_grant (id,created_by,person_id,capability,scope) VALUES
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','automation.view','all'),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','automation.edit','all'),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','projects.edit','all');
+        INSERT INTO projects_project (id,created_by,company_id,owner_id,name)
+        VALUES ('00000000-0000-0000-0000-0000000000c1','00000000-0000-0000-0000-000000000011',
+                '00000000-0000-0000-0000-0000000000a1','00000000-0000-0000-0000-000000000011','Home');
+        INSERT INTO projects_member (id,created_by,project_id,person_id)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-0000000000c1','00000000-0000-0000-0000-000000000011');
+        "#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn ctx(pool: &PgPool) -> Ctx<'_> {
+    Ctx {
+        pool,
+        session_hash: &OWNER_HASH,
+    }
+}
+
+fn form(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+async fn overdue_event(pool: &PgPool) {
+    sqlx::query("INSERT INTO event (id, created_by, company_id, kind, subject) VALUES ($1,$2::uuid,'00000000-0000-0000-0000-0000000000a1','task.overdue',$3)")
+        .bind(Uuid::now_v7())
+        .bind(OWNER)
+        .bind(Uuid::now_v7())
+        .execute(pool)
+        .await
+        .unwrap();
+    let company = "00000000-0000-0000-0000-0000000000a1".parse().unwrap();
+    deliveries::fan_out(
+        pool,
+        FanOutInput {
+            company_id: company,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    let claimed = deliveries::claim(
+        pool,
+        ClaimInput {
+            company_id: company,
+            subscribers: Some(vec!["automation".into()]),
+            limit: Some(10),
+            lease_ttl_ms: Some(60_000),
+        },
+    )
+    .await
+    .unwrap();
+    for d in claimed {
+        run_consumer::<RunForEvent>(pool, &d.lease(), ConsumeInput)
+            .await
+            .unwrap();
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_rule_added_from_a_form_creates_a_real_task_and_shows_in_the_history(pool: PgPool) {
+    setup(&pool).await;
+    let c = ctx(&pool);
+    // The form page offers the starting rules and the person's projects.
+    let page = screen(&c, "new").await.unwrap();
+    assert!(page.blocks.iter().any(|b| matches!(
+        b,
+        Block::Form {
+            action: "rule_from_template",
+            ..
+        }
+    )));
+    // Unknown fields and a missing project are refused without writing.
+    assert_eq!(
+        act(
+            &c,
+            "rule_from_template",
+            &form(&[
+                ("template", "chase_overdue_task"),
+                ("name", "x"),
+                ("project", PROJECT),
+                ("extra", "1")
+            ])
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        act(
+            &c,
+            "rule_from_template",
+            &form(&[
+                ("template", "chase_overdue_task"),
+                ("name", "x"),
+                ("project", "")
+            ])
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    let id = act(
+        &c,
+        "rule_from_template",
+        &form(&[
+            ("template", "chase_overdue_task"),
+            ("name", "Chase late work"),
+            ("project", PROJECT),
+            ("enabled", "on"),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert!(id.parse::<Uuid>().is_ok());
+    overdue_event(&pool).await;
+    // The real Projects call made one task for the person who saved the rule.
+    let tasks: Vec<(String, String)> =
+        sqlx::query_as("SELECT title, assignee_id::text FROM projects_task")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        tasks,
+        [("Chase an overdue task".to_string(), OWNER.to_string())]
+    );
+    let history = screen(&c, "history").await.unwrap();
+    assert!(matches!(&history.blocks[1], Block::Table { rows, .. } if rows.len() == 1));
+    // Switching it off from its page stops it for the next event.
+    act(&c, "rule_switch", &form(&[("id", &id)])).await.unwrap();
+    overdue_event(&pool).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM projects_task")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_rule_whose_project_the_owner_left_goes_to_the_dead_letter_page(pool: PgPool) {
+    setup(&pool).await;
+    let c = ctx(&pool);
+    act(
+        &c,
+        "rule_from_template",
+        &form(&[
+            ("template", "chase_overdue_task"),
+            ("name", "Chase"),
+            ("project", PROJECT),
+            ("enabled", "on"),
+        ]),
+    )
+    .await
+    .unwrap();
+    // The owner stops working on the project, so the real call refuses.
+    sqlx::query("DELETE FROM projects_member")
+        .execute(&pool)
+        .await
+        .unwrap();
+    overdue_event(&pool).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM projects_task")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let dead = screen(&c, "dead").await.unwrap();
+    let Block::Table { rows, .. } = &dead.blocks[2] else {
+        panic!("table")
+    };
+    assert_eq!(rows.len(), 1);
+    let id: String = sqlx::query_scalar("SELECT id::text FROM automation_dead_letter")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(screen(&c, &format!("dead/{id}")).await.is_ok());
+    act(&c, "dead_dismiss", &form(&[("id", &id)]))
+        .await
+        .unwrap();
+    let dead = screen(&c, "dead").await.unwrap();
+    assert!(matches!(&dead.blocks[2], Block::Table { rows, .. } if rows.is_empty()));
+    assert_eq!(
+        screen(&c, "nonsense").await.err(),
+        Some(ActionError::NotFound)
+    );
+}

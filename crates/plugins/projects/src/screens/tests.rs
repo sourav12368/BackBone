@@ -48,6 +48,10 @@ async fn the_home_screen_lists_the_callers_tasks_and_marks_the_overdue_one(pool:
     fixture(&pool, "own").await;
     view_grant(&pool, OWNER).await;
     one_task(&pool, "2020-01-01").await;
+    let task: uuid::Uuid = sqlx::query_scalar("SELECT id FROM projects_task")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let screen = screen(&ctx(&pool, &OWNER_HASH), "").await.unwrap();
     assert_eq!(screen.title, "projects-tasks-title");
     let Some(Block::Table { rows, .. }) = screen.blocks.last() else {
@@ -56,7 +60,10 @@ async fn the_home_screen_lists_the_callers_tasks_and_marks_the_overdue_one(pool:
     assert_eq!(
         rows,
         &vec![vec![
-            Cell::Text("Book the venue".into()),
+            Cell::Link {
+                text: "Book the venue".into(),
+                to: format!("task/{task}"),
+            },
             Cell::Text("2020-01-01".into()),
             Cell::Label("projects-status-todo"),
             Cell::Label("projects-overdue"),
@@ -323,4 +330,73 @@ async fn a_refused_move_changes_nothing(pool: PgPool) {
         status_events_audit(&pool, task).await,
         ("todo".into(), 0, 0)
     );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_task_page_lists_only_readable_files_and_refuses_non_members(pool: PgPool) {
+    fixture(&pool, "own").await;
+    view_grant(&pool, OWNER).await;
+    one_task(&pool, "2027-01-15").await;
+    let task: uuid::Uuid = sqlx::query_scalar("SELECT id FROM projects_task")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let owner = ctx(&pool, &OWNER_HASH);
+    // One reserved (not readable) and one ready attachment.
+    for (state, name) in [("reserved", "draft.pdf"), ("ready", "plan.pdf")] {
+        let file = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO file_object (id, created_by, company_id, size_bytes, state, detected_type, storage_key, ready_at)
+             SELECT $1, $2, company_id, 2048, $3,
+                    CASE WHEN $3='ready' THEN 'pdf' END, CASE WHEN $3='ready' THEN repeat('a',64) END,
+                    CASE WHEN $3='ready' THEN now() END
+             FROM person WHERE id=$2",
+        )
+        .bind(file)
+        .bind(OWNER)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO projects_attachment (id, created_by, task_id, file_id, name)
+             VALUES (gen_random_uuid(), $1, $2, $3, $4)",
+        )
+        .bind(OWNER)
+        .bind(task)
+        .bind(file)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let screen = super::screen(&owner, &format!("task/{task}"))
+        .await
+        .unwrap();
+    let files = screen
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Files { items, .. } => Some(items.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0].name.as_str(), files[0].size.as_str()),
+        ("plan.pdf", "2 KB")
+    );
+    assert!(files[0].to.starts_with("download/"));
+    assert!(matches!(
+        super::screen(&owner, "task/not-an-id").await,
+        Err(ActionError::Invalid)
+    ));
+    assert!(matches!(
+        super::screen(&owner, &format!("task/{}", uuid::Uuid::nil())).await,
+        Err(ActionError::Invalid)
+    ));
+    assert!(matches!(
+        super::screen(&owner, &format!("task/{}", uuid::Uuid::from_u128(9))).await,
+        Err(ActionError::NotFound)
+    ));
 }

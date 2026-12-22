@@ -30,8 +30,8 @@ pub struct RuleLine {
 /// One step of a run, as label keys the screen turns into words.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct StepLine {
-    pub action_label: String,
-    pub outcome_label: String,
+    pub action_label: &'static str,
+    pub outcome_label: &'static str,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub struct RunLine {
     pub when: String,
     pub status_label: &'static str,
     pub steps: Vec<StepLine>,
-    pub error_label: Option<String>,
+    pub error_label: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -51,15 +51,28 @@ pub struct DeadLetterLine {
     pub rule_id: Uuid,
     pub rule_name: String,
     pub when: String,
-    pub error_label: String,
+    pub error_label: &'static str,
 }
 
 /// Label key for what happened to a step or a run. Plain words live in the glossary.
-pub fn outcome_label(code: &str) -> String {
+pub fn outcome_label(code: &str) -> &'static str {
     match code {
-        "done" => "automation-outcome-done".to_string(),
-        other => format!("automation-error-{}", other.replace('_', "-")),
+        "done" => "automation-outcome-done",
+        "denied" => "automation-error-denied",
+        "invalid" => "automation-error-invalid",
+        "not_found" => "automation-error-not-found",
+        "conflict" => "automation-error-conflict",
+        "plugin_disabled" => "automation-error-plugin-disabled",
+        _ => "automation-error-failed",
     }
+}
+
+/// Label key for a catalogue step, from its entry id.
+pub fn action_label(id: &str) -> &'static str {
+    crate::catalogue::ENTRIES
+        .iter()
+        .find(|e| e.id == id)
+        .map_or("automation-step-unknown", |e| e.label)
 }
 
 fn status_label(status: &str) -> &'static str {
@@ -134,10 +147,7 @@ pub async fn run_history(ctx: &Ctx<'_>) -> Result<Vec<RunLine>, ActionError> {
             .map(|a| {
                 a.iter()
                     .map(|s| StepLine {
-                        action_label: format!(
-                            "automation-step-{}",
-                            s["action"].as_str().unwrap_or("unknown").replace('_', "-")
-                        ),
+                        action_label: action_label(s["action"].as_str().unwrap_or_default()),
                         outcome_label: outcome_label(s["outcome"].as_str().unwrap_or("failed")),
                     })
                     .collect()
