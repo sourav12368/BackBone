@@ -6,6 +6,7 @@ pub mod calls;
 pub mod csv;
 pub mod dates;
 pub mod db;
+pub mod graph;
 pub mod plugin;
 pub mod screens;
 pub mod upload;

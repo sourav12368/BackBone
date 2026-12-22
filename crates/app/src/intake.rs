@@ -21,8 +21,8 @@ const BODY_MAX: usize = 64 * 1024;
 /// Requests allowed in one minute for any one source, and for the whole endpoint. These are
 /// counted before anything is read from the database, so a flood of unsigned requests costs
 /// the database nothing past the limit.
-const PER_SOURCE_PER_MINUTE: u32 = 120;
-const ALL_SOURCES_PER_MINUTE: u32 = 1200;
+pub(crate) const PER_SOURCE_PER_MINUTE: u32 = 120;
+pub(crate) const ALL_SOURCES_PER_MINUTE: u32 = 1200;
 const WINDOW: Duration = Duration::from_secs(60);
 /// The table of sources seen is cleared of idle ones when it grows past this.
 const TABLE_MAX: usize = 10_000;
@@ -32,14 +32,14 @@ type Seen = (HashMap<Uuid, (Instant, u32)>, (Instant, u32));
 
 /// A fixed-window counter per key, in memory. A restart forgets it, which only ever lets a
 /// few extra requests through.
-struct Limiter {
+pub(crate) struct Limiter {
     per_source: u32,
     all: u32,
     seen: Mutex<Seen>,
 }
 
 impl Limiter {
-    fn new(per_source: u32, all: u32) -> Self {
+    pub(crate) fn new(per_source: u32, all: u32) -> Self {
         Self {
             per_source,
             all,
@@ -47,7 +47,7 @@ impl Limiter {
         }
     }
 
-    fn allow(&self, source: Uuid) -> bool {
+    pub(crate) fn allow(&self, source: Uuid) -> bool {
         let now = Instant::now();
         let Ok(mut guard) = self.seen.lock() else {
             return false;
@@ -99,7 +99,7 @@ fn routes_limited(pool: PgPool, key: FieldKey, per_source: u32, all: u32) -> Rou
 
 /// What the sender is told. Refusals are deliberately plain: a sender learns nothing about
 /// which sources or pipelines exist.
-fn status(error: &ActionError) -> StatusCode {
+pub(crate) fn status(error: &ActionError) -> StatusCode {
     match error {
         ActionError::Denied | ActionError::PluginDisabled => StatusCode::UNAUTHORIZED,
         ActionError::Invalid | ActionError::TooLarge => StatusCode::BAD_REQUEST,

@@ -424,7 +424,7 @@ async fn a_meta_test_lead_is_fetched_by_id_and_filed_once(pool: PgPool) {
         ("111", graph(Some("meta@example.invalid"), "Meta Person")),
         ("222", graph(None, "No Contact")),
     ]);
-    let fetch = async |lead_id: &str| fixtures.get(lead_id).cloned();
+    let fetch = async |lead_id: String| fixtures.get(lead_id.as_str()).cloned();
     let body = webhook(&["111", "222"]);
     let sig = sign(&secret, &body);
     let report = file_meta(&pool, &key(), id, &body, &sig, fetch)
@@ -463,7 +463,7 @@ async fn meta_deliveries_are_verified_and_an_unfetchable_lead_is_retried(pool: P
     fixture(&pool, "all").await;
     let (id, secret, _) = connected(&pool, "meta_lead_ads").await;
     let body = webhook(&["333"]);
-    let nothing = async |_: &str| None::<Value>;
+    let nothing = async |_: String| None::<Value>;
     let forged = file_meta(
         &pool,
         &key(),
@@ -482,7 +482,7 @@ async fn meta_deliveries_are_verified_and_an_unfetchable_lead_is_retried(pool: P
         "value": {"leadgen_id": "444", "name": "Injected", "email": "evil@example.invalid"}}]}]})
     .to_string()
     .into_bytes();
-    let fetch = async |_: &str| Some(graph(Some("real@example.invalid"), "Real Person"));
+    let fetch = async |_: String| Some(graph(Some("real@example.invalid"), "Real Person"));
     file_meta(&pool, &key(), id, &lying, &sign(&secret, &lying), fetch)
         .await
         .unwrap();

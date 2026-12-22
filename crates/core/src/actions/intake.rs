@@ -458,6 +458,35 @@ pub async fn connect_with(
     Ok(())
 }
 
+/// Connect a source whose secret someone else made, such as the app secret Meta shows for a
+/// Meta app. The secret is sealed under the field key and never shown again.
+pub async fn connect_given(
+    ctx: &Ctx<'_>,
+    key: &FieldKey,
+    plugin: &str,
+    kind: &str,
+    name: &str,
+    secret: &str,
+) -> Result<Uuid, ActionError> {
+    let secret = Zeroizing::new(secret.trim().to_owned());
+    if !(16..=200).contains(&secret.len()) || secret.chars().any(char::is_control) {
+        return Err(ActionError::Invalid);
+    }
+    let id = Uuid::now_v7();
+    let sealed = key.seal("intake.secret", id, secret.as_bytes())?;
+    run::<Connect>(
+        ctx,
+        ConnectInput {
+            id,
+            plugin: plugin.into(),
+            kind: kind.into(),
+            name: name.into(),
+            sealed,
+        },
+    )
+    .await
+}
+
 /// Connect a new source. Returns its id and its secret as hex, shown once to the person
 /// connecting it; only the sealed form is stored.
 pub async fn connect(
@@ -550,6 +579,82 @@ impl Action for Revoke {
             }],
         ))
     }
+}
+
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeInput {}
+
+impl Validate for PurgeInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
+/// Remove the records of deliveries older than the retention period (decision 0043,
+/// amendment). Nothing is removed until the owner has set a period for `intake_deliveries`
+/// and put the rule in force; until then this refuses. A delivery repeated after its record
+/// is gone would be filed again, so the period should be longer than any sender retries.
+pub struct Purge;
+
+impl Action for Purge {
+    const NAME: &'static str = "core.intake_delivery_purge";
+    const CAPABILITY: &'static str = "admin.settings";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = PurgeInput;
+    type Output = u64;
+
+    async fn authorize(
+        access: &Access,
+        _: &PurgeInput,
+        _: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        if access.scope != Scope::All {
+            return Err(ActionError::Denied);
+        }
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        _: PurgeInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(u64, Vec<Event>), ActionError> {
+        let rule = sqlx::query!(
+            "SELECT id, retention_days, in_force FROM retention_rule
+             WHERE data_type='intake_deliveries'"
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::NotFound)?;
+        if !rule.in_force {
+            return Err(ActionError::Conflict);
+        }
+        let company = access.company_id(tx).await?;
+        let removed = sqlx::query!(
+            "DELETE FROM intake_delivery d USING intake_source s
+             WHERE d.source_id=s.id AND s.company_id=$1
+               AND d.created_at < now() - make_interval(days => $2)",
+            company,
+            rule.retention_days
+        )
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        Ok((
+            removed,
+            vec![Event {
+                kind: "intake_delivery.purged",
+                subject: rule.id,
+            }],
+        ))
+    }
+}
+
+/// Run [`Purge`]; returns how many delivery records were removed.
+pub async fn purge_deliveries(ctx: &Ctx<'_>) -> Result<u64, ActionError> {
+    run::<Purge>(ctx, PurgeInput {}).await
 }
 
 #[cfg(test)]

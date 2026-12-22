@@ -1954,8 +1954,10 @@ fn document(
                 backbone_core::screens::Cell::Link{text,..}=>text.clone(),
             };
             let safe_path=|to:&str|to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'))&&!to.contains("//");
+            // A `to` that starts with a slash is a page of another plugin, `/leads/lead/<id>`.
+            let target=|to:&str|if to.starts_with('/'){format!("/app{to}")}else{format!("/app/{plugin_id}/{to}")};
             let cell_view=|value:&backbone_core::screens::Cell|match value{
-                backbone_core::screens::Cell::Link{text,to} if safe_path(to)=>view!{<a class="link link-primary" href=format!("/app/{plugin_id}/{to}")>{text.clone()}</a>}.into_any(),
+                backbone_core::screens::Cell::Link{text,to} if safe_path(to)&&to.len()>1=>view!{<a class="link link-primary" href=target(to)>{text.clone()}</a>}.into_any(),
                 other=>view!{{cell(other)}}.into_any(),
             };
             let blocks=screen.blocks.iter().map(|block|match block{
@@ -2421,6 +2423,15 @@ async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &s
 /// Same-origin and session are checked here, the plugin switch by `plugins::route`, and the
 /// plugin's own action decides everything else. A script asks for JSON and gets the new
 /// column; a plain form gets a redirect back to the page it came from.
+/// A page of a plugin, as a redirect target: letters, digits, `-`, `_` and `/` only, no `//`.
+fn is_safe_page(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("//")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_'))
+}
+
 pub(super) async fn plugin_do(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
@@ -2445,13 +2456,7 @@ pub(super) async fn plugin_do(
         .iter()
         .find(|(key, _)| key == "back")
         .map(|(_, value)| value.clone())
-        .filter(|value| {
-            !value.is_empty()
-                && !value.contains("//")
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_'))
-        })
+        .filter(|value| is_safe_page(value))
         .unwrap_or_default();
     fields.retain(|(key, _)| key != "back");
     let ctx = Ctx {
@@ -2483,15 +2488,17 @@ pub(super) async fn plugin_do(
             serde_json::json!({ "column": column }).to_string(),
         )
             .into_response(),
-        Ok((key, _)) => (
+        Ok((key, column)) => (
             StatusCode::SEE_OTHER,
             [
                 (
                     header::LOCATION,
-                    if back.is_empty() {
-                        format!("/app/{key}")
-                    } else {
-                        format!("/app/{key}/{back}")
+                    // A plugin can send the person to a page of its own after a post, with
+                    // `to:<page>`; the page is held to the same few characters as `back`.
+                    match column.strip_prefix("to:").filter(|page| is_safe_page(page)) {
+                        Some(page) => format!("/app/{key}/{page}"),
+                        None if back.is_empty() => format!("/app/{key}"),
+                        None => format!("/app/{key}/{back}"),
                     },
                 ),
                 (header::CACHE_CONTROL, "no-store".to_owned()),

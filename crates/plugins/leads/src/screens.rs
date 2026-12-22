@@ -4,7 +4,7 @@
 use crate::contact_log::{ContactKind, FollowUpInput, FollowUpSet, Log, LogInput};
 use crate::duplicates::duplicates_of;
 use crate::erase::{Erase, EraseInput};
-use crate::import::{Import, ImportInput};
+use crate::import::{Import, ImportInput, ImportReport};
 use crate::intake::{TargetInput, TargetSave};
 use crate::lead::{Capture, CaptureInput, SourceInput, SourceSave};
 use crate::merge::{Merge, MergeInput, history};
@@ -603,6 +603,14 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
     ));
     blocks.push(Block::Heading("leads-forms"));
     blocks.push(link("leads-connect", "connect"));
+    blocks.push(link("leads-connect-meta", "connect-meta"));
+    blocks.push(Block::Text("leads-purge-help"));
+    blocks.push(form(
+        "intake_purge",
+        "setup",
+        "leads-purge-submit",
+        Vec::new(),
+    ));
     for f in forms {
         blocks.push(Block::Section(Cell::Text(format!(
             "{} ({}{})",
@@ -610,6 +618,12 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
             f.kind,
             if f.revoked { ", revoked" } else { "" }
         ))));
+        if !f.revoked && f.kind == "meta_lead_ads" {
+            blocks.push(Block::Value {
+                label: "leads-connect-url",
+                value: format!("/intake/meta/{}", f.id),
+            });
+        }
         if !f.revoked {
             blocks.push(form(
                 "intake_revoke",
@@ -678,6 +692,107 @@ async fn connect(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
     })
 }
 
+/// Connect Meta lead ads. Meta makes the app secret; the page access token and verify token
+/// are deployment settings, so the owner adds them where the server is configured.
+async fn connect_meta(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
+    let pipelines = queries::pipelines(ctx).await?;
+    let sources = queries::sources(ctx).await?;
+    Ok(Screen {
+        title: "leads-connect-meta",
+        blocks: vec![
+            link("leads-back", "setup"),
+            Block::Text("leads-meta-help"),
+            Block::Text("leads-meta-env"),
+            form(
+                "connect_meta_form",
+                "setup",
+                "leads-connect-submit",
+                vec![
+                    text("name", "leads-connect-name", ""),
+                    text("app_secret", "leads-meta-app-secret", ""),
+                    choice(
+                        "pipeline",
+                        "leads-col-pipeline",
+                        "",
+                        pipeline_options(&pipelines),
+                    ),
+                    choice(
+                        "source",
+                        "leads-col-source",
+                        "",
+                        source_options(&sources, true),
+                    ),
+                ],
+            ),
+        ],
+    })
+}
+
+/// The reasons a row can be skipped, with the one letter each takes in the address of the
+/// result page and the label that explains it.
+const REASONS: [(&str, char, &str); 5] = [
+    ("missing_name", 'n', "leads-import-reason-missing_name"),
+    ("bad_email", 'e', "leads-import-reason-bad_email"),
+    ("bad_phone", 'p', "leads-import-reason-bad_phone"),
+    ("no_contact", 'c', "leads-import-reason-no_contact"),
+    (
+        "wrong_column_count",
+        'w',
+        "leads-import-reason-wrong_column_count",
+    ),
+];
+/// Skipped rows listed on the result page; the address stays short.
+const SKIPPED_SHOWN: usize = 100;
+
+/// Where the person lands after an import that skipped rows: `import/done/<created>/<rows>`,
+/// each row `<line><reason letter>` joined by `-`. Nothing is stored; the page only reads the
+/// address, so it can show numbers and fixed reasons and nothing a person typed.
+fn import_done_path(report: &ImportReport) -> String {
+    let rows: Vec<String> = report
+        .rejected
+        .iter()
+        .take(SKIPPED_SHOWN)
+        .filter_map(|r| {
+            let letter = REASONS.iter().find(|(code, _, _)| *code == r.reason)?.1;
+            Some(format!("{}{letter}", r.line))
+        })
+        .collect();
+    format!("to:import/done/{}/{}", report.created, rows.join("-"))
+}
+
+fn import_done(rest: &str) -> Result<Screen, ActionError> {
+    let (created, rows) = rest.split_once('/').ok_or(ActionError::NotFound)?;
+    let created: u32 = created.parse().map_err(|_| ActionError::NotFound)?;
+    let mut table = Vec::new();
+    for entry in rows.split('-').filter(|e| !e.is_empty()) {
+        let (line, letter) = entry.split_at(entry.len() - 1);
+        let letter = letter.chars().next().ok_or(ActionError::NotFound)?;
+        let label = REASONS
+            .iter()
+            .find(|(_, l, _)| *l == letter)
+            .ok_or(ActionError::NotFound)?
+            .2;
+        line.parse::<u32>().map_err(|_| ActionError::NotFound)?;
+        table.push(vec![Cell::Text(line.to_owned()), Cell::Label(label)]);
+    }
+    Ok(Screen {
+        title: "leads-import-done",
+        blocks: vec![
+            link("leads-back", ""),
+            Block::Value {
+                label: "leads-import-created",
+                value: created.to_string(),
+            },
+            Block::Text("leads-import-skipped-help"),
+            Block::Table {
+                head: vec!["leads-import-line", "leads-import-reason"],
+                rows: table,
+                empty: "leads-empty",
+            },
+        ],
+    })
+}
+
 /// `/app/leads` and the pages under it.
 pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
     Box::pin(async move {
@@ -687,10 +802,16 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
             "import" => import(ctx).await,
             "setup" => setup(ctx).await,
             "connect" => connect(ctx).await,
-            other => match other.strip_prefix("lead/") {
-                Some(id) => detail(ctx, id.parse().map_err(|_| ActionError::NotFound)?).await,
-                None => Err(ActionError::NotFound),
-            },
+            "connect-meta" => connect_meta(ctx).await,
+            other => {
+                if let Some(rest) = other.strip_prefix("import/done/") {
+                    return import_done(rest);
+                }
+                match other.strip_prefix("lead/") {
+                    Some(id) => detail(ctx, id.parse().map_err(|_| ActionError::NotFound)?).await,
+                    None => Err(ActionError::NotFound),
+                }
+            }
         }
     })
 }
@@ -857,7 +978,11 @@ pub fn act<'a>(
                 if report.created == 0 && !report.rejected.is_empty() {
                     return Err(ActionError::Invalid);
                 }
-                Ok(report.created.to_string())
+                if report.rejected.is_empty() {
+                    Ok(report.created.to_string())
+                } else {
+                    Ok(import_done_path(&report))
+                }
             }
             "pipeline_new" => {
                 let mut stages: Vec<StageInput> = f
@@ -961,6 +1086,32 @@ pub fn act<'a>(
                 )
                 .await?;
                 Ok(id.to_string())
+            }
+            "connect_meta_form" => {
+                let key = intake::installed_field_key().ok_or(ActionError::Storage)?;
+                let id = intake::connect_given(
+                    ctx,
+                    key,
+                    "leads",
+                    "meta_lead_ads",
+                    f.one("name")?,
+                    f.one("app_secret")?,
+                )
+                .await?;
+                run::<TargetSave>(
+                    ctx,
+                    TargetInput {
+                        intake_source: id,
+                        pipeline: f.id("pipeline")?,
+                        lead_source: f.opt_id("source")?,
+                    },
+                )
+                .await?;
+                Ok(id.to_string())
+            }
+            "intake_purge" => {
+                intake::purge_deliveries(ctx).await?;
+                Ok(String::new())
             }
             "intake_revoke" => {
                 run::<intake::Revoke>(ctx, RevokeInput { id: f.id("id")? }).await?;

@@ -131,14 +131,16 @@ GRANT SELECT (
 GRANT INSERT (id, created_by, company_id, size_bytes) ON file_object TO app;
 GRANT UPDATE (detected_type, state, storage_key, ready_at) ON file_object TO app;
 
--- Signed intake sources (decision 0043). The app never deletes a source or a delivery
--- record; a source is revoked, and its sealed secret is never rewritten.
+-- Signed intake sources (decision 0043). The app never deletes a source; it is revoked, and
+-- its sealed secret is never rewritten. Delivery records are removed only by the retention
+-- clean-up action, once the owner has put a period in force.
 REVOKE ALL ON intake_source, intake_delivery FROM app;
 GRANT SELECT (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at, created_at, updated_at) ON intake_source TO app;
 GRANT INSERT (id, created_by, company_id, plugin, kind, name, secret_sealed) ON intake_source TO app;
 GRANT UPDATE (revoked_at, updated_at) ON intake_source TO app;
 GRANT SELECT (source_id, delivery_id, created_at) ON intake_delivery TO app;
 GRANT INSERT (source_id, delivery_id) ON intake_delivery TO app;
+GRANT DELETE ON intake_delivery TO app;
 REVOKE UPDATE (file_quota_bytes) ON company FROM app;
 GRANT SELECT (file_quota_bytes) ON company TO app;
 -- Audit rows carry references only. The app role can insert the reference

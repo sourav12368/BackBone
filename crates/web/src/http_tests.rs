@@ -4640,7 +4640,9 @@ fn board_action<'a>(
         match (name, form) {
             ("move", [(task, id), (to, column)]) if task == "task" && to == "to" => {
                 match (id.as_str(), column.as_str()) {
-                    ("card-1", "doing" | "done") => Ok(column.clone()),
+                    ("card-1", "doing" | "done" | "to:other/page" | "to:../x") => {
+                        Ok(column.clone())
+                    }
                     ("card-1", _) => Err(ActionError::Invalid),
                     ("locked", _) => Err(ActionError::Denied),
                     _ => Err(ActionError::NotFound),
@@ -4732,6 +4734,16 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
         let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{back}");
         assert_eq!(headers[header::LOCATION], location, "{back}");
+    }
+    // A plugin may send the person to a page of its own with `to:`, held to the same characters.
+    for (to, location) in [
+        ("to%3Aother%2Fpage", "/app/reports/other/page"),
+        ("to%3A..%2Fx", "/app/reports/board"),
+    ] {
+        let body = format!("task=card-1&to={to}&back=board");
+        let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+        assert_eq!(headers[header::LOCATION], location, "{to}");
     }
     // Refusals: the plugin's own answers pass through, nothing else is run.
     for (body, wanted) in [
