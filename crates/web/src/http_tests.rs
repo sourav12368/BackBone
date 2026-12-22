@@ -4647,6 +4647,8 @@ fn board_action<'a>(
                 }
             }
             ("move", _) => Err(ActionError::Invalid),
+            // An action may name another page of the plugin to go to.
+            ("explain", [(_, page)]) => Ok(page.clone()),
             _ => Err(ActionError::NotFound),
         }
     })
@@ -4732,6 +4734,33 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
         let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{back}");
         assert_eq!(headers[header::LOCATION], location, "{back}");
+    }
+    // `to:` sends a plain form to a page the plugin names, and only a page inside the plugin.
+    for (answer, location) in [
+        ("to:run/abc", "/app/reports/run/abc"),
+        (
+            "to:items/problem/char/8",
+            "/app/reports/items/problem/char/8",
+        ),
+        ("to:%2F%2Fevil.example", "/app/reports/board"),
+        ("to:https%3A%2F%2Fevil.example", "/app/reports/board"),
+        ("to:..%2Fx", "/app/reports/board"),
+        ("to:", "/app/reports/board"),
+        ("run/abc", "/app/reports/board"),
+    ] {
+        let body = format!("page={answer}&back=board");
+        let (status, headers) = send(
+            &router,
+            post(
+                "/app/reports/do/explain",
+                Some(&cookie),
+                vec![ORIGIN],
+                &body,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{answer}");
+        assert_eq!(headers[header::LOCATION], location, "{answer}");
     }
     // Refusals: the plugin's own answers pass through, nothing else is run.
     for (body, wanted) in [
