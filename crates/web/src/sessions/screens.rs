@@ -1951,11 +1951,12 @@ fn document(
             let cell=|cell:&backbone_core::screens::Cell|match cell{
                 backbone_core::screens::Cell::Label(key)=>t(key),
                 backbone_core::screens::Cell::Text(text)=>text.clone(),
-                backbone_core::screens::Cell::Link{text,..}=>text.clone(),
+                backbone_core::screens::Cell::Link{text,..}|backbone_core::screens::Cell::LinkTo{text,..}=>text.clone(),
             };
             let safe_path=|to:&str|to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'))&&!to.contains("//");
             let cell_view=|value:&backbone_core::screens::Cell|match value{
                 backbone_core::screens::Cell::Link{text,to} if safe_path(to)=>view!{<a class="link link-primary" href=format!("/app/{plugin_id}/{to}")>{text.clone()}</a>}.into_any(),
+                backbone_core::screens::Cell::LinkTo{text,plugin,to} if safe_path(to)&&safe_path(plugin)=>view!{<a class="link link-primary" href=format!("/app/{plugin}/{to}")>{text.clone()}</a>}.into_any(),
                 other=>view!{{cell(other)}}.into_any(),
             };
             let blocks=screen.blocks.iter().map(|block|match block{
@@ -2164,7 +2165,7 @@ fn document(
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-                <title>{title}" · "{brand}</title>
+                <title>{format!("{title} · {brand}")}</title>
                 <link rel="stylesheet" href="/assets/app.css"/>
                 <link rel="stylesheet" href="/assets/theme.css"/>
             </head>
@@ -2181,10 +2182,35 @@ async fn render_document(
 ) -> Response {
     // Direct handlers bypass the executor setup in Leptos route registration.
     let _ = any_spawner::Executor::init_tokio();
-    leptos_axum::render_app_async(move || document(&kit, &overrides, theme, page.clone()))(
-        Request::new(Body::empty()),
-    )
-    .await
+    let rendered =
+        leptos_axum::render_app_async(move || document(&kit, &overrides, theme, page.clone()))(
+            Request::new(Body::empty()),
+        )
+        .await;
+    without_inline_scripts(rendered).await
+}
+
+/// The renderer puts small inline scripts at the end of a page for resources and hydration. These
+/// pages use neither, and the content security policy refuses inline scripts, so the browser
+/// would only log an error for each. The only scripts left are the ones loaded from this site.
+async fn without_inline_scripts(response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 8 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let html = String::from_utf8_lossy(&bytes);
+    let mut cleaned = String::with_capacity(html.len());
+    let mut rest: &str = &html;
+    while let Some(start) = rest.find("<script nonce=") {
+        let Some(end) = rest[start..].find("</script>") else {
+            break;
+        };
+        cleaned.push_str(&rest[..start]);
+        rest = &rest[start + end + "</script>".len()..];
+    }
+    cleaned.push_str(rest);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(cleaned))
 }
 
 async fn render_themed(
@@ -2596,10 +2622,12 @@ pub(super) async fn plugin_upload(
                     }
                 }
                 Ok(None) => break,
-                Err(_) => {
-                    failed = Some(backbone_core::upload::UploadError::Io(
-                        std::io::ErrorKind::UnexpectedEof,
-                    ));
+                Err(error) => {
+                    failed = Some(if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                        backbone_core::upload::UploadError::TooLarge
+                    } else {
+                        backbone_core::upload::UploadError::Io(std::io::ErrorKind::UnexpectedEof)
+                    });
                     break;
                 }
             }
@@ -2664,6 +2692,8 @@ pub(super) async fn plugin_upload(
             let status = match error {
                 ActionError::NotFound => StatusCode::NOT_FOUND,
                 ActionError::Conflict => StatusCode::CONFLICT,
+                // The plugin's way of saying the file did not pass its safety check.
+                ActionError::Held => StatusCode::UNPROCESSABLE_ENTITY,
                 other => plugin_failure(other),
             };
             plugin_do_refusal(auth, false, status).await
@@ -2765,6 +2795,11 @@ async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode
         StatusCode::NOT_FOUND => "page-missing",
         StatusCode::SERVICE_UNAVAILABLE => "settings-retry",
         StatusCode::UNAUTHORIZED => "session-expired",
+        StatusCode::BAD_REQUEST => "request-invalid",
+        StatusCode::CONFLICT => "request-conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "upload-too-large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "upload-wrong-type",
+        StatusCode::UNPROCESSABLE_ENTITY => "upload-blocked",
         _ => "access-denied",
     };
     render(auth, Page::Error(key), status).await
