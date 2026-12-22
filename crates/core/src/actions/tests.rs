@@ -6,6 +6,7 @@ mod company_dates;
 mod deliveries;
 mod dpia_register;
 mod events;
+mod files;
 mod managed_staff;
 mod projects_view_all;
 mod scheduler;
@@ -2817,6 +2818,12 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         "scheduler_delegation",
         Disposition::Excluded(
             "record identifiers and a revision number only; the person's choice to delegate is exported as activity through the audit entry of the saving action",
+        ),
+    ),
+    (
+        "file_object",
+        Disposition::Excluded(
+            "attachment metadata only: size, detected type and state, with no name or contents; created_by is provenance and keeping or removing the bytes is the owner's retention decision",
         ),
     ),
     (

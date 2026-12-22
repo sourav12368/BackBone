@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE file_object SET state='failed'\n         WHERE company_id=$1 AND state='reserved'\n           AND created_at < clock_timestamp() - make_interval(secs => $2::double precision)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a92358b4e5ec2e6db8f4f2b5c4c59fe56c95395cbb4e31be70628046e6a0daa4"
+}

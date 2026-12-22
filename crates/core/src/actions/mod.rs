@@ -12,6 +12,7 @@ pub mod deliveries;
 pub mod dpia;
 pub mod erase;
 pub mod events;
+pub mod files;
 pub mod gdpr;
 pub mod groups;
 pub mod install;

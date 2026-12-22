@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE file_object SET state='ready', ready_at=clock_timestamp()\n         WHERE id=$1 AND company_id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e3cc4b36f7ce8f8d0186f2f4d1682e74c176d1d9668d7caf8b7d6117720a625"
+}
