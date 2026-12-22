@@ -1,0 +1,195 @@
+//! Reads for the rule list, the run history and the dead-letter list. Each read decides who
+//! may see what before it fetches: your own rules, your team's, or everyone's, by scope.
+use backbone_core::actions::{Access, ActionError, Ctx, authorize_read};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub const HISTORY_LIMIT: i64 = 100;
+
+type RunColumns = (
+    Uuid,
+    Uuid,
+    String,
+    Uuid,
+    String,
+    String,
+    Value,
+    Option<String>,
+);
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct RuleLine {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    pub runs_as: Uuid,
+}
+
+/// One step of a run, as label keys the screen turns into words.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct StepLine {
+    pub action_label: String,
+    pub outcome_label: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct RunLine {
+    pub id: Uuid,
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub when: String,
+    pub status_label: &'static str,
+    pub steps: Vec<StepLine>,
+    pub error_label: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct DeadLetterLine {
+    pub id: Uuid,
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub when: String,
+    pub error_label: String,
+}
+
+/// Label key for what happened to a step or a run. Plain words live in the glossary.
+pub fn outcome_label(code: &str) -> String {
+    match code {
+        "done" => "automation-outcome-done".to_string(),
+        other => format!("automation-error-{}", other.replace('_', "-")),
+    }
+}
+
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "succeeded" => "automation-status-succeeded",
+        "failed" => "automation-status-failed",
+        _ => "automation-status-running",
+    }
+}
+
+/// Whether the reader may see rows made by `creator`.
+async fn sees(
+    access: &Access,
+    creator: Uuid,
+    tx: &mut backbone_core::actions::Tx<'_>,
+) -> Result<bool, ActionError> {
+    access.covers(creator, tx).await
+}
+
+async fn begin(
+    ctx: &Ctx<'_>,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Access, Uuid), ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, crate::ID, "automation.view", &mut tx).await?;
+    let company = access.company_id(&mut tx).await?;
+    Ok((tx, access, company))
+}
+
+pub async fn list_rules(ctx: &Ctx<'_>) -> Result<Vec<RuleLine>, ActionError> {
+    let (mut tx, access, company) = begin(ctx).await?;
+    let rows: Vec<(Uuid, String, bool, Uuid)> = sqlx::query_as(
+        "SELECT id, name, enabled, created_by FROM automation_rule
+         WHERE company_id=$1 ORDER BY created_at, id",
+    )
+    .bind(company)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut out = Vec::new();
+    for (id, name, enabled, runs_as) in rows {
+        if sees(&access, runs_as, &mut tx).await? {
+            out.push(RuleLine {
+                id,
+                name,
+                enabled,
+                runs_as,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub async fn run_history(ctx: &Ctx<'_>) -> Result<Vec<RunLine>, ActionError> {
+    let (mut tx, access, company) = begin(ctx).await?;
+    let rows: Vec<RunColumns> =
+        sqlx::query_as(
+            "SELECT r.id, r.rule_id, u.name, u.created_by, to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'),
+                    r.status, r.outcome, r.error_code
+             FROM automation_run r JOIN automation_rule u ON u.id = r.rule_id
+             WHERE r.company_id=$1 ORDER BY r.created_at DESC, r.id DESC LIMIT $2",
+        )
+        .bind(company)
+        .bind(HISTORY_LIMIT)
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut out = Vec::new();
+    for (id, rule_id, rule_name, runs_as, when, status, outcome, error) in rows {
+        if !sees(&access, runs_as, &mut tx).await? {
+            continue;
+        }
+        let steps = outcome
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|s| StepLine {
+                        action_label: format!(
+                            "automation-step-{}",
+                            s["action"].as_str().unwrap_or("unknown").replace('_', "-")
+                        ),
+                        outcome_label: outcome_label(s["outcome"].as_str().unwrap_or("failed")),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(RunLine {
+            id,
+            rule_id,
+            rule_name,
+            when,
+            status_label: status_label(&status),
+            steps,
+            error_label: error.as_deref().map(outcome_label),
+        });
+    }
+    Ok(out)
+}
+
+pub async fn dead_letters(ctx: &Ctx<'_>) -> Result<Vec<DeadLetterLine>, ActionError> {
+    let (mut tx, access, company) = begin(ctx).await?;
+    let rows: Vec<(Uuid, Uuid, String, Uuid, String, String)> = sqlx::query_as(
+        "SELECT d.id, d.rule_id, u.name, u.created_by,
+                to_char(d.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), d.error_code
+         FROM automation_dead_letter d JOIN automation_rule u ON u.id = d.rule_id
+         WHERE d.company_id=$1 AND d.dismissed_at IS NULL
+         ORDER BY d.created_at DESC, d.id DESC LIMIT $2",
+    )
+    .bind(company)
+    .bind(HISTORY_LIMIT)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut out = Vec::new();
+    for (id, rule_id, rule_name, runs_as, when, code) in rows {
+        if sees(&access, runs_as, &mut tx).await? {
+            out.push(DeadLetterLine {
+                id,
+                rule_id,
+                rule_name,
+                when,
+                error_label: outcome_label(&code),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// For the screen and the tests: rules and dead letters need no session.
+pub async fn open_dead_letter_count(pool: &PgPool, company: Uuid) -> Result<i64, ActionError> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM automation_dead_letter WHERE company_id=$1 AND dismissed_at IS NULL",
+    )
+    .bind(company)
+    .fetch_one(pool)
+    .await?)
+}

@@ -1,0 +1,49 @@
+# Automation plugin
+
+Rules are WHEN (an event, or an interval) / IF (conditions) / THEN (steps), built from selections. Decision 0042 explains why a rule runs as the person who last saved it, with that person's grants as they are at run time.
+
+## Tables (`migrations/automation/0001_rules.sql`)
+
+- `automation_rule`: one rule. `created_by` is the person it runs as. Exactly one of `trigger_event` and `trigger_schedule`. `conditions` and `steps` hold selections only.
+- `automation_run`: one execution. Unique on `(rule_id, trigger_key)`, where the key is the event id or the interval (`2026-12-22`, `2026-W52`, `2026-12`), so a rule runs once per trigger. `outcome` is a list of `{action, outcome}` codes. No titles, names or values.
+- `automation_dead_letter`: one row per failed run, with the error code. Dismissing it hides it; the run stays in the history.
+
+The app role may read and write these, never delete them (`deploy/init-app.sh`).
+
+## Actions
+
+| Action | Authority | Does |
+| --- | --- | --- |
+| `automation.rule_save` | session, `automation.edit` | Create or change a rule. Refused unless the saver may do every step now. The saver becomes the person it runs as. Event `rule.changed`. |
+| `automation.rule_switch` | session, `automation.edit` | Turn a rule on or off. Event `rule.changed`. |
+| `automation.rule_test` | session, `automation.edit` | Dry run: lists each step and whether the tester may do it. Calls nothing, writes no run, sends nothing. |
+| `automation.dead_letter_dismiss` | session, `automation.edit` | Mark a dead letter as looked at. |
+| `automation.rules_run` | event consumer | Run the company's enabled rules for one delivered event. One receipt per event, so a second delivery does nothing. |
+| `automation.rule_run_scheduled` | event worker | Run one scheduled rule if its interval has not run. `scheduled::run_due` calls it every minute for every enabled scheduled rule. |
+
+Edit and switch need the saver to cover the rule's current owner (`own`, `team` or `all`). Reads (`queries::list_rules`, `run_history`, `dead_letters`) need `automation.view` and show only rules whose owner the reader's scope covers.
+
+## Running a rule
+
+Each rule runs in its own savepoint. For each step the runner asks core for the owner's access to the step's capability (`Access::acting_for_rule`) and invokes the step's cross-plugin call. A refusal or error rolls back that rule's writes, marks the run failed with a code, adds a dead letter, and the next rule still runs. Conditions are judged first: a rule whose conditions do not hold leaves no run, so a scheduled rule can still run later in the same interval.
+
+A rule may not start on an event its own steps write (`task.created` for `create_task`).
+
+## Catalogue
+
+| Step | Call | Needs |
+| --- | --- | --- |
+| `create_task` | `projects.task_create_automated` | `projects.edit` for the owner, who must work on the project and cover the assignee |
+
+## Templates
+
+`templates::all()` returns five starting drafts: chase an overdue task, review a completed task, kick off a new project (events) and a Monday check-in, a month-end tidy-up (schedules). The person fills in project and assignee, saves, and the rule runs as them.
+
+## What waits on other milestones
+
+- Steps for Leads (follow-up), WhatsApp (send an approved template to an opted-in number), Finance (remind about an invoice) and People (notify a manager): each needs the owning plugin to publish a call in `core::calls` and a catalogue entry.
+- Conditions on record fields (lead stage, invoice total, task priority) need a read call from the owning plugin. Today conditions see the weekday and hour in company time only.
+- Triggers on `lead.created`, `invoice.*`, `employee.joined` and the like are accepted and delivered, but nothing publishes them yet.
+- `rule.run_finished` is declared but not written: a worker-authority event has no company, so it cannot be delivered. It needs a company-bound payload variant in core.
+- The rule builder and run history screens need the form support that plugin screens do not have yet (decision 0039 lists forms as later). Run history, rule and dead-letter reads exist and return label keys.
+- Reassigning rules of a person who left.

@@ -85,4 +85,6 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | --- | --- | --- |
 | `Rule` | Automation | WHEN (trigger) / IF (conditions) / THEN (actions) |
 | `Run` | Run | One execution of a rule, with its result in plain words |
+| `DeadLetter` | Failed run | A run that did not finish, kept in a list until someone looks at it |
+| `RuleTemplate` | Starting rule | A ready-made rule the person fills in and saves |
 | `Digest` | Summary | A scheduled report sent by email or WhatsApp |

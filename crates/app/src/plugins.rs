@@ -28,6 +28,9 @@ const LINKED: &[(&str, Migrate)] = &[
     (backbone_plugin_finance::ID, |p| {
         Box::pin(backbone_plugin_finance::migrate(p))
     }),
+    (backbone_plugin_automation::ID, |p| {
+        Box::pin(backbone_plugin_automation::migrate(p))
+    }),
 ];
 
 /// Core first, then every linked plugin.
@@ -64,6 +67,7 @@ pub fn register_calls() -> std::io::Result<()> {
 /// projection current from the three Projects task events it listens to.
 pub fn event_registry() -> std::io::Result<backbone_worker::events::HandlerRegistry> {
     use backbone_core::actions::run_consumer;
+    use backbone_plugin_automation::actions::consume::{ConsumeInput, RunForEvent};
     use backbone_plugin_my_work::actions::consume::{ConsumeTask, ConsumeTaskInput};
     use backbone_worker::events::{HandlerFn, HandlerRegistry};
     let handler: HandlerFn = std::sync::Arc::new(|pool, envelope| {
@@ -90,6 +94,24 @@ pub fn event_registry() -> std::io::Result<backbone_worker::events::HandlerRegis
             )
             .map_err(|_| std::io::Error::other("events.register"))?;
     }
+    // Automation runs the company's rules for every kind a rule may start on (decision 0042).
+    let rules: HandlerFn = std::sync::Arc::new(|pool, envelope| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            run_consumer::<RunForEvent>(&pool, &envelope.lease, ConsumeInput).await?;
+            Ok(())
+        })
+    });
+    for kind in backbone_plugin_automation::actions::listened_kinds() {
+        registry
+            .register(
+                backbone_plugin_automation::ID,
+                backbone_plugin_automation::ID,
+                &kind,
+                rules.clone(),
+            )
+            .map_err(|_| std::io::Error::other("events.register"))?;
+    }
     Ok(registry)
 }
 
@@ -103,6 +125,12 @@ pub fn start_scheduler(pool: PgPool) {
                 .is_err()
             {
                 eprintln!("scheduler.pass_failed");
+            }
+            if backbone_plugin_automation::scheduled::run_due(&pool)
+                .await
+                .is_err()
+            {
+                eprintln!("automation.schedule_failed");
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
@@ -127,7 +155,13 @@ mod tests {
         assert_eq!(
             seen,
             [
-                "my_work", "projects", "leads", "people", "payroll", "finance"
+                "my_work",
+                "projects",
+                "leads",
+                "people",
+                "payroll",
+                "finance",
+                "automation"
             ]
         );
     }
@@ -163,6 +197,7 @@ mod tests {
             tables,
             [
                 "_sqlx_migrations",
+                "_sqlx_migrations_automation",
                 "_sqlx_migrations_finance",
                 "_sqlx_migrations_leads",
                 "_sqlx_migrations_my_work",

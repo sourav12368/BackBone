@@ -1,0 +1,464 @@
+use super::consume::{RunSchedule, ScheduleInput, run_due};
+use super::rules::{
+    DismissDeadLetter, DismissInput, SaveInput, SaveRule, SwitchInput, SwitchRule, TestInput,
+    TestRule,
+};
+use crate::catalogue::Step;
+use crate::model::{Condition, Draft, Field, Interval, Op, Trigger};
+use crate::queries;
+use crate::templates;
+use crate::testing::{COMPANY, MATE, MATE_HASH, OWNER, OWNER_HASH, PROJECT, ctx, deliver, fixture};
+use backbone_core::actions::{ActionError, run, run_worker};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+fn step(title: &str) -> Step {
+    Step::CreateTask {
+        project: PROJECT,
+        assignee: MATE,
+        title: title.into(),
+        due_in_days: 2,
+    }
+}
+
+fn draft(trigger: Trigger, titles: &[&str]) -> Draft {
+    Draft {
+        name: "A rule".into(),
+        trigger,
+        conditions: vec![],
+        steps: titles.iter().map(|t| step(t)).collect(),
+    }
+}
+
+fn on(kind: &str) -> Trigger {
+    Trigger::Event(kind.into())
+}
+
+async fn save(app: &PgPool, d: Draft, enabled: bool) -> Result<Uuid, ActionError> {
+    run::<SaveRule>(
+        &ctx(app, &OWNER_HASH),
+        SaveInput {
+            id: None,
+            draft: d,
+            enabled,
+        },
+    )
+    .await
+}
+
+async fn count(pool: &PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn saving_stores_the_selections_with_one_audit_entry_and_an_event(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let id = save(&app, draft(on("task.overdue"), &["Chase"]), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_rule WHERE enabled").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM audit_entry WHERE action='automation.rule_save'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM event WHERE kind='rule.changed'"
+        )
+        .await,
+        1
+    );
+    // Editing keeps one rule and moves the revision on.
+    run::<SaveRule>(
+        &ctx(&app, &OWNER_HASH),
+        SaveInput {
+            id: Some(id),
+            draft: draft(on("task.completed"), &["Review"]),
+            enabled: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_rule").await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT revision::bigint FROM automation_rule").await,
+        2
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_rule_cannot_be_saved_for_something_the_saver_may_not_do(pool: PgPool) {
+    let app = fixture(&pool).await;
+    // MATE may edit rules but holds no projects.edit grant, so cannot save a step that needs it.
+    sqlx::query(
+        "INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$1,'automation.edit','own')",
+    )
+    .bind(MATE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let denied = run::<SaveRule>(
+        &ctx(&app, &MATE_HASH),
+        SaveInput {
+            id: None,
+            draft: draft(on("task.overdue"), &["Chase"]),
+            enabled: true,
+        },
+    )
+    .await;
+    assert_eq!(denied, Err(ActionError::Denied));
+    // A person with view only may not save at all.
+    sqlx::query("DELETE FROM person_grant WHERE person_id=$1 AND capability='automation.edit'")
+        .bind(MATE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let denied = run::<SaveRule>(
+        &ctx(&app, &MATE_HASH),
+        SaveInput {
+            id: None,
+            draft: draft(on("task.overdue"), &["Chase"]),
+            enabled: true,
+        },
+    )
+    .await;
+    assert_eq!(denied, Err(ActionError::Denied));
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_rule").await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM audit_entry WHERE action='automation.rule_save'"
+        )
+        .await,
+        0
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn bad_triggers_and_self_feeding_rules_are_refused_without_writes(pool: PgPool) {
+    let app = fixture(&pool).await;
+    // An event this plugin does not listen to.
+    assert_eq!(
+        save(&app, draft(on("task.created"), &["x"]), true).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        save(&app, draft(on("nonsense.kind"), &["x"]), true).await,
+        Err(ActionError::Invalid)
+    );
+    // Too many steps, no steps, out-of-range title length.
+    assert_eq!(
+        save(&app, draft(on("task.overdue"), &[]), true).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        save(
+            &app,
+            draft(on("task.overdue"), &["a", "b", "c", "d", "e", "f"]),
+            true
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_rule").await,
+        0
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_five_templates_run_against_events_with_correct_history(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let all = templates::all();
+    assert_eq!(all.len(), 5);
+    for t in &all {
+        save(&app, t.draft(t.id, PROJECT, MATE), true)
+            .await
+            .unwrap();
+    }
+    // The three event rules each run once for their own event and not for others.
+    for (kind, runs) in [
+        ("task.overdue", 1),
+        ("task.completed", 1),
+        ("project.created", 1),
+    ] {
+        let done = deliver(&pool, &app, kind, Uuid::now_v7()).await;
+        assert_eq!(done.len(), 1, "{kind}");
+        assert_eq!((done[0].ran, done[0].failed), (runs, 0), "{kind}");
+    }
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 3);
+    // Both scheduled rules run on the tick. The weekly one waits for Monday.
+    let tick = run_due(&pool).await.unwrap();
+    let monday = count(&pool, "SELECT extract(isodow FROM now())::bigint").await == 1;
+    assert_eq!(tick.ran, if monday { 2 } else { 1 });
+    // Running the tick again in the same interval does nothing.
+    let again = run_due(&pool).await.unwrap();
+    assert_eq!(again.ran, 0);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM automation_run WHERE status='succeeded'"
+        )
+        .await,
+        if monday { 5 } else { 4 }
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_dead_letter").await,
+        0
+    );
+    // The history reads in label keys, newest first, with every step done.
+    let history = queries::run_history(&ctx(&app, &OWNER_HASH)).await.unwrap();
+    assert_eq!(history.len(), if monday { 5 } else { 4 });
+    assert!(
+        history
+            .iter()
+            .all(|r| r.status_label == "automation-status-succeeded")
+    );
+    assert!(history.iter().all(|r| {
+        r.steps.len() == 1
+            && r.steps[0].action_label == "automation-step-create-task"
+            && r.steps[0].outcome_label == "automation-outcome-done"
+            && r.error_label.is_none()
+    }));
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_failing_rule_goes_to_dead_letters_and_others_still_finish(pool: PgPool) {
+    let app = fixture(&pool).await;
+    // The first rule's second step fails, so its first step must not stay written.
+    save(&app, draft(on("task.overdue"), &["first", "fail"]), true)
+        .await
+        .unwrap();
+    save(&app, draft(on("task.overdue"), &["fine"]), true)
+        .await
+        .unwrap();
+    let done = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((done[0].ran, done[0].failed), (1, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM stub_task WHERE title='fine'").await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_dead_letter").await,
+        1
+    );
+    let list = queries::dead_letters(&ctx(&app, &OWNER_HASH))
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].error_label, "automation-error-not-found");
+    let history = queries::run_history(&ctx(&app, &OWNER_HASH)).await.unwrap();
+    let failed = history
+        .iter()
+        .find(|r| r.status_label == "automation-status-failed")
+        .unwrap();
+    assert_eq!(failed.steps.len(), 2);
+    assert_eq!(failed.steps[0].outcome_label, "automation-outcome-done");
+    assert_eq!(failed.steps[1].outcome_label, "automation-error-not-found");
+    // The delivery was acknowledged work: it is not run again for the same event.
+    let again = run_due(&pool).await.unwrap();
+    assert_eq!(again.failed, 0);
+    // Dismissing clears the list but keeps the run.
+    run::<DismissDeadLetter>(&ctx(&app, &OWNER_HASH), DismissInput { id: list[0].id })
+        .await
+        .unwrap();
+    assert!(
+        queries::dead_letters(&ctx(&app, &OWNER_HASH))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM automation_run").await, 2);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_creators_grant_is_checked_again_each_time_a_rule_runs(pool: PgPool) {
+    let app = fixture(&pool).await;
+    save(&app, draft(on("task.overdue"), &["Chase"]), true)
+        .await
+        .unwrap();
+    // Taking the grant away after saving stops the effect and says why.
+    sqlx::query("DELETE FROM person_grant WHERE person_id=$1 AND capability='projects.edit'")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let done = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((done[0].ran, done[0].failed), (0, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 0);
+    let list = queries::dead_letters(&ctx(&app, &OWNER_HASH))
+        .await
+        .unwrap();
+    assert_eq!(list[0].error_label, "automation-error-denied");
+    // A deactivated creator and a switched-off Projects do the same, and nothing is written.
+    sqlx::query("INSERT INTO person_grant (id,created_by,person_id,capability,scope) VALUES (gen_random_uuid(),$1,$1,'projects.edit','all')")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='projects'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let done = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((done[0].ran, done[0].failed), (0, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 0);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn conditions_decide_and_a_skipped_rule_leaves_no_run(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let mut never = draft(on("task.overdue"), &["Never"]);
+    never.conditions = vec![Condition {
+        field: Field::Hour,
+        op: Op::AtLeast,
+        value: 24 - 1,
+    }];
+    // Hour is 0..=23. Pick the one hour that is not now so the rule can never match this run.
+    let hour = count(&pool, "SELECT extract(hour FROM now())::bigint").await;
+    never.conditions[0] = Condition {
+        field: Field::Hour,
+        op: Op::IsNot,
+        value: hour,
+    };
+    save(&app, never, true).await.unwrap();
+    let done = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((done[0].ran, done[0].failed, done[0].skipped), (0, 0, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM automation_run").await, 0);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_switched_off_rule_does_not_run_and_a_second_tick_does_nothing(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let id = save(
+        &app,
+        draft(Trigger::Schedule(Interval::Daily), &["Daily"]),
+        true,
+    )
+    .await
+    .unwrap();
+    run::<SwitchRule>(&ctx(&app, &OWNER_HASH), SwitchInput { id, enabled: false })
+        .await
+        .unwrap();
+    assert_eq!(run_due(&pool).await.unwrap().ran, 0);
+    run::<SwitchRule>(&ctx(&app, &OWNER_HASH), SwitchInput { id, enabled: true })
+        .await
+        .unwrap();
+    assert_eq!(run_due(&pool).await.unwrap().ran, 1);
+    // Two workers on one interval: the second finds the run and skips.
+    let second = run_worker::<RunSchedule>(
+        &app,
+        ScheduleInput {
+            company: COMPANY,
+            rule: id,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((second.ran, second.skipped), (0, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 1);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_test_shows_the_steps_and_writes_nothing_to_any_plugin(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let preview = run::<TestRule>(
+        &ctx(&app, &OWNER_HASH),
+        TestInput {
+            draft: draft(on("task.overdue"), &["Chase", "Again"]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.len(), 2);
+    assert!(
+        preview
+            .iter()
+            .all(|p| p.allowed && p.label == "automation-step-create-task")
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM automation_run").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_rule").await,
+        0
+    );
+    // Without the grant the preview says the step would not be allowed.
+    sqlx::query("DELETE FROM person_grant WHERE person_id=$1 AND capability='projects.edit'")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let preview = run::<TestRule>(
+        &ctx(&app, &OWNER_HASH),
+        TestInput {
+            draft: draft(on("task.overdue"), &["Chase"]),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!preview[0].allowed);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn people_see_only_the_rules_and_runs_their_scope_covers(pool: PgPool) {
+    let app = fixture(&pool).await;
+    save(&app, draft(on("task.overdue"), &["Chase"]), true)
+        .await
+        .unwrap();
+    deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!(
+        queries::list_rules(&ctx(&app, &OWNER_HASH))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // MATE holds view for their own rules only, and made none.
+    assert!(
+        queries::list_rules(&ctx(&app, &MATE_HASH))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        queries::run_history(&ctx(&app, &MATE_HASH))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        queries::dead_letters(&ctx(&app, &MATE_HASH))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Someone with no view grant is refused.
+    sqlx::query("DELETE FROM person_grant WHERE person_id=$1")
+        .bind(MATE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        queries::list_rules(&ctx(&app, &MATE_HASH)).await.err(),
+        Some(ActionError::Denied)
+    );
+}

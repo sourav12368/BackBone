@@ -217,6 +217,7 @@ dependencies = [
  "axum",
  "backbone-cli",
  "backbone-core",
+ "backbone-plugin-automation",
  "backbone-plugin-finance",
  "backbone-plugin-leads",
  "backbone-plugin-my-work",
@@ -268,6 +269,18 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "backbone-plugin-automation"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

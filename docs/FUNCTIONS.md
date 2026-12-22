@@ -157,8 +157,12 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `automation.rule_save` | `automation.edit` | WHEN / IF / THEN rule from dropdowns | `rule.changed` |
-| `automation.rule_test` | `automation.edit` | Dry run against a sample record | — |
+| `automation.rule_save` | `automation.edit` | WHEN / IF / THEN rule from dropdowns; runs as the person who saved it | `rule.changed` |
+| `automation.rule_switch` | `automation.edit` | Turn a rule on or off | `rule.changed` |
+| `automation.rule_test` | `automation.edit` | Dry run: each step and whether the tester may do it; nothing written | — |
+| `automation.dead_letter_dismiss` | `automation.edit` | Mark a failed run as looked at | — |
+| `automation.rules_run` | event consumer | Run enabled rules for one delivered event | steps' events |
+| `automation.rule_run_scheduled` | event worker | Run one scheduled rule once per interval | steps' events |
 
 ## reports
 
