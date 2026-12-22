@@ -326,7 +326,7 @@ async fn detail(ctx: &Ctx<'_>, id: Uuid) -> Result<Screen, ActionError> {
                 ]
             })
             .collect(),
-        empty: "leads-empty",
+        empty: "leads-history-empty",
     });
     blocks.push(Block::Heading("leads-reassign"));
     blocks.push(form(

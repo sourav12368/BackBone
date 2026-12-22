@@ -611,6 +611,7 @@ leads-follow-up = Change the follow-up date
 leads-follow-up-submit = Save date
 leads-log = Contact log
 leads-log-submit = Log contact
+leads-history-empty = No contact logged yet.
 leads-contact-kind = Kind
 leads-contact-text = What was said
 leads-contact-call = Call

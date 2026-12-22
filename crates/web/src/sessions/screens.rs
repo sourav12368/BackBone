@@ -2486,7 +2486,14 @@ pub(super) async fn plugin_do(
         Ok((key, _)) => (
             StatusCode::SEE_OTHER,
             [
-                (header::LOCATION, format!("/app/{key}/{back}")),
+                (
+                    header::LOCATION,
+                    if back.is_empty() {
+                        format!("/app/{key}")
+                    } else {
+                        format!("/app/{key}/{back}")
+                    },
+                ),
                 (header::CACHE_CONTROL, "no-store".to_owned()),
             ],
         )
@@ -2651,7 +2658,14 @@ pub(super) async fn plugin_upload(
         Ok(()) => (
             StatusCode::SEE_OTHER,
             [
-                (header::LOCATION, format!("/app/{key}/{back}")),
+                (
+                    header::LOCATION,
+                    if back.is_empty() {
+                        format!("/app/{key}")
+                    } else {
+                        format!("/app/{key}/{back}")
+                    },
+                ),
                 (header::CACHE_CONTROL, "no-store".to_owned()),
             ],
         )
