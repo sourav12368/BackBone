@@ -3,6 +3,7 @@
 pub mod contact;
 pub mod lead;
 pub mod pipeline;
+pub mod stage_move;
 // Shared fixtures; later lead actions use the parts the pipeline tests do not.
 #[cfg(test)]
 #[allow(dead_code)]
