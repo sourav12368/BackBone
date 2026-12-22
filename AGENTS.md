@@ -29,7 +29,7 @@ Current phase: **build**. Writers and fixers build v1 end to end from [docs/BUIL
 | Role | Who | Does | May not |
 | --- | --- | --- | --- |
 | Orchestrator | Codex | Splits milestones into GitHub issues with acceptance criteria, assigns disjoint lanes, keeps docs current | Write feature code |
-| Auditor & integrator | Claude | Independently reruns the local gate on the reviewed head, audits issue PRs for bugs, security and rule breaks, merges them into `milestone/M<n>`, writes `docs/audits/`, runs the pre-launch audit (proposed [decision 0040](docs/decisions/0040-claude-audits-and-integrates.md)) | Write feature code for PRs it audits |
+| Auditor & integrator | Claude | Independently reruns the local gate on the reviewed head, audits issue PRs for bugs, security and rule breaks, merges them into `milestone/M<n>`, writes `docs/audits/`, runs the pre-launch audit ([decision 0040](docs/decisions/0040-claude-audits-and-integrates.md)) | Write feature code for PRs it audits |
 | Writers (up to 3) | Antigravity (`agy`) | Takes one issue at a time in a disjoint lane and worktree (`issue-<n>-<slug>`), writes code and tests, passes the local gate, opens a draft PR targeting `milestone/M<n>` | Touch files outside its lane, merge anything, decide owner items |
 | Fixer | `opencode` | Takes `bug` or `fix` issues, reproduces with a failing test first, fixes them, passes the local gate, opens a draft PR targeting `milestone/M<n>` | Add features or edit another agent's open branch |
 | Milestone publisher | Claude (same session as auditor) | Verifies a finished `milestone/M<n>` (reruns the local gate, spot-checks the audit), merges `milestone/M<n>` into `main` with a merge commit when asked by the owner, cleans up merged branches | Run unattended |

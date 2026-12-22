@@ -1,8 +1,8 @@
 # 0040: Claude audits and integrates issue PRs
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-22
-- Decided by: Owner asked for it in the project chat; recorded by Claude
+- Decided by: Owner, by replying "finish it" to the post recommending this decision on 2026-12-22
 
 ## Context
 
@@ -14,4 +14,4 @@ Claude audits issue PRs, reruns the local gate on the reviewed head, and squash-
 
 ## Consequences
 
-Roles in [AGENTS.md](../../AGENTS.md) and [REPOSITORY.md](../REPOSITORY.md) change as described. One agent now audits and merges, so the local gate rerun and the audit notes on each PR are the evidence. This record supersedes the auditor role in 0030 once the owner accepts it.
+Roles in [AGENTS.md](../../AGENTS.md) and [REPOSITORY.md](../REPOSITORY.md) change as described. One agent now audits and merges, so the local gate rerun and the audit notes on each PR are the evidence. This record supersedes the auditor role in 0030.
