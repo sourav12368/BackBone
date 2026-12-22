@@ -1559,7 +1559,7 @@ async fn rollback_concurrency_and_worker_restart_preserve_receipts_and_monotonic
             company_id: COMPANY_A,
             subscribers: None,
             limit: Some(1),
-            lease_ttl_ms: Some(25),
+            lease_ttl_ms: Some(1500),
         },
     )
     .await
@@ -1596,7 +1596,7 @@ async fn rollback_concurrency_and_worker_restart_preserve_receipts_and_monotonic
 
     // 3. Restart after crash-after-commit before ack: lease expires, worker reclaims (attempt 3),
     //    ConsumeTask returns duplicate=true with no second task effect, and ack succeeds.
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
     let reclaimed_2 = deliveries::claim(
         &app,
         ClaimInput {
