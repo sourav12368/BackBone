@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE whatsapp_message SET status='failed', failure=$2, lease_until=NULL,\n                            updated_at=now() WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b9ced1d28d52ab5b76a313430bd1bc1b8d09980bc8f8988364700862166846ed"
+}

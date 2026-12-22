@@ -2,14 +2,12 @@
 //! hands in, so the worker uses the SMTP relay and the tests use lettre's stub. Nothing here
 //! opens a connection by itself.
 //!
-//! Two gaps are kept in the open. `mark_sent` and `mark_failed` change only the status of a
-//! digest this plugin owns, but they run from the worker, which holds no session, so they
-//! are plain functions and not actions with an audit entry. `build_due` needs the session of
-//! a person who may act for each schedule, because decision 0033 has no scheduled authority
-//! for this plugin. Both close when core gains one.
-use crate::actions::{DigestBuild, DigestWhatsappSend};
+//! Building and marking digests are system actions (decision 0046), so the worker needs no
+//! session: it calls `run_system::<DigestBuildDue>`, delivers, and records each outcome with
+//! `reports.digest_mark`. Nothing here writes a digest around an action.
+use crate::actions::{DigestMark, DigestWhatsappSend, MarkInput, Outcome, WhatsappInput};
 use crate::queries::{KINDS, kind_label};
-use backbone_core::actions::{ActionError, Ctx, run};
+use backbone_core::actions::{ActionError, run_system};
 use backbone_core::brand::Kit;
 use lettre::message::Mailbox;
 use lettre::{AsyncTransport, Message};
@@ -116,28 +114,14 @@ pub async fn due_digests(pool: &PgPool, limit: i64) -> Result<Vec<Digest>, Actio
         .collect())
 }
 
-/// Record that a queued digest went out. Returns false when it was not queued, so a second
-/// worker that raced this one does nothing.
-pub async fn mark_sent(pool: &PgPool, digest: Uuid) -> Result<bool, ActionError> {
-    finish(pool, digest, "sent").await
-}
-
-/// Record that a queued digest could not be sent. It is not retried.
-pub async fn mark_failed(pool: &PgPool, digest: Uuid) -> Result<bool, ActionError> {
-    finish(pool, digest, "failed").await
-}
-
-async fn finish(pool: &PgPool, digest: Uuid, status: &str) -> Result<bool, ActionError> {
-    let done = sqlx::query!(
-        "UPDATE reports_digest
-         SET status=$2, sent_at=CASE WHEN $2='sent' THEN now() END, updated_at=now()
-         WHERE id=$1 AND status='queued'",
-        digest,
-        status
-    )
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() == 1)
+/// Record how delivering a queued digest went, through `reports.digest_mark`. Returns false
+/// when it was not queued, so a second worker that raced this one does nothing.
+pub async fn mark(pool: &PgPool, digest: Uuid, outcome: Outcome) -> Result<bool, ActionError> {
+    match run_system::<DigestMark>(pool, MarkInput { digest, outcome }).await {
+        Ok(()) => Ok(true),
+        Err(ActionError::NotFound) => Ok(false),
+        Err(other) => Err(other),
+    }
 }
 
 /// Send one email digest through `transport` and record the result. A send that takes more
@@ -166,11 +150,8 @@ pub async fn send_email<T: AsyncTransport + Sync>(
         }
         _ => false,
     };
-    if sent {
-        mark_sent(pool, digest.id).await?;
-    } else {
-        mark_failed(pool, digest.id).await?;
-    }
+    let outcome = if sent { Outcome::Sent } else { Outcome::Failed };
+    mark(pool, digest.id, outcome).await?;
     Ok(sent)
 }
 
@@ -203,52 +184,37 @@ pub async fn deliver_emails<T: AsyncTransport + Sync>(
     Ok(pass)
 }
 
-/// Deliver every queued digest: email through `transport`, WhatsApp through the
-/// `whatsapp.digest_send` call under `ctx`. A failure marks that digest failed and goes on.
-pub async fn deliver_queued<T: AsyncTransport + Sync>(
-    ctx: &Ctx<'_>,
-    transport: &T,
-    from: &Mailbox,
-    kit: &Kit,
-) -> Result<Pass, ActionError> {
-    let mut pass = deliver_emails(ctx.pool, transport, from, kit).await?;
-    for digest in due_digests(ctx.pool, 100).await? {
+/// Deliver every queued WhatsApp digest through the system action
+/// `reports.digest_whatsapp_send`, which sends only to a number that opted in. A refusal marks
+/// that digest failed and goes on. Needs no session and no mail relay.
+pub async fn deliver_whatsapp(pool: &PgPool) -> Result<Pass, ActionError> {
+    let mut pass = Pass::default();
+    for digest in due_digests(pool, 100).await? {
         if digest.channel != "whatsapp" {
             continue;
         }
-        let input = crate::actions::WhatsappInput { digest: digest.id };
-        if run::<DigestWhatsappSend>(ctx, input).await.is_ok() {
+        let input = WhatsappInput { digest: digest.id };
+        if run_system::<DigestWhatsappSend>(pool, input).await.is_ok() {
             pass.sent += 1;
         } else {
-            mark_failed(ctx.pool, digest.id).await?;
+            mark(pool, digest.id, Outcome::Failed).await?;
             pass.failed += 1;
         }
     }
     Ok(pass)
 }
 
-/// Build every digest that is due among the schedules the caller may act for (their own, or
-/// everyone's with All scope). Returns how many new digests were made; a schedule already
-/// built for its period adds nothing.
-pub async fn build_due(ctx: &Ctx<'_>) -> Result<usize, ActionError> {
-    let schedules = sqlx::query_scalar!(
-        r#"SELECT s.id FROM reports_digest_schedule s
-           WHERE s.enabled AND s.company_id = (
-               SELECT p.company_id FROM session x JOIN person p ON p.id = x.person_id
-               WHERE x.token_hash = $1 AND x.expires_at > clock_timestamp())
-           ORDER BY s.id"#,
-        &ctx.session_hash[..]
-    )
-    .fetch_all(ctx.pool)
-    .await?;
-    let mut made = 0;
-    for schedule in schedules {
-        match run::<DigestBuild>(ctx, crate::actions::BuildInput { schedule }).await {
-            Ok(Some(_)) => made += 1,
-            // Not theirs to build, or not due: the next pass looks again.
-            Ok(None) | Err(ActionError::Denied | ActionError::NotFound) => {}
-            Err(other) => return Err(other),
-        }
-    }
-    Ok(made)
+/// Deliver every queued digest: email through `transport`, then WhatsApp.
+pub async fn deliver_queued<T: AsyncTransport + Sync>(
+    pool: &PgPool,
+    transport: &T,
+    from: &Mailbox,
+    kit: &Kit,
+) -> Result<Pass, ActionError> {
+    let email = deliver_emails(pool, transport, from, kit).await?;
+    let whatsapp = deliver_whatsapp(pool).await?;
+    Ok(Pass {
+        sent: email.sent + whatsapp.sent,
+        failed: email.failed + whatsapp.failed,
+    })
 }

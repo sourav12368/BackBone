@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE marketing_permission SET withdrawn_at=now(), updated_at=now()\n         WHERE company_id=$1 AND channel=$2 AND identifier_hash=$3 AND withdrawn_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1b60930f89a13cb722c43899222269c3da296ebafe6ffef7a3cd9fe13c1cc87"
+}

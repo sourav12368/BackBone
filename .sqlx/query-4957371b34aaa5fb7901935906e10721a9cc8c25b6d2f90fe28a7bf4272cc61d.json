@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO whatsapp_message\n                        (id, created_by, company_id, contact_id, direction, kind, body, provider_id, status)\n                     VALUES ($1,$2,$3,$4,'in','text',$5,$6,'received')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4957371b34aaa5fb7901935906e10721a9cc8c25b6d2f90fe28a7bf4272cc61d"
+}
