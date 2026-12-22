@@ -1,0 +1,162 @@
+//! The My Work screens (decisions 0031 and 0039): your own tasks grouped by when they are
+//! due, and a manager's view of their team's. The groups come from the task projection;
+//! titles and names are read live, for only the people and tasks the caller may already see.
+use super::{
+    PersonalTaskQuery, TaskReference, TeamTaskQuery, personal_task_groups, team_task_groups,
+};
+use backbone_core::actions::{ActionError, Ctx};
+use backbone_core::screens::{Block, Cell, Screen, ScreenFuture};
+use backbone_plugin_projects::queries::{TaskFilter, list_tasks};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+const GROUPS: [&str; 4] = [
+    "my-work-overdue",
+    "my-work-today",
+    "my-work-this-week",
+    "my-work-this-month",
+];
+
+/// Titles of the given tasks, for those the caller can see. An id that is not visible is
+/// simply missing, and the row shows no title.
+async fn titles(
+    ctx: &Ctx<'_>,
+    tasks: &[&TaskReference],
+) -> Result<HashMap<Uuid, String>, ActionError> {
+    if tasks.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = list_tasks(
+        ctx,
+        TaskFilter {
+            ids: Some(tasks.iter().map(|t| t.id).collect()),
+            ..TaskFilter::default()
+        },
+    )
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.title)).collect())
+}
+
+async fn names(ctx: &Ctx<'_>, people: Vec<Uuid>) -> Result<HashMap<Uuid, String>, ActionError> {
+    if people.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query!(
+        "SELECT id, name FROM person
+         WHERE id = ANY($1) AND status = 'active' AND anonymized_at IS NULL",
+        &people
+    )
+    .fetch_all(ctx.pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+fn table(
+    head: Vec<&'static str>,
+    tasks: &[TaskReference],
+    titles: &HashMap<Uuid, String>,
+    names: Option<&HashMap<Uuid, String>>,
+) -> Block {
+    let rows = tasks
+        .iter()
+        .map(|task| {
+            let mut row = vec![Cell::Text(
+                titles.get(&task.id).cloned().unwrap_or_default(),
+            )];
+            if let Some(names) = names {
+                row.push(Cell::Text(
+                    names.get(&task.assignee).cloned().unwrap_or_default(),
+                ));
+            }
+            row.push(Cell::Text(task.due_on.clone()));
+            row
+        })
+        .collect();
+    Block::Table {
+        head,
+        rows,
+        empty: "my-work-empty",
+    }
+}
+
+fn blocks(
+    groups: [&[TaskReference]; 4],
+    titles: &HashMap<Uuid, String>,
+    names: Option<&HashMap<Uuid, String>>,
+) -> Vec<Block> {
+    let head = if names.is_some() {
+        vec!["my-work-col-task", "my-work-col-person", "my-work-col-due"]
+    } else {
+        vec!["my-work-col-task", "my-work-col-due"]
+    };
+    let mut out = Vec::new();
+    for (label, tasks) in GROUPS.iter().zip(groups) {
+        out.push(Block::Heading(label));
+        out.push(table(head.clone(), tasks, titles, names));
+    }
+    out
+}
+
+async fn personal(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
+    let page = personal_task_groups(ctx, PersonalTaskQuery::default()).await?;
+    let g = &page.groups;
+    let all: Vec<&TaskReference> = [&g.overdue, &g.today, &g.this_week, &g.this_month]
+        .into_iter()
+        .flatten()
+        .collect();
+    let titles = titles(ctx, &all).await?;
+    let mut out = vec![
+        Block::Text("my-work-intro"),
+        Block::Link {
+            label: "my-work-team-title",
+            to: "team".to_owned(),
+        },
+    ];
+    out.extend(blocks(
+        [&g.overdue, &g.today, &g.this_week, &g.this_month],
+        &titles,
+        None,
+    ));
+    Ok(Screen {
+        title: "my-work-title",
+        blocks: out,
+    })
+}
+
+async fn team(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
+    let page = team_task_groups(ctx, TeamTaskQuery::default()).await?;
+    let g = &page.groups;
+    let all: Vec<&TaskReference> = [&g.overdue, &g.today, &g.this_week, &g.this_month]
+        .into_iter()
+        .flatten()
+        .collect();
+    let titles = titles(ctx, &all).await?;
+    let names = names(ctx, all.iter().map(|t| t.assignee).collect()).await?;
+    let mut out = vec![
+        Block::Text("my-work-team-intro"),
+        Block::Link {
+            label: "my-work-title",
+            to: String::new(),
+        },
+    ];
+    out.extend(blocks(
+        [&g.overdue, &g.today, &g.this_week, &g.this_month],
+        &titles,
+        Some(&names),
+    ));
+    Ok(Screen {
+        title: "my-work-team-title",
+        blocks: out,
+    })
+}
+
+/// `/app/my_work` and `/app/my_work/team`.
+pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
+    Box::pin(async move {
+        match path {
+            "" => personal(ctx).await,
+            "team" => team(ctx).await,
+            _ => Err(ActionError::NotFound),
+        }
+    })
+}

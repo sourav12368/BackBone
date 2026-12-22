@@ -1212,10 +1212,22 @@ mod tests {
         assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
 
         let rows: Vec<(Uuid, String, Option<String>)> =
-            sqlx::query_as("SELECT id, status, error_code FROM event_delivery ORDER BY id")
+            // My Work now also subscribes to task events; its fan-out rows are not under test.
+            sqlx::query_as(
+                "SELECT id, status, error_code FROM event_delivery
+                 WHERE subscriber <> 'my_work' ORDER BY id",
+            )
+            .fetch_all(&pool)
+                .await
+                .unwrap();
+        // The same events also fan out to My Work, which listens to task events: those rows
+        // exist and stay pending because this registry has no handler for them.
+        let my_work: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM event_delivery WHERE subscriber = 'my_work'")
                 .fetch_all(&pool)
                 .await
                 .unwrap();
+        assert!(!my_work.is_empty() && my_work.iter().all(|s| s == "pending"));
         for (id, status, err_code) in &rows {
             assert_eq!(status, "quarantined");
             if *id == d_unknown {
