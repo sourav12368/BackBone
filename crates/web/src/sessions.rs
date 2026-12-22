@@ -169,7 +169,7 @@ pub(crate) fn build(
         .route("/admin/gdpr", get(screens::gdpr_tools))
         .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
-        .route("/app/{id}/{page}", get(screens::plugin_page))
+        .route("/app/{id}/{*page}", get(screens::plugin_page))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))
         .route("/theme", post(switch_theme))

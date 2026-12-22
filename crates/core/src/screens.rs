@@ -17,8 +17,12 @@ pub enum Cell {
 pub enum Block {
     /// A section heading, as a label key.
     Heading(&'static str),
+    /// A heading made from data, such as a date.
+    Section(Cell),
     /// A plain paragraph, as a label key.
     Text(&'static str),
+    /// A link to another page of the same plugin. `to` is the part after `/app/{id}/`.
+    Link { label: &'static str, to: String },
     /// A table. `empty` is the label shown when there are no rows.
     Table {
         head: Vec<&'static str>,

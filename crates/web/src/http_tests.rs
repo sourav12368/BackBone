@@ -4492,14 +4492,25 @@ fn sample_screen<'a>(
         match path {
             "" | "list" => Ok(Screen {
                 title: "projects-tasks-title",
-                blocks: vec![Block::Table {
-                    head: vec!["projects-col-task", "projects-col-status"],
-                    rows: vec![vec![
-                        Cell::Text("<b>Book</b> the venue".into()),
-                        Cell::Label("projects-status-doing"),
-                    ]],
-                    empty: "projects-tasks-empty",
-                }],
+                blocks: vec![
+                    Block::Section(Cell::Text("2027-01-15".into())),
+                    Block::Link {
+                        label: "projects-calendar-next",
+                        to: "calendar/2027-02".into(),
+                    },
+                    Block::Link {
+                        label: "projects-calendar-previous",
+                        to: "../evil\"><script>".into(),
+                    },
+                    Block::Table {
+                        head: vec!["projects-col-task", "projects-col-status"],
+                        rows: vec![vec![
+                            Cell::Text("<b>Book</b> the venue".into()),
+                            Cell::Label("projects-status-doing"),
+                        ]],
+                        empty: "projects-tasks-empty",
+                    },
+                ],
             }),
             "empty" => Ok(Screen {
                 title: "projects-tasks-title",
@@ -4547,7 +4558,16 @@ async fn a_plugin_screen_renders_escaped_rows_and_refuses_unknown_denied_and_dis
         assert!(html.contains("&lt;b&gt;Book&lt;/b&gt; the venue"));
         assert!(!html.contains("<b>Book</b>"));
         assert!(html.contains("Doing"));
+        assert!(html.contains("2027-01-15"));
+        assert!(html.contains(r#"href="/app/leads/calendar/2027-02""#));
+        assert!(!html.contains("evil"));
     }
+    let (status, _) = body_text(&router, "/app/leads/calendar/2027-02", Some(&cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the sample plugin has no such page"
+    );
     let (status, html) = body_text(&router, "/app/leads/empty", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("No tasks yet"));
