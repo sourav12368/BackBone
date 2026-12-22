@@ -311,6 +311,7 @@ fn plugin_failure(error: ActionError) -> StatusCode {
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::PluginDisabled => StatusCode::NOT_FOUND,
         ActionError::Invalid => StatusCode::BAD_REQUEST,
+        ActionError::Conflict => StatusCode::CONFLICT,
         _ => StatusCode::FORBIDDEN,
     }
 }

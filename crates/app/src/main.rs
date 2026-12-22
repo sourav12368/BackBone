@@ -53,6 +53,10 @@ async fn start() -> std::io::Result<()> {
             backbone_core::actions::intake::FieldKey::from_hex(&k)
                 .map_err(|_| std::io::Error::other("auth.config"))
         })?;
+    let field_key_hex = std::env::var("FIELD_KEY").unwrap_or_default();
+    if let Ok(copy) = backbone_core::actions::intake::FieldKey::from_hex(&field_key_hex) {
+        backbone_core::actions::intake::install_field_key(copy);
+    }
     let routes = backbone_web::router(pool.clone())?.merge(intake::routes(pool.clone(), field_key));
     backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
     plugins::start_files(pool.clone()).map_err(|_| std::io::Error::other("files.stores"))?;
