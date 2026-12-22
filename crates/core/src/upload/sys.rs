@@ -408,7 +408,8 @@ fn map_errno(err: rustix::io::Errno) -> UploadError {
 }
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
+// Field widths differ by platform (u16 mode on macOS, u32 on Linux).
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
 fn map_stat_to_entry(st: &rustix::fs::Stat) -> EntryStat {
     use rustix::fs::FileType;
     let kind = match FileType::from_raw_mode(st.st_mode) {
@@ -428,7 +429,8 @@ fn map_stat_to_entry(st: &rustix::fs::Stat) -> EntryStat {
 }
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
+// Field widths differ by platform (u16 mode on macOS, u32 on Linux).
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
 fn map_stat_to_file(st: &rustix::fs::Stat) -> Result<FileStat, UploadError> {
     let size = u64::try_from(st.st_size).map_err(|_| UploadError::UntrustedObject)?;
     Ok(FileStat {
