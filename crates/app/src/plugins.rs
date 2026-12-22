@@ -45,6 +45,10 @@ pub fn register_screens() {
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::screen,
     );
+    backbone_core::screens::register_actions(
+        backbone_plugin_projects::ID,
+        backbone_plugin_projects::screens::act,
+    );
 }
 
 #[cfg(test)]

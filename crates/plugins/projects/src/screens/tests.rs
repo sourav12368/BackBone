@@ -64,7 +64,7 @@ async fn the_home_screen_lists_the_callers_tasks_and_marks_the_overdue_one(pool:
     );
     assert_eq!(
         screen.blocks.len(),
-        7,
+        8,
         "the same screen answers the tasks path"
     );
     assert_eq!(
@@ -194,4 +194,133 @@ async fn a_filter_never_shows_a_task_the_caller_may_not_see(pool: PgPool) {
     for path in ["tasks", "tasks/overdue", &format!("tasks/assignee/{OWNER}")] {
         assert_eq!(rows_of(&screen(&c, path).await.unwrap()), 0, "{path}");
     }
+}
+
+async fn only_task(pool: &PgPool) -> uuid::Uuid {
+    sqlx::query_scalar("SELECT id FROM projects_task")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn status_events_audit(pool: &PgPool, task: uuid::Uuid) -> (String, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT status FROM projects_task WHERE id=$1),
+                (SELECT count(*) FROM event WHERE kind='task.moved'),
+                (SELECT count(*) FROM audit_entry WHERE action='projects.task_move')",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn form(fields: &[(&str, &str)]) -> Vec<(String, String)> {
+    fields
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_board_has_a_column_per_status_and_a_move_writes_once(pool: PgPool) {
+    fixture(&pool, "own").await;
+    view_grant(&pool, OWNER).await;
+    one_task(&pool, "2030-01-01").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let task = only_task(&pool).await;
+    let cards = |screen: &Screen| -> Vec<(String, usize)> {
+        let Some(Block::Board { columns, .. }) = screen.blocks.last() else {
+            panic!("a board comes last");
+        };
+        columns
+            .iter()
+            .map(|column| (column.key.to_owned(), column.cards.len()))
+            .collect()
+    };
+    let before = screen(&c, "board").await.unwrap();
+    assert_eq!(before.title, "projects-board-title");
+    assert_eq!(
+        cards(&before),
+        [("todo".into(), 1), ("doing".into(), 0), ("done".into(), 0)]
+    );
+    let id = task.to_string();
+    let moved = act(&c, "task_move", &form(&[("task", &id), ("to", "doing")]))
+        .await
+        .unwrap();
+    assert_eq!(moved, "doing");
+    assert_eq!(
+        status_events_audit(&pool, task).await,
+        ("doing".into(), 1, 1)
+    );
+    assert_eq!(
+        cards(&screen(&c, "board").await.unwrap()),
+        [("todo".into(), 0), ("doing".into(), 1), ("done".into(), 0)]
+    );
+    // Dropping a card where it already is changes nothing and writes no event.
+    act(&c, "task_move", &form(&[("task", &id), ("to", "doing")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_events_audit(&pool, task).await,
+        ("doing".into(), 1, 2)
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_refused_move_changes_nothing(pool: PgPool) {
+    fixture(&pool, "own").await;
+    view_grant(&pool, OWNER).await;
+    one_task(&pool, "2030-01-01").await;
+    let task = only_task(&pool).await;
+    let id = task.to_string();
+    let c = ctx(&pool, &OWNER_HASH);
+    let missing = uuid::Uuid::now_v7().to_string();
+    type Fields = Vec<(String, String)>;
+    let cases: [(&str, Fields, ActionError); 7] = [
+        (
+            "task_move",
+            form(&[("task", &id), ("to", "later")]),
+            ActionError::Invalid,
+        ),
+        (
+            "task_move",
+            form(&[("task", "not-an-id"), ("to", "done")]),
+            ActionError::Invalid,
+        ),
+        ("task_move", form(&[("to", "done")]), ActionError::Invalid),
+        ("task_move", form(&[("task", &id)]), ActionError::Invalid),
+        (
+            "task_move",
+            form(&[("task", &id), ("task", &id), ("to", "done")]),
+            ActionError::Invalid,
+        ),
+        (
+            "task_move",
+            form(&[("task", &missing), ("to", "done")]),
+            ActionError::NotFound,
+        ),
+        (
+            "something_else",
+            form(&[("task", &id), ("to", "done")]),
+            ActionError::NotFound,
+        ),
+    ];
+    for (name, fields, wanted) in cases {
+        assert_eq!(
+            act(&c, name, &fields).await.err(),
+            Some(wanted),
+            "{name} {fields:?}"
+        );
+    }
+    // Someone who is not on the project may not move its card, and learns nothing about it.
+    let mate = ctx(&pool, &MATE_HASH);
+    assert!(matches!(
+        act(&mate, "task_move", &form(&[("task", &id), ("to", "done")])).await,
+        Err(ActionError::Denied | ActionError::NotFound)
+    ));
+    assert_eq!(
+        status_events_audit(&pool, task).await,
+        ("todo".into(), 0, 0)
+    );
 }

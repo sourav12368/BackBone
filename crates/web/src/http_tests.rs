@@ -42,6 +42,14 @@ struct Call<'a> {
     cookie: Option<&'a str>,
     origins: Vec<&'a str>,
     body: &'a str,
+    accept: Option<&'a str>,
+}
+
+impl Call<'_> {
+    fn wants_json(mut self) -> Self {
+        self.accept = Some("application/json");
+        self
+    }
 }
 
 fn get<'a>(path: &'a str, cookie: Option<&'a str>) -> Call<'a> {
@@ -51,6 +59,7 @@ fn get<'a>(path: &'a str, cookie: Option<&'a str>) -> Call<'a> {
         cookie,
         origins: Vec::new(),
         body: "",
+        accept: None,
     }
 }
 
@@ -66,6 +75,7 @@ fn post<'a>(
         cookie,
         origins,
         body,
+        accept: None,
     }
 }
 
@@ -81,6 +91,9 @@ async fn send_bytes(app: &Router, call: Call<'_>) -> (StatusCode, HeaderMap, Vec
     }
     for origin in call.origins {
         request = request.header(header::ORIGIN, origin);
+    }
+    if let Some(accept) = call.accept {
+        request = request.header(header::ACCEPT, accept);
     }
     let request = request
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -4579,4 +4592,186 @@ async fn a_plugin_screen_renders_escaped_rows_and_refuses_unknown_denied_and_dis
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = body_text(&router, "/app/unknown/list", Some(&cookie)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn board_screen<'a>(
+    _: &'a backbone_core::actions::Ctx<'a>,
+    _: &'a str,
+) -> backbone_core::screens::ScreenFuture<'a> {
+    use backbone_core::screens::{Block, BoardCard, BoardColumn, Screen};
+    Box::pin(async {
+        let column = |key: &'static str, label: &'static str, cards: Vec<BoardCard>| BoardColumn {
+            key,
+            label,
+            cards,
+        };
+        Ok(Screen {
+            title: "projects-board-title",
+            blocks: vec![Block::Board {
+                action: "move",
+                id_field: "task",
+                column_field: "to",
+                columns: vec![
+                    column(
+                        "todo",
+                        "projects-status-todo",
+                        vec![BoardCard {
+                            id: "card-1".into(),
+                            title: "<b>Book</b> the venue".into(),
+                        }],
+                    ),
+                    column("doing", "projects-status-doing", Vec::new()),
+                    column("done", "projects-status-done", Vec::new()),
+                ],
+            }],
+        })
+    })
+}
+
+fn board_action<'a>(
+    _: &'a backbone_core::actions::Ctx<'a>,
+    name: &'a str,
+    form: &'a [(String, String)],
+) -> backbone_core::screens::ScreenActionFuture<'a> {
+    use backbone_core::actions::ActionError;
+    Box::pin(async move {
+        // The plugin never sees `back`, and sees every other field in order.
+        assert!(form.iter().all(|(key, _)| key != "back"));
+        match (name, form) {
+            ("move", [(task, id), (to, column)]) if task == "task" && to == "to" => {
+                match (id.as_str(), column.as_str()) {
+                    ("card-1", "doing" | "done") => Ok(column.clone()),
+                    ("card-1", _) => Err(ActionError::Invalid),
+                    ("locked", _) => Err(ActionError::Denied),
+                    _ => Err(ActionError::NotFound),
+                }
+            }
+            ("move", _) => Err(ActionError::Invalid),
+            _ => Err(ActionError::NotFound),
+        }
+    })
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(pool: PgPool) {
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+    backbone_core::screens::register("reports", board_screen);
+    backbone_core::screens::register_actions("reports", board_action);
+    let uri = "/app/reports/do/move";
+    // Switched off: not reachable, and nothing is run.
+    let (status, _) = send(
+        &router,
+        post(uri, Some(&cookie), vec![ORIGIN], "task=card-1&to=doing").wants_json(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for plugin in ["my_work", "reports"] {
+        let (status, _) = send(
+            &router,
+            post(
+                "/api/plugins",
+                Some(&cookie),
+                vec![ORIGIN],
+                &format!("plugin={plugin}&enabled=true"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    // The page: one form per card, escaped title, one script from this origin, and a policy
+    // that allows that script and only this origin's requests.
+    let (status, headers, bytes) =
+        send_bytes(&router, get("/app/reports/board", Some(&cookie))).await;
+    let html = String::from_utf8(bytes).unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("&lt;b&gt;Book&lt;/b&gt; the venue"));
+    assert!(!html.contains("<b>Book</b>"));
+    assert!(html.contains(r#"action="/app/reports/do/move""#));
+    assert_eq!(html.matches("/assets/board.js").count(), 1);
+    assert!(html.contains(r#"name="to" value="doing""#));
+    assert!(!html.contains(r#"<button class="btn btn-xs" type="submit" name="to" value="todo""#));
+    let policy = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(policy.contains("script-src 'self'") && policy.contains("connect-src 'self'"));
+    assert!(!policy.contains("unsafe"));
+    // A page without a board keeps the strict policy.
+    let (_, headers, _) = send_bytes(&router, get("/menu", Some(&cookie))).await;
+    let policy = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(!policy.contains("script-src") && !policy.contains("connect-src"));
+    // The script itself.
+    let (status, headers, bytes) = send_bytes(&router, get("/assets/board.js", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert!(String::from_utf8(bytes).unwrap().contains("data-board"));
+
+    // A script move gets the column the plugin reports.
+    let (status, _, bytes) = send_bytes(
+        &router,
+        post(uri, Some(&cookie), vec![ORIGIN], "task=card-1&to=doing").wants_json(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(String::from_utf8(bytes).unwrap(), r#"{"column":"doing"}"#);
+    // A plain form is redirected back to a page of the same plugin, and only to one.
+    for (back, location) in [
+        ("board", "/app/reports/board"),
+        ("", "/app/reports/"),
+        ("//evil.example", "/app/reports/"),
+        ("..%2F..%2Fevil", "/app/reports/"),
+    ] {
+        let body = format!("task=card-1&to=done&back={back}");
+        let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{back}");
+        assert_eq!(headers[header::LOCATION], location, "{back}");
+    }
+    // Refusals: the plugin's own answers pass through, nothing else is run.
+    for (body, wanted) in [
+        ("task=card-1&to=nowhere", StatusCode::BAD_REQUEST),
+        ("task=locked&to=doing", StatusCode::FORBIDDEN),
+        ("task=gone&to=doing", StatusCode::NOT_FOUND),
+        ("to=doing", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) = send(
+            &router,
+            post(uri, Some(&cookie), vec![ORIGIN], body).wants_json(),
+        )
+        .await;
+        assert_eq!(status, wanted, "{body}");
+    }
+    let (status, _) = send(
+        &router,
+        post(
+            "/app/reports/do/other",
+            Some(&cookie),
+            vec![ORIGIN],
+            "task=card-1&to=done",
+        )
+        .wants_json(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // No origin or a foreign one, and no session, run nothing.
+    for origins in [vec![], vec!["https://evil.example"]] {
+        let (status, _) = send(
+            &router,
+            post(uri, Some(&cookie), origins, "task=card-1&to=doing").wants_json(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _) = send(
+        &router,
+        post(uri, None, vec![ORIGIN], "task=card-1&to=doing").wants_json(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
