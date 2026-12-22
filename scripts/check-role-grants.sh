@@ -250,9 +250,14 @@ verify_leads_grants() {
     expect_app_denied "duplicate UPDATE" "UPDATE leads_duplicate SET matched_on = 'phone';"
     expect_app_denied "duplicate DELETE" "DELETE FROM leads_duplicate;"
     expect_app_denied "duplicate TRUNCATE" "TRUNCATE leads_duplicate;"
+    run_app_sql "INSERT INTO leads_contact (id, created_by, lead_id, kind, note, happened_on)
+                 VALUES (gen_random_uuid(), '$person_id', '$lead_id', 'call', 'Rang about the date', '2027-01-04');" >/dev/null
+    expect_app_denied "contact UPDATE" "UPDATE leads_contact SET note = 'x';"
+    expect_app_denied "contact DELETE" "DELETE FROM leads_contact;"
+    expect_app_denied "contact TRUNCATE" "TRUNCATE leads_contact;"
     # The check runs again after the upgrade path; start that run from empty tables.
     "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
-        DELETE FROM leads_duplicate; DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
+        DELETE FROM leads_contact; DELETE FROM leads_duplicate; DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
 }
 
 verify_projects_grants() {
@@ -461,7 +466,7 @@ verify_disposable_connection
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log TO app;
-GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate TO app;
+GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate, leads_contact TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL

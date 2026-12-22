@@ -18,5 +18,5 @@ section = "plugin-leads"
 icon = "leads"
 
 [events]
-publishes = ["lead.created","lead.stage_changed","followup.due","followup.missed"]
+publishes = ["lead.created","lead.duplicate_flagged","lead.stage_changed","lead.contacted","followup.set","followup.due","followup.missed"]
 listens = ["whatsapp.message_received"]

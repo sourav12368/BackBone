@@ -2,9 +2,11 @@
 
 pub mod assign;
 pub mod contact;
+pub mod contact_log;
 pub mod duplicates;
 pub mod lead;
 pub mod pipeline;
+pub mod radar;
 pub mod stage_move;
 // Shared fixtures; later lead actions use the parts the pipeline tests do not.
 #[cfg(test)]

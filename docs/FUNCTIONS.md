@@ -118,9 +118,9 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `leads.ingest_meta` | system (webhook, signature verified) | Fetch lead from Meta by id, dedupe, assign | `lead.created` |
 | `leads.ingest_form` | system (signed source token) | Web form or CSV import, dedupe, assign | `lead.created` |
 | `leads.stage_move` | `leads.edit` (Own/Team/All) | Moves stage; requires next follow-up unless closed | `lead.stage_changed` |
-| `leads.followup_set` | `leads.edit` | Sets next follow-up date and type | `followup.due` (when due) |
-| `leads.log_contact` | `leads.edit` | Call, message or meeting note | `lead.contacted` |
-| `leads.radar` | `leads.view` | Leads and follow-ups going cold, by owner | — |
+| `leads.followup_set` | `leads.edit` | Sets the next follow-up date (today or later) on an open lead. A closed lead is refused | `followup.set` (`followup.due` when due) |
+| `leads.log_contact` | `leads.edit` | Logs a call, message, meeting or note with a date that is today or earlier. Does not move the follow-up | `lead.contacted` |
+| `leads.radar` | `leads.view` (Own/Team/All) | Open leads in scope whose follow-up is overdue or that have had no contact for 14 days, oldest follow-up first | — |
 
 ## people
 

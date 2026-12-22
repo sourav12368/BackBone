@@ -243,6 +243,11 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, lead_id, other_id, matched_on, created_at) ON leads_duplicate TO app';
         EXECUTE 'GRANT INSERT (id, created_by, lead_id, other_id, matched_on) ON leads_duplicate TO app';
     END IF;
+    IF to_regclass('public.leads_contact') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_contact FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, lead_id, kind, note, happened_on, created_at) ON leads_contact TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, lead_id, kind, note, happened_on) ON leads_contact TO app';
+    END IF;
 END
 $$;
 
