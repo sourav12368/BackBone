@@ -3,6 +3,7 @@ pub mod actions;
 pub mod mail;
 pub mod pdf;
 pub mod queries;
+pub mod screens;
 #[cfg(test)]
 #[allow(dead_code)]
 mod testing;

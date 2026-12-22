@@ -46,6 +46,7 @@ async fn start() -> std::io::Result<()> {
     plugins::register_calls()?;
     let routes = backbone_web::router(pool.clone())?;
     backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
+    plugins::start_finance_mail(pool.clone());
     plugins::start_scheduler(pool);
     axum::serve(
         listener,

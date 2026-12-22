@@ -309,3 +309,44 @@ async fn fetch(
         .collect::<Result<_, sqlx::Error>>()
         .map_err(Into::into)
 }
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CustomerRow {
+    pub id: Uuid,
+    pub name: String,
+    pub email: Option<String>,
+    pub country: String,
+    pub reverse_charge: bool,
+}
+
+/// Customers the caller may see (own, team or all by the customer's owner), by name, at most 200.
+pub async fn list_customers(ctx: &Ctx<'_>) -> Result<Vec<CustomerRow>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let rows = sqlx::query(
+        "SELECT i.id, i.name, i.email, i.country, i.reverse_charge
+         FROM finance_customer i JOIN person me ON me.id = $1 AND me.company_id = i.company_id
+         WHERE ($2 = 'all' OR i.owner_id = $1
+           OR ($2 = 'team' AND EXISTS (
+                SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                WHERE a.person_id = $1 AND b.person_id = i.owner_id)))
+         ORDER BY lower(i.name), i.id LIMIT 200",
+    )
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(CustomerRow {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                email: r.try_get("email")?,
+                country: r.try_get("country")?,
+                reverse_charge: r.try_get("reverse_charge")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(Into::into)
+}

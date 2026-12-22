@@ -19,3 +19,4 @@ backbone-plugin-people.workspace = true
 backbone-plugin-payroll.workspace = true
 backbone-plugin-finance.workspace = true
 uuid.workspace = true
+lettre.workspace = true

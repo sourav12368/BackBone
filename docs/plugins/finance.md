@@ -48,3 +48,9 @@ A recurring template (`finance_recurring` and `finance_recurring_line`) says wha
 - Balance and status are never stored. Balance is the gross total minus the payments. Status is derived: `draft`; `credited` (a credit record exists); `paid` (balance 0); `overdue` (issued, balance above 0, due before today in the company timezone, so due today is not overdue); otherwise `unpaid`. A credit record lists with status `credit` and balance 0.
 - `queries::list_invoices` (filter by status and customer, at most 200) and `queries::get_balance` need `finance.view` and filter by the invoice owner in SQL: `own` is the caller's invoices, `team` adds team mates', `all` is the whole company. Another company's invoices never appear; an invoice outside the caller's scope reads as not found.
 - `finance.overdue_mark` (needs `finance.edit`) emits `invoice.overdue` once for each newly overdue invoice in the caller's scope. `finance_invoice_overdue` (migration `0004_payments.sql`) remembers which were announced, so repeat runs emit nothing new. It returns how many it announced.
+
+## Screens and jobs
+
+- `screens::screen` gives `/app/finance` (invoices with total, owing and status, filtered by `invoices/<unpaid|overdue|paid|draft>`) and `/app/finance/customers`. They are read-only and use the same scoped queries as the rest. Forms wait for `Block::Form` (PR 364).
+- The app runs `mail::deliver_queued` every 30 seconds when `SMTP_RELAY` and `SMTP_FROM` are set. Without them queued rows wait.
+- `recurring_run` and `overdue_mark` are not scheduled yet: that needs core changes proposed in decision 0045.
