@@ -790,7 +790,10 @@ async fn enforces_company_isolation_assignee_validity_and_server_only_deserializ
             .iter()
             .any(|kind| kind == "task.reconciled")
     );
-    assert!(my_work_manifest.events.listens.is_empty());
+    assert_eq!(
+        my_work_manifest.events.listens,
+        ["task.created", "task.updated", "task.moved"]
+    );
     assert!(
         !my_work_manifest
             .events
