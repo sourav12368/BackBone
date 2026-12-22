@@ -15,5 +15,5 @@ section = "plugin-reports"
 icon = "reports"
 
 [events]
-publishes = ["digest.sent"]
+publishes = ["digest.scheduled","digest.built","digest.sent"]
 listens = []

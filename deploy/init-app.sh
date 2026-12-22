@@ -273,6 +273,25 @@ BEGIN
 END
 $$;
 
+-- Reports digests: the schedule is edited in place and a digest is built once per period, then
+-- only its status changes. The app never deletes either, so DELETE is not granted.
+DO $$
+BEGIN
+    IF to_regclass('public.reports_digest_schedule') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON reports_digest_schedule FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, frequency, channel, send_at, enabled, created_at, updated_at) ON reports_digest_schedule TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, frequency, channel, send_at, enabled) ON reports_digest_schedule TO app';
+        EXECUTE 'GRANT UPDATE (frequency, channel, send_at, enabled, updated_at) ON reports_digest_schedule TO app';
+    END IF;
+    IF to_regclass('public.reports_digest') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON reports_digest FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, schedule_id, period_start, period_end, counts, body, status, sent_at, created_at, updated_at) ON reports_digest TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, schedule_id, period_start, period_end, counts, body, status) ON reports_digest TO app';
+        EXECUTE 'GRANT UPDATE (status, sent_at, updated_at) ON reports_digest TO app';
+    END IF;
+END
+$$;
+
 -- My Work duties and task projection: tables exist only once the my_work migrations
 -- have run, so grant on first sight and on every later run. Rows are never deleted
 -- by the app, and the server sets created_at/updated_at defaults, so neither is granted.

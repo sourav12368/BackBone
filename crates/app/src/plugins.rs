@@ -28,6 +28,9 @@ const LINKED: &[(&str, Migrate)] = &[
     (backbone_plugin_finance::ID, |p| {
         Box::pin(backbone_plugin_finance::migrate(p))
     }),
+    (backbone_plugin_reports::ID, |p| {
+        Box::pin(backbone_plugin_reports::migrate(p))
+    }),
 ];
 
 /// Core first, then every linked plugin.
@@ -52,6 +55,10 @@ pub fn register_screens() {
     backbone_core::screens::register(
         backbone_plugin_leads::ID,
         backbone_plugin_leads::screens::screen,
+    );
+    backbone_core::screens::register(
+        backbone_plugin_reports::ID,
+        backbone_plugin_reports::screens::screen,
     );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
@@ -133,7 +140,7 @@ mod tests {
         assert_eq!(
             seen,
             [
-                "my_work", "projects", "leads", "people", "payroll", "finance"
+                "my_work", "projects", "leads", "people", "payroll", "finance", "reports"
             ]
         );
     }
@@ -175,6 +182,7 @@ mod tests {
                 "_sqlx_migrations_payroll",
                 "_sqlx_migrations_people",
                 "_sqlx_migrations_projects",
+                "_sqlx_migrations_reports",
             ]
         );
     }
