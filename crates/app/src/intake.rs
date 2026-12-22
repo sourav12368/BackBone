@@ -3,10 +3,10 @@
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
 };
 use backbone_core::actions::{ActionError, intake::FieldKey};
 use sqlx::PgPool;
@@ -25,6 +25,10 @@ struct State_ {
 pub fn routes(pool: PgPool, key: FieldKey) -> Router {
     Router::new()
         .route("/intake/leads/{source}/form", post(form))
+        .route(
+            "/intake/whatsapp/{source}",
+            get(whatsapp_check).post(whatsapp_receive),
+        )
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(State_ {
             pool,
@@ -70,6 +74,47 @@ async fn form(
             })),
         )
             .into_response(),
+        Err(error) => status(&error).into_response(),
+    }
+}
+
+/// Meta's address check for the WhatsApp webhook.
+async fn whatsapp_check(
+    State(state): State<State_>,
+    Path(source): Path<Uuid>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let get = |name: &str| query.get(name).map_or("", String::as_str);
+    match backbone_plugin_whatsapp::inbound::verify_challenge(
+        &state.pool,
+        &state.key,
+        source,
+        get("hub.mode"),
+        get("hub.verify_token"),
+        get("hub.challenge"),
+    )
+    .await
+    {
+        Ok(challenge) => (StatusCode::OK, challenge).into_response(),
+        Err(error) => status(&error).into_response(),
+    }
+}
+
+/// Messages and status callbacks from Meta, signed with the app secret.
+async fn whatsapp_receive(
+    State(state): State<State_>,
+    Path(source): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match backbone_plugin_whatsapp::inbound::receive(&state.pool, &state.key, source, &body, signature)
+        .await
+    {
+        Ok(report) => (StatusCode::OK, axum::Json(report)).into_response(),
         Err(error) => status(&error).into_response(),
     }
 }

@@ -1,0 +1,20 @@
+[package]
+name = "backbone-plugin-whatsapp"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+backbone-core.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true

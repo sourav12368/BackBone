@@ -10,10 +10,13 @@ id = "whatsapp.view"
 [[capabilities]]
 id = "whatsapp.send"
 
+[[capabilities]]
+id = "whatsapp.manage"
+
 [menu]
 section = "plugin-whatsapp"
 icon = "whatsapp"
 
 [events]
-publishes = ["whatsapp.message_received","whatsapp.message_status"]
+publishes = ["whatsapp.message_received","whatsapp.message_status","whatsapp.message_queued","whatsapp.message_sent","whatsapp.optin","whatsapp.optout","whatsapp.settings_saved","whatsapp.template_saved"]
 listens = []
