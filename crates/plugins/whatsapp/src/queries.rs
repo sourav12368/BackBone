@@ -96,3 +96,73 @@ pub async fn thread(ctx: &Ctx<'_>, contact: Uuid) -> Result<Vec<Line>, ActionErr
         })
         .collect())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateRow {
+    pub id: Uuid,
+    pub name: String,
+    pub language: String,
+    pub category: String,
+    pub body: String,
+    pub status: String,
+    pub param_count: i16,
+}
+
+pub async fn templates(ctx: &Ctx<'_>) -> Result<Vec<TemplateRow>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "whatsapp", "whatsapp.view", &mut tx).await?;
+    let company = access.company_id(&mut tx).await?;
+    let rows = sqlx::query_as!(
+        TemplateRow,
+        "SELECT id, name, language, category, body, status, param_count FROM whatsapp_template
+         WHERE company_id=$1 ORDER BY name, language",
+        company
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
+/// Active staff of the caller's company, for saving a staff member's own number.
+pub async fn staff(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "whatsapp", "whatsapp.send", &mut tx).await?;
+    let company = access.company_id(&mut tx).await?;
+    let rows = sqlx::query!(
+        "SELECT id, name FROM person WHERE company_id=$1 AND status='active' AND anonymized_at IS NULL
+         ORDER BY name, id LIMIT 200",
+        company
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+/// One conversation's header: name, number tail, lead link and whether a free reply is allowed.
+pub async fn contact(ctx: &Ctx<'_>, id: Uuid) -> Result<Conversation, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "whatsapp", "whatsapp.view", &mut tx).await?;
+    let company = access.company_id(&mut tx).await?;
+    let r = sqlx::query!(
+        r#"SELECT c.id, c.display_name, c.phone_tail, c.lead_id,
+                  COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS "open!"
+           FROM whatsapp_contact c WHERE c.id=$1 AND c.company_id=$2"#,
+        id,
+        company
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    tx.commit().await?;
+    Ok(Conversation {
+        contact: r.id,
+        name: r.display_name,
+        tail: r.phone_tail,
+        lead: r.lead_id,
+        last_at: None,
+        last_text: None,
+        window_open: r.open,
+    })
+}

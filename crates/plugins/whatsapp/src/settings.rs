@@ -147,6 +147,8 @@ impl Action for Save {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub phone_number_id: String,
+    pub business_account_id: String,
+    pub source: Option<Uuid>,
     pub has_token: bool,
     pub mode: String,
     pub webhook_connected: bool,
@@ -157,8 +159,8 @@ pub async fn status(ctx: &Ctx<'_>) -> Result<Option<Status>, ActionError> {
     let access = authorize_read(ctx, "whatsapp", "whatsapp.view", &mut tx).await?;
     let company = access.company_id(&mut tx).await?;
     let row = sqlx::query!(
-        r#"SELECT phone_number_id, token_sealed IS NOT NULL AS "has_token!", mode,
-                  intake_source_id IS NOT NULL AS "webhook!"
+        r#"SELECT phone_number_id, business_account_id, token_sealed IS NOT NULL AS "has_token!", mode,
+                  intake_source_id, intake_source_id IS NOT NULL AS "webhook!"
            FROM whatsapp_setting WHERE company_id=$1"#,
         company
     )
@@ -167,6 +169,8 @@ pub async fn status(ctx: &Ctx<'_>) -> Result<Option<Status>, ActionError> {
     tx.commit().await?;
     Ok(row.map(|r| Status {
         phone_number_id: r.phone_number_id,
+        business_account_id: r.business_account_id,
+        source: r.intake_source_id,
         has_token: r.has_token,
         mode: r.mode,
         webhook_connected: r.webhook,
@@ -216,4 +220,13 @@ pub async fn connect_webhook(
         },
     )
     .await
+}
+
+/// The caller's company, for sealing values bound to it. Needs `whatsapp.manage`.
+pub async fn company(ctx: &Ctx<'_>) -> Result<Uuid, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "whatsapp", "whatsapp.manage", &mut tx).await?;
+    let company = access.company_id(&mut tx).await?;
+    tx.commit().await?;
+    Ok(company)
 }

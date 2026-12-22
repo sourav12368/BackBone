@@ -8,7 +8,6 @@ use sha2::Sha256;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const OWNER: Uuid = Uuid::from_u128(0x11);
 static OWNER_HASH: [u8; 32] = [0x11; 32];
 const KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 const APP_SECRET: &str = "meta-app-secret";

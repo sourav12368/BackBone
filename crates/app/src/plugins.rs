@@ -76,6 +76,14 @@ pub fn register_screens() {
         backbone_plugin_projects::screens::act,
     );
     backbone_core::screens::register_actions(
+        backbone_plugin_whatsapp::ID,
+        backbone_plugin_whatsapp::screens::act,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_reports::ID,
+        backbone_plugin_reports::screens::act,
+    );
+    backbone_core::screens::register_actions(
         backbone_plugin_my_work::ID,
         backbone::my_work::duties::act,
     );
