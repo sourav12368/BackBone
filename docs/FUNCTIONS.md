@@ -131,6 +131,9 @@ All actions bind the caller's company, return `NotFound` for another company's r
 | `people.document_reserve` | `people.edit` | Hold quota for a staff document (core `file_object`, quarantine from #355) and link it to a staff profile in scope. The file is unreadable until core marks it ready | `document.reserved` |
 | `people.document_download` | `people.view` | Authorise one download of a ready document for a person in scope (own staff may read their own); returns the file id, never a path | `document.downloaded` |
 | `people.document_unlink` | `people.edit` | Take a document off a profile; the row and file are kept (retention decides removal) | `document.unlinked` |
+| `people.document_stage` | `people.edit` | Quarantine the staged bytes of a reserved document under a fresh object key (same steps as `projects.attachment_stage`); nothing is readable yet | `document.staged` |
+| `people.document_publish` | `people.edit` | The scan was clean and the bytes are in place: the document becomes readable. Repeating it does nothing | `document.published` |
+| `people.document_abandon` | `people.edit` | The upload failed or did not scan clean: release the quota and take the document off the profile. A readable document is never abandoned | `document.abandoned` |
 | `people.check_in` | `people.attend` (Own) | Web check-in for the caller; refused with a conflict while a check-in is still open, even for two simultaneous requests | `attendance.marked` |
 | `people.check_out` | `people.attend` (Own) | Close the caller's open check-in; conflict when nothing is open | `attendance.marked` |
 | `people.leave_type_save` | `people.configure` (All) | Create or edit a leave type: name (unique ignoring case), paid or unpaid, default yearly days | `leave_type.saved` |
@@ -141,6 +144,13 @@ All actions bind the caller's company, return `NotFound` for another company's r
 | `people.approval_link_issue` | `people.approve` | Create a single-use link bound to one named approver and one pending request, valid 1 to 168 hours; stores only the SHA-256 of the token and returns the token once | `approval_link.issued` |
 | `people.approval_link_use` | `people.approve` (Team/All) | The named approver, signed in, decides the request with the link. The token is spent by one atomic `UPDATE ... WHERE used_at IS NULL AND expires_at > now() RETURNING`; unknown, used, expired and someone else's links are all `NotFound`; the approver's current authority over the requester is checked, and a refusal leaves the link unspent | `leave.decided` |
 | `people.employee_list`, `people.employee_get` (reads) | `people.view` | Staff in scope; identity numbers masked and shown only to holders of `people.identity` in scope | (none) |
+| `people.recent_attendance` (read) | `people.attend` (own) or `people.view` | One page of 20 attendance rows, newest first. Another person's rows need `people.view` over them; another company's person and one outside scope are `NotFound` | (none) |
+| `people.is_checked_in` (read) | `people.attend` | Whether the caller has an open check-in, so the page offers the right button | (none) |
+| `people.balances` (read) | `people.leave` (own) or `people.view` | A person's allowance, taken and waiting days per leave type for a year (the company's current year by default) | (none) |
+| `people.leave_types`, `people.holidays`, `people.holiday` (reads) | `people.leave` or `people.configure`; holidays `people.configure` | Leave types by name; public holidays latest first, 20 a page | (none) |
+| `people.my_requests` (read) | `people.leave` | One page of the caller's own leave requests, latest first | (none) |
+| `people.pending_decisions` (read) | `people.approve` (Team/All) | One page of pending requests the caller may decide; never their own | (none) |
+| `people.list_documents`, `people.people_without_profile` (reads) | `people.view`, `people.edit` | Ready documents on a profile in scope; people the caller may create a profile for | (none) |
 
 ## payroll
 

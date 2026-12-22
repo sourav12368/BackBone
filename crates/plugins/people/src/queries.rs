@@ -6,6 +6,61 @@ use uuid::Uuid;
 
 const LIMIT: i64 = 500;
 
+/// Rows on one page of a long list.
+pub const PAGE: i64 = 20;
+
+/// One page of a list, and whether a later page has more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paged<T> {
+    pub rows: Vec<T>,
+    pub more: bool,
+}
+
+/// Rows fetched with `LIMIT PAGE + 1`: the extra one only says that there is a next page.
+fn paged<T>(mut rows: Vec<T>) -> Paged<T> {
+    let more = rows.len() as i64 > PAGE;
+    rows.truncate(PAGE as usize);
+    Paged { rows, more }
+}
+
+/// The row offset of page `page` (counted from 0). A page far beyond any real list is invalid.
+fn offset(page: i64) -> Result<i64, ActionError> {
+    if (0..=10_000).contains(&page) {
+        Ok(page * PAGE)
+    } else {
+        Err(ActionError::Invalid)
+    }
+}
+
+/// `NotFound` unless `person` is an active person of the caller's own company, so another
+/// company's person looks the same as one who does not exist.
+async fn require_same_company(
+    actor: Uuid,
+    person: Uuid,
+    tx: &mut Tx<'_>,
+) -> Result<(), ActionError> {
+    let found = sqlx::query_scalar!(
+        r#"SELECT EXISTS(SELECT 1 FROM person p JOIN person me ON me.company_id = p.company_id
+           WHERE me.id = $1 AND p.id = $2) AS "found!""#,
+        actor,
+        person
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if found {
+        Ok(())
+    } else {
+        Err(ActionError::NotFound)
+    }
+}
+
+mod attendance;
+mod documents;
+mod leave;
+pub use attendance::*;
+pub use documents::*;
+pub use leave::*;
+
 pub(crate) fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::Own => "own",
@@ -125,6 +180,43 @@ async fn fetch(
             national_insurance: None,
         })
         .collect())
+}
+
+/// People of the caller's company who have no staff profile yet and whom the caller may
+/// create one for (their `people.edit` scope), by name.
+pub async fn people_without_profile(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "people", "people.edit", &mut tx).await?;
+    let scope = scope_name(access.scope);
+    let rows = sqlx::query!(
+        r#"SELECT p.id, p.name FROM person p
+           JOIN person me ON me.id = $1 AND me.company_id = p.company_id
+           WHERE p.status = 'active' AND p.anonymized_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM people_employee e WHERE e.person_id = p.id)
+             AND ($2 = 'all' OR p.id = $1
+               OR ($2 = 'team' AND EXISTS (
+                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                    WHERE a.person_id = $1 AND b.person_id = p.id)))
+           ORDER BY p.name, p.id LIMIT $3"#,
+        access.actor,
+        scope,
+        LIMIT
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+/// Whether the caller holds `capability` at all, for deciding which buttons to offer. It is
+/// never a permission check: every action and read checks again.
+pub async fn holds(ctx: &Ctx<'_>, capability: &str) -> bool {
+    let Ok(mut tx) = ctx.pool.begin().await else {
+        return false;
+    };
+    authorize_read(ctx, "people", capability, &mut tx)
+        .await
+        .is_ok()
 }
 
 #[cfg(test)]

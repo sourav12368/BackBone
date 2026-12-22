@@ -28,9 +28,10 @@ fn pick(document: Uuid) -> DocumentInput {
 async fn make_ready(pool: &PgPool, file: Uuid) {
     sqlx::query(
         "UPDATE file_object SET state='ready', detected_type='pdf',
-         storage_key=replace(id::text,'-',''), ready_at=now() WHERE id=$1",
+         storage_key=$2, ready_at=now() WHERE id=$1",
     )
     .bind(file)
+    .bind(backbone_core::upload::ObjectKey::generate().as_str())
     .execute(pool)
     .await
     .unwrap();
@@ -143,13 +144,11 @@ async fn only_a_ready_file_in_scope_can_be_downloaded_and_each_download_is_audit
     grant(&pool, MATE, "people.view", "own").await;
     let shown = run::<Fetch>(&c, pick(got.document)).await.unwrap();
     assert_eq!(
-        shown,
-        Download {
-            file: got.file,
-            name: "contract.pdf".into(),
-            size_bytes: 1000
-        }
+        (shown.file, shown.name.as_str(), shown.size_bytes),
+        (got.file, "contract.pdf", 1000)
     );
+    assert_eq!(shown.content_type, "application/pdf");
+    assert!(shown.key.is_some());
     assert_eq!(
         counts(&pool).await,
         (before.0, before.1, before.2 + 1, before.3 + 1)
