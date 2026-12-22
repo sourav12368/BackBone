@@ -63,6 +63,7 @@ pub fn outcome_label(code: &str) -> &'static str {
         "not_found" => "automation-error-not-found",
         "conflict" => "automation-error-conflict",
         "plugin_disabled" => "automation-error-plugin-disabled",
+        "rate_limited" => "automation-error-rate-limited",
         _ => "automation-error-failed",
     }
 }

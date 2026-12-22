@@ -577,6 +577,7 @@ automation-error-invalid = The rule has a setting that is not valid. Open the ru
 automation-error-not-found = Something the rule uses could not be found, such as a project that was removed.
 automation-error-conflict = This was already done in a different way, so the rule stopped.
 automation-error-plugin-disabled = A part of the system this rule needs is switched off.
+automation-error-rate-limited = Too many rules ran in the last minute, so this one did not run. Nothing was changed.
 automation-error-failed = The rule could not finish. Nothing was changed.
 automation-interval-daily = Every day
 automation-interval-weekly = Every week
