@@ -134,7 +134,10 @@ async fn refused_reservations_write_nothing(pool: PgPool) {
         (t, "a.pdf", 11 * 1024 * 1024),
     ] {
         let r = run::<Reserve>(&c, reserve(task, name, size)).await;
-        assert!(matches!(r, Err(ActionError::Invalid)), "{name:?} {size}: {r:?}");
+        assert!(
+            matches!(r, Err(ActionError::Invalid)),
+            "{name:?} {size}: {r:?}"
+        );
     }
     assert!(matches!(
         run::<Reserve>(&c, reserve(Uuid::from_u128(0xfeed), "a.pdf", 10)).await,

@@ -16,7 +16,9 @@ fn valid_name(name: &str) -> bool {
     let name = name.trim();
     !name.is_empty()
         && name.chars().count() <= NAME_MAX
-        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
         && name != "."
         && name != ".."
 }
