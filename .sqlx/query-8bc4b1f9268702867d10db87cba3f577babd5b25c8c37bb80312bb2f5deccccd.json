@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.person_id, b.period_start::text AS \"period_start!\", b.period_end::text AS \"period_end!\",\n                  (s.enabled AND l.t >= s.send_at\n                   AND (s.created_at AT TIME ZONE c.timezone)::date <= b.period_end) AS \"due!\"\n           FROM reports_digest_schedule s\n           JOIN company c ON c.id = s.company_id\n           CROSS JOIN LATERAL (SELECT (now() AT TIME ZONE c.timezone)::date AS d,\n                                      (now() AT TIME ZONE c.timezone)::time AS t) l\n           CROSS JOIN LATERAL (SELECT\n               CASE s.frequency WHEN 'daily' THEN l.d - 1\n                    WHEN 'weekly' THEN l.d - ((extract(isodow FROM l.d)::int - c.week_start + 7) % 7) - 7\n                    ELSE (date_trunc('month', l.d::timestamp) - interval '1 month')::date END AS period_start,\n               CASE s.frequency WHEN 'daily' THEN l.d - 1\n                    WHEN 'weekly' THEN l.d - ((extract(isodow FROM l.d)::int - c.week_start + 7) % 7) - 1\n                    ELSE date_trunc('month', l.d::timestamp)::date - 1 END AS period_end) b\n           WHERE s.id = $1 AND s.company_id = $2\n           FOR UPDATE OF s",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "reports_digest_schedule",
+            "name": "person_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "period_start!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "period_end!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "due!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8bc4b1f9268702867d10db87cba3f577babd5b25c8c37bb80312bb2f5deccccd"
+}

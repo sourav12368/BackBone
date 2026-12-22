@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT CASE WHEN EXISTS (\n                SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id\n                WHERE pr.person_id=p.id AND r.superadmin\n            ) THEN 'all'\n            WHEN EXISTS (\n                SELECT 1 FROM person_capability c WHERE c.person_id=p.id AND c.scope='off'\n                AND c.capability IN ('reports.view')\n            ) THEN 'off'\n            ELSE COALESCE((\n                SELECT c.scope FROM person_capability c\n                WHERE c.person_id=p.id AND c.capability='reports.view'\n                ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END LIMIT 1\n            ),'off') END AS \"scope!\"\n           FROM person p\n           WHERE p.id=$1 AND p.company_id=$2 AND p.status='active' AND p.anonymized_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c67e1befdd35d6ad78747b47b1e4092064c53cd5371f1a4034777604e487f47b"
+}

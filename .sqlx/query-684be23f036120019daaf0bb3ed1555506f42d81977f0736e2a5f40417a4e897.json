@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id FROM reports_digest_schedule s\n           WHERE s.enabled AND s.company_id = (\n               SELECT p.company_id FROM session x JOIN person p ON p.id = x.person_id\n               WHERE x.token_hash = $1 AND x.expires_at > clock_timestamp())\n           ORDER BY s.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "reports_digest_schedule",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "684be23f036120019daaf0bb3ed1555506f42d81977f0736e2a5f40417a4e897"
+}

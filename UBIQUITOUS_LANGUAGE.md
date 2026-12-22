@@ -86,4 +86,6 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | --- | --- | --- |
 | `Rule` | Automation | WHEN (trigger) / IF (conditions) / THEN (actions) |
 | `Run` | Run | One execution of a rule, with its result in plain words |
-| `Digest` | Summary | A scheduled report sent by email or WhatsApp |
+| `Digest` | Summary | Counts of what happened in one finished day, week or month, built once per period and sent by email or WhatsApp. Numbers only, never names or message text |
+| `DigestSchedule` | Summary schedule | One person's choice of how often (daily, weekly, monthly), by which channel and at what local time of day they get a summary |
+| `Dashboard` | Reports | Today, this week and this month counted from the event log. The same screen for every role; the person's scope (own, team, all) decides whose events are counted |

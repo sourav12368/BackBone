@@ -181,6 +181,28 @@ pub struct Pass {
     pub failed: usize,
 }
 
+/// Deliver every queued email digest through `transport`. A failure marks that digest failed
+/// and goes on. This needs no session, so the worker can run it on its own.
+pub async fn deliver_emails<T: AsyncTransport + Sync>(
+    pool: &PgPool,
+    transport: &T,
+    from: &Mailbox,
+    kit: &Kit,
+) -> Result<Pass, ActionError> {
+    let mut pass = Pass::default();
+    for digest in due_digests(pool, 100).await? {
+        if digest.channel != "email" {
+            continue;
+        }
+        if send_email(pool, transport, from, kit, &digest).await? {
+            pass.sent += 1;
+        } else {
+            pass.failed += 1;
+        }
+    }
+    Ok(pass)
+}
+
 /// Deliver every queued digest: email through `transport`, WhatsApp through the
 /// `whatsapp.digest_send` call under `ctx`. A failure marks that digest failed and goes on.
 pub async fn deliver_queued<T: AsyncTransport + Sync>(
@@ -189,23 +211,16 @@ pub async fn deliver_queued<T: AsyncTransport + Sync>(
     from: &Mailbox,
     kit: &Kit,
 ) -> Result<Pass, ActionError> {
-    let mut pass = Pass::default();
+    let mut pass = deliver_emails(ctx.pool, transport, from, kit).await?;
     for digest in due_digests(ctx.pool, 100).await? {
-        let sent = if digest.channel == "email" {
-            send_email(ctx.pool, transport, from, kit, &digest).await?
-        } else {
-            let ran =
-                run::<DigestWhatsappSend>(ctx, crate::actions::WhatsappInput { digest: digest.id })
-                    .await
-                    .is_ok();
-            if !ran {
-                mark_failed(ctx.pool, digest.id).await?;
-            }
-            ran
-        };
-        if sent {
+        if digest.channel != "whatsapp" {
+            continue;
+        }
+        let input = crate::actions::WhatsappInput { digest: digest.id };
+        if run::<DigestWhatsappSend>(ctx, input).await.is_ok() {
             pass.sent += 1;
         } else {
+            mark_failed(ctx.pool, digest.id).await?;
             pass.failed += 1;
         }
     }
