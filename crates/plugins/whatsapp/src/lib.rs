@@ -10,12 +10,12 @@ pub mod inbound;
 pub mod outbound;
 pub mod phone;
 pub mod queries;
+#[cfg(test)]
+mod scenarios;
 pub mod screens;
 pub mod send;
 pub mod settings;
 pub mod templates;
-#[cfg(test)]
-mod scenarios;
 #[cfg(test)]
 mod testing;
 

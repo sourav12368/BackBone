@@ -1,7 +1,9 @@
 //! Sending: a template to someone who opted in, or a reply inside the 24-hour window. An
 //! action only checks and queues; the worker hands the message over (see [`crate::outbound`]).
 use crate::templates::render;
-use backbone_core::actions::{Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate};
+use backbone_core::actions::{
+    Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate,
+};
 use backbone_core::marketing::{self, Channel};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -41,7 +43,10 @@ async fn contact_of(
     .ok_or(ActionError::NotFound)?;
     Ok(Checked {
         company,
-        hash: hash.as_slice().try_into().map_err(|_| ActionError::Storage)?,
+        hash: hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| ActionError::Storage)?,
     })
 }
 
@@ -58,10 +63,9 @@ impl Validate for TemplateInput {
         if self.contact.is_nil()
             || self.template.is_nil()
             || self.params.len() > 10
-            || self
-                .params
-                .iter()
-                .any(|p| p.is_empty() || p.chars().count() > PARAM_MAX || p.chars().any(char::is_control))
+            || self.params.iter().any(|p| {
+                p.is_empty() || p.chars().count() > PARAM_MAX || p.chars().any(char::is_control)
+            })
         {
             return Err(ActionError::Invalid);
         }
@@ -195,7 +199,17 @@ impl Action for Reply {
     ) -> Result<(Uuid, Vec<Event>), ActionError> {
         let company = access.company_id(tx).await?;
         let id = Uuid::now_v7();
-        queue(tx, id, access.actor, company, input.contact, None, input.text.trim(), &[]).await?;
+        queue(
+            tx,
+            id,
+            access.actor,
+            company,
+            input.contact,
+            None,
+            input.text.trim(),
+            &[],
+        )
+        .await?;
         Ok((
             id,
             vec![Event {
@@ -227,7 +241,11 @@ pub(crate) async fn queue(
         actor,
         company,
         contact,
-        if template.is_some() { "template" } else { "text" },
+        if template.is_some() {
+            "template"
+        } else {
+            "text"
+        },
         template,
         body,
         serde_json::json!(params)
