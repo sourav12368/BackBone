@@ -6345,3 +6345,6 @@ fn leased_task_snapshot_resolves_live_and_legacy_decisions_rejects_mismatches_an
         assert!(!rendered.contains(forbidden), "leaked {forbidden}");
     }
 }
+
+#[path = "reconcile_visibility_tests.rs"]
+mod reconcile_visibility_tests;
