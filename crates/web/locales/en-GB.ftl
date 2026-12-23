@@ -1070,3 +1070,7 @@ leads-meta-help = In your Meta app, subscribe the page to leadgen and set the ca
 leads-meta-env = The page access token and the verify token are not typed here. Whoever runs the server sets META_PAGE_TOKEN and META_VERIFY_TOKEN; until both are set the Meta address stays switched off.
 leads-meta-app-secret = Meta app secret
 leads-revoke-submit = Revoke
+finance-customer-erase-title = Erase this customer's details
+finance-customer-erase-intro = This clears the name, email, address and VAT number from the customer record, the addresses emails were sent to and any waiting emails, and pauses recurring invoices. Issued invoices and credit notes are kept, as the law requires, with the name and address they were issued to. This cannot be undone.
+finance-customer-erase-confirm = Type the customer's name to confirm
+finance-customer-erase = Erase details

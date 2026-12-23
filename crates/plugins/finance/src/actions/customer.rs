@@ -64,7 +64,8 @@ impl Action for Save {
         let company = actor_company(access.actor, tx).await?;
         if let Some(id) = input.id {
             let owner: Uuid = sqlx::query_scalar(
-                "SELECT owner_id FROM finance_customer WHERE id=$1 AND company_id=$2 FOR UPDATE",
+                "SELECT owner_id FROM finance_customer
+                 WHERE id=$1 AND company_id=$2 AND erased_at IS NULL FOR UPDATE",
             )
             .bind(id)
             .bind(company)

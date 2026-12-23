@@ -481,6 +481,8 @@ pub struct CustomerDetail {
     pub country: String,
     pub vat_number: Option<String>,
     pub reverse_charge: bool,
+    /// The customer's details were erased on request; the record can no longer be edited.
+    pub erased: bool,
 }
 
 /// One customer to edit. One the caller may not see, or from another company, is `NotFound`.
@@ -488,7 +490,8 @@ pub async fn customer_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<CustomerDetail, 
     let mut tx = ctx.pool.begin().await?;
     let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
     let r = sqlx::query(
-        "SELECT i.id, i.name, i.email, i.address, i.country, i.vat_number, i.reverse_charge
+        "SELECT i.id, i.name, i.email, i.address, i.country, i.vat_number, i.reverse_charge,
+                i.erased_at IS NOT NULL AS erased
          FROM finance_customer i JOIN person me ON me.id = $1 AND me.company_id = i.company_id
          WHERE i.id = $3 AND ($2 = 'all' OR i.owner_id = $1
            OR ($2 = 'team' AND EXISTS (
@@ -510,7 +513,65 @@ pub async fn customer_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<CustomerDetail, 
         country: r.try_get("country")?,
         vat_number: r.try_get("vat_number")?,
         reverse_charge: r.try_get("reverse_charge")?,
+        erased: r.try_get("erased")?,
     })
+}
+
+/// One invoice row of the export: id, kind, status, number, currency, total, bill-to.
+type ExportInvoice = (
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    String,
+    i64,
+    Option<String>,
+);
+
+/// Everything held about one customer, for a request to see their data: the customer
+/// record, estimates, invoices with their bill-to copy, and the addresses emails went to.
+/// One the caller may not see, or from another company, is `NotFound`.
+pub async fn customer_export(ctx: &Ctx<'_>, id: Uuid) -> Result<serde_json::Value, ActionError> {
+    use serde_json::json;
+    let customer = customer_detail(ctx, id).await?;
+    let mut tx = ctx.pool.begin().await?;
+    let estimates: Vec<(Uuid, String, String, i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, status, currency, gross_minor, valid_until::text, note
+         FROM finance_estimate WHERE customer_id = $1 ORDER BY created_at, id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let invoices: Vec<ExportInvoice> = sqlx::query_as(
+        "SELECT id, kind, status, number, currency, gross_minor, bill_to
+             FROM finance_invoice WHERE customer_id = $1 ORDER BY created_at, id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let emails: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT e.id, e.invoice_id::text, e.to_address, e.status
+         FROM finance_invoice_email e JOIN finance_invoice i ON i.id = e.invoice_id
+         WHERE i.customer_id = $1 ORDER BY e.created_at, e.id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(json!({
+        "customer": customer,
+        "estimates": estimates.iter().map(|e| json!({
+            "id": e.0, "status": e.1, "currency": e.2, "total_minor": e.3,
+            "valid_until": e.4, "note": e.5,
+        })).collect::<Vec<_>>(),
+        "invoices": invoices.iter().map(|i| json!({
+            "id": i.0, "kind": i.1, "status": i.2, "number": i.3, "currency": i.4,
+            "total_minor": i.5, "bill_to": i.6,
+        })).collect::<Vec<_>>(),
+        "emails": emails.iter().map(|e| json!({
+            "id": e.0, "invoice": e.1, "to": e.2, "status": e.3,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
