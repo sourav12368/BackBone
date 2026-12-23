@@ -218,6 +218,31 @@ pub async fn run_rules(
             }
             Err(_) => None,
         };
+        // Past the cap the rule stops before it writes anything, and is listed as not finished.
+        // Only the first stopped run in a minute is recorded, so a flood cannot grow the history
+        // and the failed-runs list without bound; the rest are counted as skipped.
+        let busy = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM automation_run
+             WHERE company_id=$1 AND created_at > now() - interval '1 minute'
+               AND error_code IS DISTINCT FROM 'rate_limited'",
+        )
+        .bind(company)
+        .fetch_one(&mut **tx)
+        .await?
+            >= crate::guard::RUNS_PER_MINUTE;
+        if busy
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM automation_run
+                 WHERE company_id=$1 AND created_at > now() - interval '1 minute'
+                   AND error_code = 'rate_limited')",
+            )
+            .bind(company)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            summary.skipped += 1;
+            continue;
+        }
         let run = Uuid::now_v7();
         let started = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key)
@@ -234,16 +259,6 @@ pub async fn run_rules(
             summary.skipped += 1;
             continue;
         }
-        // Past the cap the rule stops before it writes anything, and is listed as not finished.
-        let busy = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM automation_run
-             WHERE company_id=$1 AND created_at > now() - interval '1 minute'
-               AND error_code IS DISTINCT FROM 'rate_limited'",
-        )
-        .bind(company)
-        .fetch_one(&mut **tx)
-        .await?
-            > crate::guard::RUNS_PER_MINUTE;
         let result = match draft {
             _ if busy => Err((ActionError::Conflict, 0, Vec::new())),
             _ if read_error.is_some() => Err((
