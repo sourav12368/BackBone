@@ -297,9 +297,21 @@ impl Access {
     /// an inactive or erased person, a capability or its plugin's `.view` set to off, and a
     /// missing grant are all `Denied` or `PluginDisabled`.
     pub async fn scope_for(&self, capability: &str, tx: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        let company = self.company_id(tx).await?;
+        Self::scope_of(self.actor, company, capability, tx).await
+    }
+
+    /// The same rule for another person of `company`, for work done on their behalf (a digest
+    /// counts what its reader may see, decision 0046). It is the one definition of a person's
+    /// scope, so the two callers cannot drift.
+    pub async fn scope_of(
+        person: Uuid,
+        company: Uuid,
+        capability: &str,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
         let (plugin, _) = capability.split_once('.').ok_or(ActionError::Invalid)?;
         require_plugin_enabled(plugin, tx).await?;
-        let company = self.company_id(tx).await?;
         let scope = sqlx::query_scalar!(
             r#"
             SELECT CASE WHEN EXISTS (
@@ -318,7 +330,7 @@ impl Access {
             FROM person p
             WHERE p.id=$1 AND p.company_id=$4 AND p.status='active' AND p.anonymized_at IS NULL
             FOR SHARE OF p"#,
-            self.actor,
+            person,
             capability,
             plugin,
             company

@@ -865,3 +865,48 @@ async fn secrets_on_the_setup_screen_are_password_fields_with_no_saved_value(poo
         assert_eq!(field.kind, FieldKind::Secret, "{name}");
     }
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_stop_after_queueing_stops_the_message_before_it_is_sent(pool: PgPool) {
+    let s = setup(&pool).await;
+    let key = key();
+    let contact = run::<OptIn>(
+        &ctx(&pool, &AGENT_HASH),
+        opt_in_input(Number::new(&key, "+44 7700 900123").unwrap()),
+    )
+    .await
+    .unwrap();
+    let message = run::<SendTemplate>(
+        &ctx(&pool, &AGENT_HASH),
+        TemplateInput {
+            contact,
+            template: s.template,
+            params: vec!["Ann".into()],
+        },
+    )
+    .await
+    .unwrap();
+    // The contact opts out while the message waits in the queue.
+    run::<OptOut>(
+        &ctx(&pool, &AGENT_HASH),
+        OptOutInput {
+            contact,
+            source: "stop_word".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let sender = StandIn::new();
+    assert!(!deliver_once(&pool, &key, &sender).await.unwrap());
+    assert!(sender.sent().is_empty());
+    let (status, failure): (String, Option<String>) =
+        sqlx::query_as("SELECT status, failure FROM whatsapp_message WHERE id=$1")
+            .bind(message)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), failure.as_deref()),
+        ("failed", Some("suppressed"))
+    );
+}

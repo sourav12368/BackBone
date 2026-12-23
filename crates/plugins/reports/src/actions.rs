@@ -19,33 +19,12 @@ pub(crate) async fn view_scope(
     company: Uuid,
     tx: &mut Tx<'_>,
 ) -> Result<Option<Scope>, ActionError> {
-    let scope = sqlx::query_scalar!(
-        r#"SELECT CASE WHEN EXISTS (
-                SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id
-                WHERE pr.person_id=p.id AND r.superadmin
-            ) THEN 'all'
-            WHEN EXISTS (
-                SELECT 1 FROM person_capability c WHERE c.person_id=p.id AND c.scope='off'
-                AND c.capability IN ('reports.view')
-            ) THEN 'off'
-            ELSE COALESCE((
-                SELECT c.scope FROM person_capability c
-                WHERE c.person_id=p.id AND c.capability='reports.view'
-                ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END LIMIT 1
-            ),'off') END AS "scope!"
-           FROM person p
-           WHERE p.id=$1 AND p.company_id=$2 AND p.status='active' AND p.anonymized_at IS NULL"#,
-        person,
-        company
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(match scope.as_deref() {
-        Some("all") => Some(Scope::All),
-        Some("team") => Some(Scope::Team),
-        Some("own") => Some(Scope::Own),
-        _ => None,
-    })
+    match Access::scope_of(person, company, "reports.view", tx).await {
+        Ok(scope) => Ok(Some(scope)),
+        // Off, missing, inactive or the plugin switched off: nothing to count.
+        Err(ActionError::Denied | ActionError::PluginDisabled) => Ok(None),
+        Err(other) => Err(other),
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
