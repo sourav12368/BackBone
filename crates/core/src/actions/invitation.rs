@@ -1101,8 +1101,6 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let owner_plain = crate::fields::open("totp", "seed", OWNER, &owner_totp_seed).ok();
-        drop(owner_plain);
         let secret_bytes = {
             use chacha20poly1305::{
                 XChaCha20Poly1305, XNonce,

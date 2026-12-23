@@ -5412,6 +5412,7 @@ async fn employee_invitation_accept_login_menu_and_resend_under_app_role(pool: P
     let bad_html = std::str::from_utf8(&bad_complete_bytes).unwrap();
     assert!(!bad_html.contains(&secret));
     assert!(!bad_html.contains(&challenge));
+    assert!(bad_html.contains("Enter a new invitation code"));
 
     // Complete setup with a valid TOTP and 15+ char password; no session cookie is issued yet.
     while std::time::SystemTime::now()

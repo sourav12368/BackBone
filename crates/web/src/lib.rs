@@ -26,16 +26,23 @@ fn stylesheet(bytes: Bytes) -> Response {
 }
 
 async fn app_css() -> Result<Response, StatusCode> {
+    if cfg!(debug_assertions) {
+        return tokio::fs::read("crates/web/assets/dist/app.css")
+            .await
+            .map(|bytes| {
+                let mut response = stylesheet(Bytes::from(bytes));
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                response
+            })
+            .map_err(|_| StatusCode::NOT_FOUND);
+    }
     static CACHED: OnceLock<Bytes> = OnceLock::new();
     if let Some(bytes) = CACHED.get() {
         return Ok(stylesheet(bytes.clone()));
     }
-    let path = if cfg!(debug_assertions) {
-        "crates/web/assets/dist/app.css"
-    } else {
-        "assets/app.css"
-    };
-    let loaded = tokio::fs::read(path)
+    let loaded = tokio::fs::read("assets/app.css")
         .await
         .map(Bytes::from)
         .map_err(|_| StatusCode::NOT_FOUND)?;
