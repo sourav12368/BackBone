@@ -61,6 +61,11 @@ pub enum ActionError {
     Retention(String),
     #[error("action.storage")]
     Storage,
+    /// A plugin's own plain reason for refusing a posted form, as a label key the shared
+    /// refusal page shows instead of the generic one. The page answers 400, so it is for
+    /// "check what you entered" cases, never for permission refusals.
+    #[error("action.refused")]
+    Refused(&'static str),
 }
 
 /// Which entry point may run an action.

@@ -50,6 +50,7 @@ impl From<ActionError> for HandlerError {
             | ActionError::StepUp
             | ActionError::Held
             | ActionError::Retention(_)
+            | ActionError::Refused(_)
             | ActionError::Dependencies(_)
             | ActionError::Storage => Self::Transient(deliveries::ERROR_TRANSIENT_FAILURE),
         }

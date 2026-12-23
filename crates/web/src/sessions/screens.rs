@@ -2542,13 +2542,18 @@ pub(super) async fn plugin_do(
         )
             .into_response(),
         Err(error) => {
+            // The plugin's own plain reason, if it gave one.
+            let reason = match &error {
+                ActionError::Refused(key) => Some(*key),
+                _ => None,
+            };
             let status = match error {
                 ActionError::NotFound => StatusCode::NOT_FOUND,
                 // Something this form clashes with, such as a name already in use.
                 ActionError::Conflict => StatusCode::CONFLICT,
                 other => plugin_failure(other),
             };
-            plugin_refusal(auth, Some(&hash), wants_json, status).await
+            plugin_refusal_with(auth, Some(&hash), wants_json, status, reason).await
         }
     }
 }
@@ -2831,10 +2836,21 @@ async fn plugin_refusal(
     wants_json: bool,
     status: StatusCode,
 ) -> Response {
+    plugin_refusal_with(auth, session, wants_json, status, None).await
+}
+
+/// [`plugin_refusal`] with the plugin's own reason (a label key) when it gave one.
+async fn plugin_refusal_with(
+    auth: Arc<Auth>,
+    session: Option<&[u8; 32]>,
+    wants_json: bool,
+    status: StatusCode,
+    reason: Option<&'static str>,
+) -> Response {
     if wants_json {
         return (status, [(header::CACHE_CONTROL, "no-store")]).into_response();
     }
-    let key = match status {
+    let key = reason.unwrap_or(match status {
         StatusCode::NOT_FOUND => "page-missing",
         StatusCode::SERVICE_UNAVAILABLE => "settings-retry",
         StatusCode::UNAUTHORIZED => "session-expired",
@@ -2845,7 +2861,7 @@ async fn plugin_refusal(
         StatusCode::UNPROCESSABLE_ENTITY => "upload-blocked",
         StatusCode::TOO_MANY_REQUESTS => "upload-limited",
         _ => "access-denied",
-    };
+    });
     match session {
         Some(hash) if status != StatusCode::UNAUTHORIZED => {
             signed_render(auth, hash, None, Page::Error(key), status).await
