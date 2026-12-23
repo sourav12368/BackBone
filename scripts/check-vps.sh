@@ -63,4 +63,5 @@ test "$(db 'SELECT count(*) FROM person_role JOIN role ON role.id=role_id WHERE 
 cmp /etc/install/expected /etc/install/keys/manifest
 test "$(grep -c /deploy/install.sh /etc/cron.d/private-install)" = 2
 curl -fsS https://localhost/readyz
-for service in db blue; do test -z "$(docker port "private-install-$service-1")"; done
+for service in db blue clamd; do test -z "$(docker port "private-install-$service-1")"; done
+test "$(docker inspect --format '{{.State.Running}}' private-install-clamd-1)" = true

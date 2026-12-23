@@ -109,7 +109,7 @@ owner=$(dc exec -T db psql -XAt -U postgres -v ON_ERROR_STOP=1 -c "
 test "$owner" = t
 dc run --rm --no-deps -T --entrypoint backbone blue brand check
 echo "Installer step https"
-dc up -d blue edge
+dc up -d blue clamd edge
 for path in healthz readyz; do
     code=$(curl --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 -fsS \
         -w '%{http_code}' -o /dev/null "https://$DOMAIN/$path")

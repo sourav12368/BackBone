@@ -21,6 +21,8 @@ class Upstream(BaseHTTPRequestHandler):
                  and h["Origin"] == "https://foreign.invalid"
                  and not any(key in h for key in ("Forwarded", "X-Real-IP", "X-Client-IP")))
         self.send_response(204 if valid else 400)
+        if self.path == "/board":
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
         self.end_headers()
 
     do_GET = do_POST
@@ -43,7 +45,12 @@ def request(ip, path="/sign-in", method="POST"):
     conn.close()
     if response.status == 204:
         assert response.getheader("Strict-Transport-Security") == "max-age=31536000"
-        assert "frame-ancestors 'none'" in response.getheader("Content-Security-Policy")
+        policies = response.headers.get_all("Content-Security-Policy")
+        assert policies and len(policies) == 1 and "frame-ancestors 'none'" in policies[0]
+        if path == "/board":
+            assert "script-src 'self'" in policies[0] and "connect-src 'self'" in policies[0]
+        else:
+            assert "default-src 'none'" in policies[0] and "script-src" not in policies[0]
         assert response.getheader("X-Content-Type-Options") == "nosniff"
     return response.status
 
@@ -81,8 +88,14 @@ with tempfile.TemporaryDirectory() as directory, HTTPServer(("127.0.0.1", 0), Up
         for _ in range(60):
             assert request(first) == 204
         assert request(first, "/password-reset") == 429
+        assert request(first, "/accept-invite") == 429
+        assert request(first, "/accept-invite/complete") == 429
+        assert request(first, "/board", "GET") == 204
         assert request(second, "/password-reset/confirm") == 204
-        assert request(first, "/gdpr/export", "GET") == 204
+        for _ in range(60):
+            assert request(first, "/gdpr/export", "GET") == 204
+        for register in ("processing-register.csv", "breach-register.csv", "breach-register.pdf", "dpia-register.csv"):
+            assert request(first, "/gdpr/" + register, "GET") == 429
         server.shutdown()
         server.server_close()
         assert request(first, "/healthz?token=CANARY", "GET") == 502

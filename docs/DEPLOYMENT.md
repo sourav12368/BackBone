@@ -253,10 +253,10 @@ refused and nothing else changes.
   database without its objects leaves attachments that cannot be opened.
 - `SCAN_SOCKET`: the path of a clamd unix socket the app can reach. Every file is scanned
   before anyone can open it; with no scanner, a refusing one or one that takes over 30 seconds,
-  the upload is refused and the attachment is dropped (fails closed). No scanner ships in
-  `deploy/compose.yml`; running one (for example a clamd container sharing a socket volume)
-  and keeping its signatures current is the operator's job and a precondition for turning
-  uploads on.
+  the upload is refused and the attachment is dropped (fails closed). `deploy/compose.yml` and
+  `deploy/production.yml` run a clamd container sharing a socket volume, and the installer
+  starts it. This is untested on a real Docker host. Check the socket, signature updates and
+  an EICAR refusal before relying on uploads.
 
 The app releases reservations that never received bytes after an hour, and every ten minutes
 removes objects older than an hour that no attachment row points to (an upload that was

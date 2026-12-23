@@ -13,7 +13,8 @@
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options nosniff
 		Referrer-Policy same-origin
-		>Content-Security-Policy "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+		# Preserve the app's per-response policy, including the board's same-origin script.
+		?Content-Security-Policy "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 		-Server
 	}
 
@@ -23,7 +24,7 @@
 			zone authentication {
 				match {
 					method POST
-					path /sign-in /password-reset /password-reset/confirm
+					path /sign-in /password-reset /password-reset/confirm /accept-invite /accept-invite/complete
 				}
 				key {remote_host}
 				events 60
@@ -31,7 +32,7 @@
 			}
 			zone downloads {
 				match {
-					path /gdpr/export /people/*/export /gdpr/processing-register.csv
+					path /gdpr/export /people/*/export /gdpr/processing-register.csv /gdpr/breach-register.csv /gdpr/breach-register.pdf /gdpr/dpia-register.csv
 				}
 				key {remote_host}
 				events 60

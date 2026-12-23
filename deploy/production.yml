@@ -25,6 +25,8 @@ services:
     environment:
       LISTEN_ADDR: 0.0.0.0:8080
       PUBLIC_ORIGIN: https://${DOMAIN:?}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_RELAY: ${SMTP_RELAY:-}
       BRAND_KIT: ${BRAND_KIT:?}
       # UNTESTED on a real Docker host: attachments (decisions 0034 and 0038). Without a scanner
       # the app refuses every upload, so a failing clamd fails closed.
