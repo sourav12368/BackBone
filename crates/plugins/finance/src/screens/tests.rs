@@ -398,3 +398,69 @@ async fn customers_estimates_and_drafts_can_be_edited_and_issued_ones_cannot(poo
     assert!(download(&c, &draft).await.is_err());
     assert!(download(&c, "nope").await.is_err());
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn recurring_templates_can_be_created_listed_and_edited_from_forms(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let customer = new_customer(&pool, &OWNER_HASH, "Acme Ltd")
+        .await
+        .to_string();
+    let new = form(&[
+        ("customer", &customer),
+        ("currency", "GBP"),
+        ("frequency", "monthly"),
+        ("next_run_on", "2012-01-31"),
+        ("ends_on", ""),
+        ("due_in_days", "14"),
+        ("active", "on"),
+        ("line1_description", "Retainer"),
+        ("line1_quantity", "1"),
+        ("line1_unit_price", "100.00"),
+        ("line1_vat", "20"),
+    ]);
+    let id = act(&c, "recurring_save", &new).await.unwrap();
+    let list = recurring(&c).await.unwrap();
+    assert_eq!(cells(&list).len(), 1);
+    let detail = recurring_detail(&c, id.parse().unwrap()).await.unwrap();
+    assert_eq!(
+        (detail.due_in_days, detail.lines.len(), detail.active),
+        (14, 1, true)
+    );
+
+    // Editing: pause it, change the frequency and add a second line.
+    let edit = form(&[
+        ("id", &id),
+        ("customer", &customer),
+        ("currency", "GBP"),
+        ("frequency", "quarterly"),
+        ("next_run_on", "2012-01-31"),
+        ("due_in_days", "30"),
+        ("line1_description", "Retainer"),
+        ("line1_quantity", "1"),
+        ("line1_unit_price", "100.00"),
+        ("line1_vat", "20"),
+        ("line2_description", "Hosting"),
+        ("line2_quantity", "1"),
+        ("line2_unit_price", "12.50"),
+        ("line2_vat", "0"),
+    ]);
+    act(&c, "recurring_save", &edit).await.unwrap();
+    let detail = recurring_detail(&c, id.parse().unwrap()).await.unwrap();
+    assert_eq!(detail.frequency, "quarterly");
+    assert_eq!((detail.active, detail.lines.len()), (false, 2));
+    let page = recurring_form(&c, Some(detail)).await.unwrap();
+    assert_eq!(page.title, "finance-recurring-edit");
+
+    // Bad input and half-filled lines are refused.
+    let mut bad = new.clone();
+    bad.push(("line2_description".into(), "Half".into()));
+    assert!(matches!(
+        act(&c, "recurring_save", &bad).await,
+        Err(ActionError::Invalid)
+    ));
+    assert!(matches!(
+        screen(&c, "recurring/edit/not-an-id").await,
+        Err(ActionError::NotFound)
+    ));
+}

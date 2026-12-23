@@ -7,12 +7,13 @@ use crate::actions::invoice::{
     Credit, CreditInput, InvoiceInput, Issue, IssueInput, Save as InvoiceSave,
 };
 use crate::actions::payment::{OverdueInput, OverdueMark, PaymentInput, Record};
-use crate::actions::recurring::{Run, RunInput};
+use crate::actions::recurring::{RecurringInput, Run, RunInput, Save as RecurringSave};
 use crate::actions::send::{Send, SendInput};
 use crate::pdf::money;
 use crate::queries::{
-    CustomerDetail, EstimateDetail, InvoiceFilter, LineRow, Status, customer_detail,
-    estimate_detail, invoice_detail, list_customers, list_estimates, list_invoices,
+    CustomerDetail, EstimateDetail, InvoiceFilter, LineRow, RecurringDetail, Status,
+    customer_detail, estimate_detail, invoice_detail, list_customers, list_estimates,
+    list_invoices, list_recurring, recurring_detail,
 };
 use crate::totals::Currency;
 use backbone_core::actions::{ActionError, Ctx, run};
@@ -92,6 +93,7 @@ async fn invoices(ctx: &Ctx<'_>, rest: &str) -> Result<Screen, ActionError> {
             link("finance-status-draft", "invoices/draft"),
             link("finance-customers-title", "customers"),
             link("finance-estimates-title", "estimates"),
+            link("finance-recurring-title", "recurring"),
             Block::Table {
                 head: vec![
                     "finance-col-number",
@@ -502,6 +504,180 @@ async fn estimate_form(
     })
 }
 
+async fn recurring(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
+    let list = list_recurring(ctx).await?;
+    let rows = list
+        .iter()
+        .map(|r| {
+            vec![
+                Cell::Link {
+                    text: r.customer_name.clone(),
+                    to: format!("recurring/edit/{}", r.id),
+                },
+                Cell::Label(frequency_label(&r.frequency)),
+                Cell::Text(r.next_run_on.clone()),
+                Cell::Label(if r.active {
+                    "finance-recurring-on"
+                } else {
+                    "finance-recurring-off"
+                }),
+            ]
+        })
+        .collect();
+    Ok(Screen {
+        title: "finance-recurring-title",
+        blocks: vec![
+            link("finance-invoices-title", "invoices"),
+            link("finance-recurring-new", "recurring/new"),
+            Block::Table {
+                head: vec![
+                    "finance-col-name",
+                    "finance-field-frequency",
+                    "finance-field-next-run",
+                    "finance-col-status",
+                ],
+                rows,
+                empty: "finance-recurring-empty",
+            },
+        ],
+    })
+}
+
+fn frequency_label(frequency: &str) -> &'static str {
+    match frequency {
+        "quarterly" => "finance-frequency-quarterly",
+        "yearly" => "finance-frequency-yearly",
+        _ => "finance-frequency-monthly",
+    }
+}
+
+async fn recurring_form(
+    ctx: &Ctx<'_>,
+    existing: Option<RecurringDetail>,
+) -> Result<Screen, ActionError> {
+    let options = list_customers(ctx)
+        .await?
+        .into_iter()
+        .map(|c| (c.id.to_string(), Cell::Text(c.name)))
+        .collect();
+    let id = existing
+        .as_ref()
+        .map(|r| r.id.to_string())
+        .unwrap_or_default();
+    let choice = |value: &str, items: &[(&str, &'static str)]| FieldKind::Choice {
+        value: value.to_owned(),
+        options: items
+            .iter()
+            .map(|(v, label)| ((*v).to_owned(), Cell::Label(label)))
+            .collect(),
+    };
+    let mut fields = vec![
+        hidden("id", &id),
+        FormField {
+            name: "customer",
+            label: "finance-field-customer",
+            help: None,
+            kind: FieldKind::Choice {
+                value: existing
+                    .as_ref()
+                    .map(|r| r.customer.to_string())
+                    .unwrap_or_default(),
+                options,
+            },
+        },
+        FormField {
+            name: "currency",
+            label: "finance-field-currency",
+            help: None,
+            kind: FieldKind::Choice {
+                value: existing
+                    .as_ref()
+                    .map_or("GBP", |r| r.currency.as_str())
+                    .to_owned(),
+                options: vec![
+                    ("GBP".to_owned(), Cell::Text("GBP".to_owned())),
+                    ("EUR".to_owned(), Cell::Text("EUR".to_owned())),
+                ],
+            },
+        },
+        FormField {
+            name: "frequency",
+            label: "finance-field-frequency",
+            help: None,
+            kind: choice(
+                existing
+                    .as_ref()
+                    .map_or("monthly", |r| r.frequency.as_str()),
+                &[
+                    ("monthly", "finance-frequency-monthly"),
+                    ("quarterly", "finance-frequency-quarterly"),
+                    ("yearly", "finance-frequency-yearly"),
+                ],
+            ),
+        },
+        FormField {
+            name: "next_run_on",
+            label: "finance-field-next-run",
+            help: Some("finance-help-next-run"),
+            kind: FieldKind::Date(
+                existing
+                    .as_ref()
+                    .map(|r| r.next_run_on.clone())
+                    .unwrap_or_default(),
+            ),
+        },
+        FormField {
+            name: "ends_on",
+            label: "finance-field-ends-on",
+            help: None,
+            kind: FieldKind::Date(
+                existing
+                    .as_ref()
+                    .and_then(|r| r.ends_on.clone())
+                    .unwrap_or_default(),
+            ),
+        },
+        prefilled(
+            "due_in_days",
+            "finance-field-due-in-days",
+            None,
+            &existing.as_ref().map_or(30, |r| r.due_in_days).to_string(),
+        ),
+        FormField {
+            name: "active",
+            label: "finance-recurring-on",
+            help: None,
+            kind: FieldKind::Check(existing.as_ref().is_none_or(|r| r.active)),
+        },
+    ];
+    fields.extend(line_fields(
+        existing.as_ref().map_or(&[], |r| r.lines.as_slice()),
+    ));
+    fields.push(prefilled(
+        "note",
+        "finance-pdf-notes",
+        None,
+        existing.as_ref().map_or("", |r| r.note.as_str()),
+    ));
+    Ok(Screen {
+        title: if existing.is_some() {
+            "finance-recurring-edit"
+        } else {
+            "finance-recurring-new"
+        },
+        blocks: vec![
+            link("finance-recurring-title", "recurring"),
+            Block::Text("finance-recurring-intro"),
+            Block::Form {
+                action: "recurring_save",
+                back: "recurring".to_owned(),
+                fields,
+                submit: "finance-save",
+            },
+        ],
+    })
+}
+
 /// Edit a draft invoice: its note and lines. An issued invoice is final and is refused.
 async fn invoice_edit_form(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
     let id: Uuid = id.parse().map_err(|_| ActionError::NotFound)?;
@@ -690,12 +866,16 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
             "customers/new" => Ok(customer_form(None)),
             "estimates" => estimates(ctx).await,
             "estimates/new" => estimate_form(ctx, None).await,
+            "recurring" => recurring(ctx).await,
+            "recurring/new" => recurring_form(ctx, None).await,
             other => {
                 let uuid = |text: &str| text.parse::<Uuid>().map_err(|_| ActionError::NotFound);
                 if let Some(rest) = other.strip_prefix("invoices/") {
                     invoices(ctx, rest).await
                 } else if let Some(id) = other.strip_prefix("customers/edit/") {
                     Ok(customer_form(Some(customer_detail(ctx, uuid(id)?).await?)))
+                } else if let Some(id) = other.strip_prefix("recurring/edit/") {
+                    recurring_form(ctx, Some(recurring_detail(ctx, uuid(id)?).await?)).await
                 } else if let Some(id) = other.strip_prefix("estimates/edit/") {
                     estimate_form(ctx, Some(estimate_detail(ctx, uuid(id)?).await?)).await
                 } else if let Some(id) = other
@@ -768,6 +948,26 @@ pub fn act<'a>(
                     customer: id("customer")?,
                     currency: field("currency")?.to_owned(),
                     valid_until: optional("valid_until")?,
+                    note: field("note")?.to_owned(),
+                    lines: parse_lines(form)?,
+                },
+            )
+            .await
+            .map(|id| id.to_string()),
+            "recurring_save" => run::<RecurringSave>(
+                ctx,
+                RecurringInput {
+                    id: optional_id("id")?,
+                    customer: id("customer")?,
+                    currency: field("currency")?.to_owned(),
+                    frequency: field("frequency")?.to_owned(),
+                    next_run_on: field("next_run_on")?.to_owned(),
+                    ends_on: optional("ends_on")?,
+                    active: field("active")? == "on",
+                    due_in_days: field("due_in_days")?
+                        .trim()
+                        .parse()
+                        .map_err(|_| ActionError::Invalid)?,
                     note: field("note")?.to_owned(),
                     lines: parse_lines(form)?,
                 },
