@@ -407,3 +407,29 @@ async fn a_reminder_says_what_is_owing_and_is_dropped_once_paid(pool: PgPool) {
             .unwrap();
     assert_eq!(code.as_deref(), Some("finance.mail_settled"));
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn invoice_mail_uses_the_claim_connection_for_company_lookup(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let id = issued(&pool, &OWNER_HASH).await;
+    run::<Send>(
+        &ctx(&pool, &OWNER_HASH),
+        send(id, Some("client@example.invalid")),
+    )
+    .await
+    .unwrap();
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let sink = AsyncStubTransport::new_ok();
+    assert_eq!(
+        deliver_queued(&single, &sink, from(), &kit())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(email_row(&pool).await.0, "sent");
+}

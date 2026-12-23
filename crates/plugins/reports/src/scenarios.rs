@@ -1232,3 +1232,71 @@ async fn marking_changes_only_a_queued_digest_and_is_audited_as_the_system(pool:
         .unwrap();
     assert_eq!(sent, 0);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn stale_digest_is_refused_after_scope_narrows_or_schedule_stops(pool: PgPool) {
+    backbone_core::fields::install_test_key();
+    fixture(&pool, "team").await;
+    events(&pool, MATE, "task.created", 1, 1).await;
+    let app = as_app(&pool).await;
+    let (id, digest) = build_for_owner_with(&app, &pool).await;
+    assert_eq!(digest_counts(&pool, digest).await.0, 1);
+    let input = EmailQueueInput {
+        digest,
+        subject: "Summary".into(),
+        body: "Counts".into(),
+    };
+    sqlx::query(
+        "UPDATE person_grant SET scope='own' WHERE person_id=$1 AND capability='reports.view'",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run_system::<DigestEmailQueue>(&app, input.clone()).await,
+        Err(ActionError::Invalid)
+    );
+    sqlx::query(
+        "UPDATE person_grant SET scope='team' WHERE person_id=$1 AND capability='reports.view'",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut edit = schedule(None);
+    edit.id = Some(id);
+    edit.enabled = false;
+    run::<DigestSchedule>(&ctx(&app, &OWNER_HASH), edit)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_system::<DigestEmailQueue>(&app, input).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(status_of(&pool, digest).await, "queued");
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(
+        deliver::deliver_emails(&app, &kit()).await.unwrap().failed,
+        1
+    );
+    assert_eq!(status_of(&pool, digest).await, "failed");
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn revoked_reports_view_blocks_queued_whatsapp_before_dispatch(pool: PgPool) {
+    fixture(&pool, "own").await;
+    whatsapp_on(&pool).await;
+    calls::register("whatsapp.digest_send", fake_digest_send).unwrap();
+    let digest = queue_whatsapp(&pool, "daily").await;
+    sqlx::query("DELETE FROM person_grant WHERE person_id=$1 AND capability='reports.view'")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_system::<DigestWhatsappSend>(&pool, WhatsappInput { digest }).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(status_of(&pool, digest).await, "queued");
+}
