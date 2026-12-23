@@ -519,6 +519,46 @@ struct Queued {
     body: String,
 }
 
+/// Refuse (`Invalid`) a built digest whose schedule was switched off, or whose reader lost
+/// `reports.view` or would now see different counts: grants and teams can change after the
+/// build, and a digest must never show more than the dashboard does at handoff.
+async fn still_allowed(digest: Uuid, tx: &mut Tx<'_>) -> Result<(), ActionError> {
+    let row = sqlx::query!(
+        r#"SELECT s.company_id, s.person_id, d.period_start::text AS "period_start!",
+                  d.period_end::text AS "period_end!", d.counts::text AS "counts!"
+           FROM reports_digest d JOIN reports_digest_schedule s ON s.id = d.schedule_id
+           WHERE d.id=$1 AND s.enabled
+           FOR SHARE OF s"#,
+        digest
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::Invalid)?;
+    let scope = view_scope(row.person_id, row.company_id, tx)
+        .await?
+        .ok_or(ActionError::Invalid)?;
+    let now = count_events(
+        tx,
+        row.company_id,
+        row.person_id,
+        scope,
+        &row.period_start,
+        &row.period_end,
+    )
+    .await?;
+    // Only the kinds this digest holds: a release may add kinds while it waits.
+    let built: std::collections::HashMap<String, i64> =
+        serde_json::from_str(&row.counts).map_err(|_| ActionError::Storage)?;
+    let same = built.iter().all(|(kind, total)| {
+        now.iter()
+            .any(|c| c.kind == kind.as_str() && c.total == *total)
+    });
+    if !same {
+        return Err(ActionError::Invalid);
+    }
+    Ok(())
+}
+
 /// The queued WhatsApp digest and, from its schedule row, the company it belongs to.
 async fn queued_whatsapp(digest: Uuid, tx: &mut Tx<'_>) -> Result<Queued, ActionError> {
     let row = sqlx::query!(
@@ -581,6 +621,7 @@ impl Action for DigestWhatsappSend {
         tx: &mut Tx<'_>,
     ) -> Result<((), Vec<ActionEvent>), ActionError> {
         let queued = queued_whatsapp(input.digest, tx).await?;
+        still_allowed(input.digest, tx).await?;
         let out = calls::invoke(
             "reports",
             "whatsapp.digest_send",
@@ -651,8 +692,8 @@ async fn queued_email(digest: Uuid, tx: &mut Tx<'_>) -> Result<(Uuid, Uuid), Act
 /// Hand one queued email digest to the shared outgoing queue (decision 0045): the rendered
 /// subject and body go in as a `rendered` message to the schedule's person, and the digest
 /// becomes `handed_over` and remembers the message, all in one transaction. A recipient who
-/// is no longer active or has no address refuses (`Invalid`) and the digest stays `queued`;
-/// the worker then marks it failed. A digest that is no longer `queued` is `NotFound`, so a
+/// is no longer active or has no address, or a digest that is no longer allowed, refuses
+/// (`Invalid`) and the digest stays `queued`; the worker then marks it failed. A digest that is no longer `queued` is `NotFound`, so a
 /// repeat pass queues nothing. No person can run it, and nothing here talks to the network.
 pub struct DigestEmailQueue;
 
@@ -679,6 +720,7 @@ impl Action for DigestEmailQueue {
         tx: &mut Tx<'_>,
     ) -> Result<(Uuid, Vec<Event>), ActionError> {
         let (company, person) = queued_email(input.digest, tx).await?;
+        still_allowed(input.digest, tx).await?;
         let message = outbox::queue_system(
             access,
             tx,

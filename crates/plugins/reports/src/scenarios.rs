@@ -851,6 +851,16 @@ fn fake_digest_send<'a>(
 }
 
 async fn queue_whatsapp(pool: &PgPool, frequency: &str) -> Uuid {
+    // The two events the digest counts, once however many digests a test queues.
+    sqlx::query(
+        "INSERT INTO event (id,created_at,created_by,kind,subject)
+         SELECT gen_random_uuid(),'2027-01-04 12:00+00',$1,'task.created',gen_random_uuid() FROM generate_series(1,2)
+         WHERE NOT EXISTS (SELECT 1 FROM event WHERE created_at='2027-01-04 12:00+00')",
+    )
+    .bind(OWNER)
+    .execute(pool)
+    .await
+    .unwrap();
     let schedule_id = Uuid::now_v7();
     let digest = Uuid::now_v7();
     sqlx::query(

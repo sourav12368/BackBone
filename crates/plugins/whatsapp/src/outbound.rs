@@ -254,6 +254,23 @@ impl Action for Claim {
         )
         .execute(&mut **tx)
         .await?;
+        // A delayed send or a retry must still meet the reply window and
+        // template approval rules. Never join a contact from another company.
+        sqlx::query!(
+            r#"UPDATE whatsapp_message m SET status='failed', failure='no_longer_allowed',
+                      lease_until=NULL, updated_at=now()
+               WHERE m.direction='out'
+                 AND (m.status='queued' OR (m.status='sending' AND m.lease_until < now()))
+                 AND (NOT EXISTS (
+                        SELECT 1 FROM whatsapp_contact c
+                        WHERE c.id=m.contact_id AND c.company_id=m.company_id
+                          AND (m.kind='template' OR c.last_inbound_at > clock_timestamp() - interval '24 hours'))
+                      OR (m.kind='template' AND NOT EXISTS (
+                        SELECT 1 FROM whatsapp_template t
+                        WHERE t.id=m.template_id AND t.company_id=m.company_id AND t.status='approved')))"#
+        )
+        .execute(&mut **tx)
+        .await?;
         // Consent is checked again at the moment of sending, not only when the message was
         // queued: a STOP or a withdrawn opt-in after queueing must stop the message (ADR 0024).
         // A template needs a live opt-in and no suppression; a free reply only needs none.
@@ -261,7 +278,7 @@ impl Action for Claim {
             r#"UPDATE whatsapp_message m SET status='failed', failure='suppressed',
                       lease_until=NULL, updated_at=now()
                FROM whatsapp_contact c
-               WHERE c.id = m.contact_id AND m.direction='out'
+               WHERE c.id = m.contact_id AND c.company_id=m.company_id AND m.direction='out'
                  AND (m.status='queued' OR (m.status='sending' AND m.lease_until < now()))
                  AND (EXISTS (SELECT 1 FROM marketing_suppression x
                               WHERE x.company_id=m.company_id AND x.channel='whatsapp'
@@ -278,10 +295,12 @@ impl Action for Claim {
                       t.name AS "template_name?", t.language AS "template_language?",
                       s.mode AS "mode?"
                FROM whatsapp_message m
-               JOIN whatsapp_contact c ON c.id = m.contact_id
-               LEFT JOIN whatsapp_template t ON t.id = m.template_id
+               JOIN whatsapp_contact c ON c.id = m.contact_id AND c.company_id = m.company_id
+               LEFT JOIN whatsapp_template t ON t.id = m.template_id AND t.company_id = m.company_id
                LEFT JOIN whatsapp_setting s ON s.company_id = m.company_id
                WHERE m.direction='out'
+                 AND ((m.kind='text' AND c.last_inbound_at > clock_timestamp() - interval '24 hours')
+                   OR (m.kind='template' AND t.status='approved'))
                  AND ((m.status='queued' AND m.next_attempt <= now())
                    OR (m.status='sending' AND m.lease_until < now()))
                ORDER BY m.next_attempt NULLS FIRST, m.id

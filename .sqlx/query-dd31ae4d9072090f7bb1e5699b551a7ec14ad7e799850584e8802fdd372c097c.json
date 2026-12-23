@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT to_char(m.created_at AT TIME ZONE co.timezone, 'YYYY-MM-DD HH24:MI') AS \"at!\",\n                  m.direction, m.body, m.status\n           FROM whatsapp_message m JOIN company co ON co.id = m.company_id\n           WHERE m.contact_id = $1 AND m.company_id = $2\n           ORDER BY m.created_at, m.id LIMIT 500",
+  "query": "SELECT to_char(m.created_at AT TIME ZONE co.timezone, 'YYYY-MM-DD HH24:MI') AS \"at!\",\n                  m.direction, m.body, m.status\n           FROM whatsapp_message m JOIN company co ON co.id = m.company_id\n           WHERE m.contact_id = $1 AND m.company_id = $2\n           ORDER BY m.created_at DESC, m.id DESC LIMIT 500",
   "describe": {
     "columns": [
       {
@@ -56,5 +56,5 @@
       false
     ]
   },
-  "hash": "3711612cc62c3fa826007b1b18d93a38554df1296e3135f1a944612292a58f3d"
+  "hash": "dd31ae4d9072090f7bb1e5699b551a7ec14ad7e799850584e8802fdd372c097c"
 }
