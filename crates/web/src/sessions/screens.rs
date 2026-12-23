@@ -1887,6 +1887,17 @@ fn document(
                                         <dd>{updated_text}</dd>
                                     </div>
                                 </dl>
+                                <form method="post" action="/admin/gdpr/retention" class="grid gap-3">
+                                    <input type="hidden" name="data_type" value=rule.data_type.as_str()/>
+                                    <label>{t("retention-enter-days")}<input class="input w-full" type="number" name="retention_days" min="1" max="36500" required/></label>
+                                    <label>{t("retention-state")}<select class="select w-full" name="in_force" required>
+                                        <option value="">{t("retention-choose")}</option>
+                                        <option value="true">{t("gdpr-retention-in-force")}</option>
+                                        <option value="false">{t("gdpr-retention-not-in-force")}</option>
+                                    </select></label>
+                                    <label>{t("retention-reason")}<input class="input w-full" name="justification" minlength="3" maxlength="500" required/></label>
+                                    <button class="btn btn-primary" type="submit">{t("retention-save")}</button>
+                                </form>
                             </li>
                         }
                     })
@@ -4078,6 +4089,58 @@ pub(super) async fn gdpr_tools(State(auth): State<Arc<Auth>>, headers: HeaderMap
         StatusCode::OK,
     )
     .await
+}
+
+pub(super) async fn save_retention(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<retention::RetentionInput>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let Ok(Form(input)) = form else {
+        return render(
+            auth,
+            Page::Error("retention-invalid"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match retention::save(&ctx, input).await {
+        Ok(()) => axum::response::Redirect::to("/admin/gdpr/retention").into_response(),
+        Err(ActionError::Denied) => {
+            render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await
+        }
+        Err(ActionError::Invalid) => {
+            render(
+                auth,
+                Page::Error("retention-invalid"),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(_) => {
+            render(
+                auth,
+                Page::Error("retention-retry"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .await
+        }
+    }
 }
 
 pub(super) async fn gdpr_retention(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
@@ -7671,7 +7734,14 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
             "retention screen missing {needle}"
         );
     }
-    assert!(!populated_retention.contains("action=\"/admin/gdpr"));
+    assert_eq!(
+        populated_retention
+            .matches("action=\"/admin/gdpr/retention\"")
+            .count(),
+        RetentionDataType::ALL.len()
+    );
+    assert!(!populated_retention.contains("value=\"2192\""));
+    assert!(!populated_retention.contains("value=\"true\" selected"));
     assert_eq!(populated_retention.matches("<h1").count(), 1);
 }
 

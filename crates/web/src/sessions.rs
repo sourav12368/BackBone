@@ -169,7 +169,10 @@ pub(crate) fn build(
         )
         .route("/admin/activity", get(screens::activity))
         .route("/admin/gdpr", get(screens::gdpr_tools))
-        .route("/admin/gdpr/retention", get(screens::gdpr_retention))
+        .route(
+            "/admin/gdpr/retention",
+            get(screens::gdpr_retention).post(screens::save_retention),
+        )
         .route("/app/{id}", get(screens::plugin_home))
         // A form without a `back` page is sent here, so it has to open the plugin home too.
         .route("/app/{id}/", get(screens::plugin_home))
@@ -178,6 +181,7 @@ pub(crate) fn build(
         .route("/assets/board.js", get(board_js))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))
+        .route("/favicon.ico", get(favicon))
         .route("/theme", post(switch_theme))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192));
@@ -255,6 +259,18 @@ async fn board_js() -> Response {
         include_str!("board.js"),
     )
         .into_response()
+}
+
+async fn favicon(state: State<Arc<Auth>>, headers: HeaderMap) -> Result<Response, StatusCode> {
+    let response = logo_png(state, headers).await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok((
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response());
+    }
+    Ok(response)
 }
 
 async fn logo_png(

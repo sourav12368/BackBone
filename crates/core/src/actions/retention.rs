@@ -245,7 +245,7 @@ pub async fn save(ctx: &Ctx<'_>, input: RetentionInput) -> Result<(), ActionErro
 /// call this inside their own erase action before they remove anything.
 pub async fn in_force_days(tx: &mut Tx<'_>, data_type: DataType) -> Result<i32, ActionError> {
     sqlx::query_scalar::<_, i32>(
-        "SELECT retention_days FROM retention_rule WHERE data_type = $1 AND in_force",
+        "SELECT retention_days FROM retention_rule WHERE data_type = $1 AND in_force FOR SHARE",
     )
     .bind(data_type.as_str())
     .fetch_optional(&mut **tx)

@@ -126,6 +126,8 @@ async fn a_preview_writes_nothing_and_counts_only_old_runs(pool: PgPool) {
     period(&pool, DataType::PayrollRuns, 730, true).await;
     let boss = ctx(&pool, &OWNER_HASH);
     let before = (event_audit_counts(&pool).await, totals(&pool).await);
+    let page = crate::screens::screen(&boss, "retention").await.unwrap();
+    assert!(page.blocks.iter().any(|b|matches!(b,backbone_core::screens::Block::Form{action:"retention_purge",fields,..} if fields.iter().any(|f| f.name=="confirm_count" && f.kind==backbone_core::screens::FieldKind::Text(String::new())))));
     let out = purge(&boss, input(Erasable::PayrollRuns, None, ""))
         .await
         .unwrap();

@@ -129,6 +129,9 @@ async fn home(ctx: &Ctx<'_>, page: usize) -> Result<Screen, ActionError> {
         vec!["payroll-col-month", "payroll-col-status"]
     };
     let mut blocks = vec![Block::Text("payroll-home-intro")];
+    if holds(ctx, "admin.settings").await {
+        blocks.push(link("retention-review", "retention"));
+    }
     if holds(ctx, "payroll.run").await {
         blocks.push(link("payroll-nav-new-run", "runs/new"));
     }
@@ -739,6 +742,28 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
         let parts: Vec<&str> = path.split('/').collect();
         match parts.as_slice() {
             [""] => home(ctx, 0).await,
+            ["retention"] => {
+                let mut blocks = vec![
+                    Block::Text("retention-warning"),
+                    Block::Text("retention-pay-warning"),
+                ];
+                for row in crate::actions::retention::status(ctx).await? {
+                    let preview = row
+                        .days
+                        .zip(row.cut_off)
+                        .zip(row.records)
+                        .map(|((days, date), count)| (days, date, count));
+                    backbone_core::screens::retention_blocks(
+                        &mut blocks,
+                        row.data_type.data_type(),
+                        preview,
+                    )?;
+                }
+                Ok(Screen {
+                    title: "retention-review",
+                    blocks,
+                })
+            }
             ["page", n] => home(ctx, page_of(n)?).await,
             ["items"] => items_list(ctx).await,
             ["items", "new"] => item_form(ctx, None).await,
@@ -877,6 +902,26 @@ pub fn act<'a>(
     Box::pin(async move {
         let post = Posted(form);
         match name {
+            "retention_purge" => {
+                use crate::actions::retention::{Erasable, PurgeInput, purge};
+                post.only(&["data_type", "confirm_count", "reason"])?;
+                let data_type =
+                    Erasable::from_slug(post.one("data_type")?).ok_or(ActionError::Invalid)?;
+                let count = post
+                    .one("confirm_count")?
+                    .parse()
+                    .map_err(|_| ActionError::Invalid)?;
+                purge(
+                    ctx,
+                    PurgeInput {
+                        data_type,
+                        confirm_count: Some(count),
+                        reason: post.one("reason")?.to_owned(),
+                    },
+                )
+                .await?;
+                Ok(String::new())
+            }
             "pay_item_save" => save_item(ctx, &post).await,
             "salary_set" => {
                 post.only(&["person", "salary", "bank_account", "bank_sort_code"])?;

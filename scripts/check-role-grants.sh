@@ -307,7 +307,10 @@ verify_finance_grants() {
     run_app_sql "UPDATE finance_invoice_email SET status = 'failed', attempts = 1, error_code = 'x' WHERE id = '$email_id';" >/dev/null
     expect_app_denied "email kind UPDATE" "UPDATE finance_invoice_email SET kind = 'invoice' WHERE id = '$email_id';"
     expect_app_denied "reminder UPDATE" "UPDATE finance_reminder SET invoice_id = invoice_id;"
-    expect_app_denied "reminder DELETE" "DELETE FROM finance_reminder;"
+    expect_app_error "reminder DELETE outside retention" "finance.retention_refused" "DELETE FROM finance_reminder;"
+    expect_app_denied "retention history DELETE" "DELETE FROM finance_retention_run;"
+    expect_app_denied "retention history UPDATE" "UPDATE finance_retention_run SET reason='changed';"
+    test "$(run_app_sql "SELECT has_table_privilege('finance_retention_run','INSERT');")" = t
     expect_app_denied "reminder TRUNCATE" "TRUNCATE finance_reminder;"
     # Erasure: the customer's own columns and the email address may be cleared; nothing else.
     run_app_sql "UPDATE finance_customer SET name = 'Erased customer ' || left(id::text, 8), email = NULL, address = '', vat_number = NULL, erased_at = now(), updated_at = now() WHERE id = '$customer_id';" >/dev/null

@@ -95,6 +95,7 @@ async fn invoices(ctx: &Ctx<'_>, rest: &str) -> Result<Screen, ActionError> {
             link("finance-customers-title", "customers"),
             link("finance-estimates-title", "estimates"),
             link("finance-recurring-title", "recurring"),
+            link("retention-review", "retention"),
             Block::Table {
                 head: vec![
                     "finance-col-number",
@@ -802,6 +803,7 @@ async fn invoice_page(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
         "credit" => blocks.push(link("finance-download-pdf", &format!("download/{id}"))),
         _ => {
             blocks.push(link("finance-download-pdf", &format!("download/{id}")));
+            blocks.push(Block::Text("finance-queue-note"));
             blocks.push(form("invoice_send", "finance-invoice-send", vec![]));
             if d.row.status != "credited" && d.row.status != "paid" {
                 blocks.push(form(
@@ -878,6 +880,25 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
     Box::pin(async move {
         match path {
             "" | "invoices" => invoices(ctx, "").await,
+            "retention" => {
+                use crate::actions::retention::{TYPES, preview};
+                let mut blocks = vec![
+                    Block::Text("retention-warning"),
+                    Block::Text("retention-fin-warning"),
+                ];
+                for kind in TYPES {
+                    let row = match preview(ctx, kind).await {
+                        Ok(p) => Some((p.days, p.cutoff, p.count)),
+                        Err(ActionError::Conflict) => None,
+                        Err(err) => return Err(err),
+                    };
+                    backbone_core::screens::retention_blocks(&mut blocks, kind, row)?;
+                }
+                Ok(Screen {
+                    title: "retention-review",
+                    blocks,
+                })
+            }
             "customers" => customers(ctx).await,
             "customers/new" => Ok(customer_form(None)),
             "estimates" => estimates(ctx).await,
@@ -947,6 +968,27 @@ pub fn act<'a>(
             Ok((!value.is_empty()).then(|| value.to_owned()))
         };
         match name {
+            "retention_purge" => {
+                use crate::actions::retention::{Input, Outcome, purge};
+                let data_type =
+                    backbone_core::actions::retention::DataType::try_from(field("data_type")?)?;
+                let confirm_count = field("confirm_count")?
+                    .parse()
+                    .map_err(|_| ActionError::Invalid)?;
+                match purge(
+                    ctx,
+                    Input {
+                        data_type,
+                        confirm_count: Some(confirm_count),
+                        reason: field("reason")?.to_owned(),
+                    },
+                )
+                .await?
+                {
+                    Outcome::Removed(id) => Ok(id.to_string()),
+                    Outcome::Preview(_) => Err(ActionError::Confirmation),
+                }
+            }
             "customer_save" => run::<CustomerSave>(
                 ctx,
                 CustomerInput {

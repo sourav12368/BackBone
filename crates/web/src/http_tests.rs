@@ -566,6 +566,48 @@ async fn a_reset_request_looks_the_same_for_known_and_unknown_addresses(pool: Pg
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn sign_in_and_reset_use_the_socket_peer_until_proxy_trust_is_configured(pool: PgPool) {
+    let router = app(&pool);
+    testing::install_owner(&pool, KEY).await;
+    for route in ["/sign-in", "/password-reset"] {
+        for i in 0..62 {
+            let peer = SocketAddr::from(([192, 0, 2, if i == 61 { 2 } else { 1 }], 4000));
+            let email = if i >= 60 {
+                "owner".to_string()
+            } else {
+                format!("synthetic{i}")
+            };
+            let mut body = format!("email={email}%40example.invalid");
+            if route == "/sign-in" {
+                body.push_str("&password=invalid&code=000000");
+            }
+            let request = Request::post(route)
+                .extension(axum::extract::ConnectInfo(peer))
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", format!("198.51.100.{}", i + 1))
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            if route == "/sign-in" {
+                assert_eq!(response.status() == StatusCode::TOO_MANY_REQUESTS, i == 60);
+            } else {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                if i >= 60 {
+                    let issued: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM event WHERE kind='password.requested'",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    assert_eq!(issued, if i == 60 { 0 } else { 1 });
+                }
+            }
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn reset_requests_are_throttled_per_address_without_changing_the_response(pool: PgPool) {
     let app = app(&pool);
     testing::install_owner(&pool, KEY).await;
@@ -920,6 +962,9 @@ async fn brand_settings_update_reflects_in_shell_theme_and_logo_without_partial_
     assert!(body.contains(r#"value="Workspace""#));
     assert!(body.contains(r##"value="#005b50""##));
     assert_eq!(body.matches("<h1").count(), 1);
+    let (icon_status, icon_headers, _) = get_bytes(&app, "/favicon.ico", Some(&cookie)).await;
+    assert!(icon_status.is_success());
+    assert_eq!(icon_headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     let (logo_status, _, _) = get_bytes(&app, "/assets/logo.png", Some(&cookie)).await;
     assert_eq!(logo_status, StatusCode::NOT_FOUND);
     let (css_status, css_headers, css_bytes) =
@@ -4144,7 +4189,8 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     ] {
         assert!(ret_html.contains(needle), "retention missing {needle}");
     }
-    assert!(!ret_html.contains("<form method=\"post\" action=\"/admin/gdpr"));
+    assert!(ret_html.contains("<form method=\"post\" action=\"/admin/gdpr/retention\""));
+    assert!(!ret_html.contains("value=\"2192\""));
     assert_eq!(snapshot(&pool).await, before_reads);
 
     // Owner CSV register downloads still work under deployed app role.
@@ -4181,6 +4227,20 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         send(&router, get("/gdpr/dpia-register.csv", Some(&owner_cookie))).await;
     assert_eq!(dpia_csv_status, StatusCode::OK);
 
+    let rule =
+        "data_type=sessions&retention_days=90&in_force=true&justification=Annual+privacy+review";
+    let save_rule = |cookie| post("/admin/gdpr/retention", Some(cookie), vec![ORIGIN], rule);
+    assert_eq!(
+        send(&router, save_rule(&owner_cookie)).await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        retention::history(&owner_ctx, retention::DataType::Sessions)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     // Populate a retention change, a breach, a held non-owner person and owner consent.
     retention::save(
         &owner_ctx,
@@ -4382,6 +4442,10 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         ("team/own scopes", &team_settings_cookie),
         ("roles only", &no_gdpr_cookie),
     ] {
+        assert_eq!(
+            send(&router, save_rule(cookie)).await.0,
+            StatusCode::FORBIDDEN
+        );
         for path in ["/admin/gdpr", "/admin/gdpr/retention"] {
             let (status, html) = body_text(&router, path, Some(cookie)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{label} {path}");

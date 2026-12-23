@@ -10,6 +10,7 @@ pub mod estimate;
 pub mod invoice;
 pub mod payment;
 pub mod recurring;
+pub mod retention;
 pub mod send;
 
 pub(crate) const TEXT_MAX: usize = 200;

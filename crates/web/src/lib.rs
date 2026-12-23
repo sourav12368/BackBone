@@ -14,6 +14,31 @@ use backbone_core::brand::Kit;
 pub use sessions::shell;
 use std::sync::Arc;
 
+fn stylesheet(bytes: Vec<u8>) -> Response {
+    use axum::response::IntoResponse;
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[test]
+fn compiled_stylesheet_has_a_finite_cache_lifetime() {
+    let response = stylesheet(b"body {}".to_vec());
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "public, max-age=3600"
+    );
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/css; charset=utf-8"
+    );
+}
+
 pub fn load_kit() -> Result<Kit, &'static str> {
     let id = std::env::var("BRAND_KIT").unwrap_or_else(|_| "default".to_owned());
     Kit::load(
@@ -105,10 +130,7 @@ pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
                     let bytes = tokio::fs::read(path)
                         .await
                         .map_err(|_| StatusCode::NOT_FOUND)?;
-                    Ok::<_, StatusCode>((
-                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                        bytes,
-                    ))
+                    Ok::<_, StatusCode>(stylesheet(bytes))
                 }),
             )
             .route(

@@ -1,5 +1,20 @@
 # payroll
 
+## Review old records
+
+[Decision 0049](../decisions/0049-finance-and-payroll-retention.md) remains proposed.
+An administrator must explicitly save a period and put the rule in force at
+`/admin/gdpr/retention`. Suggestions alone have no effect. Saving never removes records.
+
+Open `/app/payroll/retention` with `admin.settings` at All scope.
+Review the company cut-off and count. A preview writes nothing. To confirm permanent
+removal, type the current count and give a reason of 3–500 characters without personal
+details. A mismatch refuses the operation. Each confirmed run records the reason,
+one audit entry and one `payroll.retention_purged` event.
+
+Removing a locked run includes its lines, inputs and related export history.
+The separate export operation removes export history. Normal edits to locked runs remain blocked.
+
 ## Formula language
 
 Pay items are named formulas in a small language of their own (#171, #172). The code is `crates/plugins/payroll/src/formula.rs`.

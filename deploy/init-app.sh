@@ -316,6 +316,11 @@ BEGIN
         EXECUTE 'GRANT SELECT (invoice_id, noted_at, created_by) ON finance_invoice_overdue TO app';
         EXECUTE 'GRANT INSERT (invoice_id, created_by) ON finance_invoice_overdue TO app';
     END IF;
+    IF to_regclass('public.finance_retention_run') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_retention_run FROM app';
+        EXECUTE 'GRANT INSERT ON finance_retention_run TO app';
+        EXECUTE 'GRANT DELETE ON finance_customer, finance_estimate, finance_invoice, finance_payment, finance_reminder, finance_invoice_email, finance_invoice_overdue TO app';
+    END IF;
 END
 $$;
 

@@ -1,5 +1,22 @@
 # finance
 
+## Review old records
+
+[Decision 0049](../decisions/0049-finance-and-payroll-retention.md) remains proposed.
+An administrator must explicitly save a period and put the rule in force at
+`/admin/gdpr/retention`. Suggestions alone have no effect. Saving never removes records.
+
+Open `/app/finance/retention` with `finance.edit` at All scope.
+Review the company cut-off and count. A preview writes nothing. To confirm permanent
+removal, type the current count and give a reason of 3–500 characters without personal
+details. A mismatch refuses the operation. Each confirmed run records the reason,
+one audit entry and one `finance.retention_purged` event.
+
+Issued invoices and credit notes count separately. A newer credit protects its original.
+Removing an invoice includes its lines, payments, reminders, overdue markers and email
+history. The separate address operation clears only non-queued recipients. A customer
+must have no invoice, estimate or recurring template. Drafts include invoices and estimates.
+
 ## Totals
 
 `crates/plugins/finance/src/totals.rs` works out estimate and invoice totals (#179).
