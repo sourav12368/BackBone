@@ -129,7 +129,7 @@ pub async fn run_history(ctx: &Ctx<'_>) -> Result<Vec<RunLine>, ActionError> {
     let (mut tx, access, company) = begin(ctx).await?;
     let rows: Vec<RunColumns> =
         sqlx::query_as(
-            "SELECT r.id, r.rule_id, u.name, u.created_by, to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'),
+            "SELECT r.id, r.rule_id, u.name, u.created_by, to_char(r.created_at AT TIME ZONE (SELECT timezone FROM company WHERE id=$1), 'YYYY-MM-DD HH24:MI'),
                     r.status, r.outcome, r.error_code
              FROM automation_run r JOIN automation_rule u ON u.id = r.rule_id
              WHERE r.company_id=$1 ORDER BY r.created_at DESC, r.id DESC LIMIT $2",
@@ -171,7 +171,7 @@ pub async fn dead_letters(ctx: &Ctx<'_>) -> Result<Vec<DeadLetterLine>, ActionEr
     let (mut tx, access, company) = begin(ctx).await?;
     let rows: Vec<(Uuid, Uuid, String, Uuid, String, String)> = sqlx::query_as(
         "SELECT d.id, d.rule_id, u.name, u.created_by,
-                to_char(d.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), d.error_code
+                to_char(d.created_at AT TIME ZONE (SELECT timezone FROM company WHERE id=$1), 'YYYY-MM-DD HH24:MI'), d.error_code
          FROM automation_dead_letter d JOIN automation_rule u ON u.id = d.rule_id
          WHERE d.company_id=$1 AND d.dismissed_at IS NULL
          ORDER BY d.created_at DESC, d.id DESC LIMIT $2",

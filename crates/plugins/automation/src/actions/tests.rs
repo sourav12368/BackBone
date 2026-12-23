@@ -554,3 +554,42 @@ async fn a_company_past_the_run_cap_stops_before_writing_and_says_so(pool: PgPoo
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].error_label, "automation-error-rate-limited");
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn history_times_are_company_local_and_stopped_runs_do_not_count_toward_the_cap(
+    pool: PgPool,
+) {
+    let app = fixture(&pool).await;
+    sqlx::query("UPDATE company SET timezone='Asia/Nicosia'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    save(&app, draft(on("task.overdue"), &["Chase"]), true)
+        .await
+        .unwrap();
+    deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    let shown = queries::run_history(&ctx(&app, &OWNER_HASH)).await.unwrap();
+    let local: String = sqlx::query_scalar(
+        "SELECT to_char(created_at AT TIME ZONE 'Asia/Nicosia', 'YYYY-MM-DD HH24:MI')
+         FROM automation_run",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(shown[0].when, local);
+    // Runs the cap stopped are not counted, so they cannot keep the cap closed.
+    sqlx::query(
+        "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key, status, error_code)
+         SELECT gen_random_uuid(), $1, $2, (SELECT id FROM automation_rule), 'stopped:' || n,
+                'failed', 'rate_limited'
+         FROM generate_series(1, $3) AS n",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(crate::guard::RUNS_PER_MINUTE * 2)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let done = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((done[0].ran, done[0].failed), (1, 0));
+}
