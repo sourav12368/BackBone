@@ -71,6 +71,8 @@ async fn start() -> std::io::Result<()> {
     if let Some(meta) = meta {
         routes = routes.merge(meta);
     }
+    // Intake and Meta routes are merged here, so the baseline headers go on the whole router.
+    let routes = backbone_web::harden(routes);
     backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
     plugins::start_finance_mail(pool.clone());
     plugins::start_files(pool.clone()).map_err(|_| std::io::Error::other("files.stores"))?;
