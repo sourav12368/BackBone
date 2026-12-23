@@ -475,6 +475,8 @@ async fn a_meta_source_is_connected_with_the_app_secret_and_shows_its_address(po
         .await
         .unwrap();
     let pipeline = pipeline.to_string();
+    let meta = screen(&c, "connect-meta").await.unwrap();
+    assert!(meta.blocks.iter().any(|b| matches!(b, Block::Form { fields, .. } if fields.iter().any(|f| f.name=="app_secret" && f.kind==FieldKind::Secret))));
     intake::install_field_key(intake::FieldKey::from_hex(&"07".repeat(32)).unwrap());
     let done = act(
         &c,

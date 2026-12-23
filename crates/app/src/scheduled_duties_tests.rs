@@ -358,6 +358,10 @@ async fn the_duty_form_refuses_what_it_should_and_shows_nothing_of_other_peoples
         session_hash: &[0x12; 32],
     };
     assert!(screen(&mate, "").await.is_err());
+    assert!(matches!(
+        screen(&mate, "new").await,
+        Err(ActionError::Denied)
+    ));
     assert!(screen(&mate, &id).await.is_err());
     assert!(matches!(
         screen(&owner, &Uuid::from_u128(5).to_string()).await,

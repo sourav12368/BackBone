@@ -433,6 +433,7 @@ async fn people_can_start_a_project_add_a_task_and_work_it_through_the_screens(p
     assert!(text(&screen(&owner, "projects").await.unwrap()).contains("projects-projects-empty"));
     let form = text(&screen(&owner, "project/new").await.unwrap());
     assert!(form.contains("Mate") && !form.contains("Owner"));
+    assert!(!form.contains("Outsider"));
     let project: Uuid = act(
         &owner,
         "project_save",

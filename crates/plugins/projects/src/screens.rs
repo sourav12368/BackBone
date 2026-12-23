@@ -629,7 +629,7 @@ async fn project_form(ctx: &Ctx<'_>, rest: &str) -> Result<Screen, ActionError> 
     } else {
         Some(project_detail(ctx, rest.parse().map_err(|_| ActionError::Invalid)?).await?)
     };
-    let people = company_people(ctx).await?;
+    let people = company_people(ctx, current.as_ref().map(|p| p.id)).await?;
     let me = backbone_core::actions::current_person(ctx).await?;
     let owner = current.as_ref().map_or(me, |p| p.owner);
     let options = people

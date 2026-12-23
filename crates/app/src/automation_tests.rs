@@ -313,7 +313,16 @@ async fn the_editor_builds_changes_and_refuses_half_filled_rows(pool: PgPool) {
     changed.push(("id", &id));
     changed.retain(|(k, v)| !(*k == "s1_title" && *v == "Chase it"));
     changed.push(("s1_title", "Chase again"));
+    let original = Uuid::from_u128(0x12);
+    sqlx::query("UPDATE automation_rule SET steps=jsonb_set(steps,'{0,assignee}',to_jsonb($1::uuid)) WHERE id=$2")
+        .bind(original).bind(id.parse::<Uuid>().unwrap()).execute(&pool).await.unwrap();
     act(&c, "rule_edit", &form(&changed)).await.unwrap();
+    let assignee: String =
+        sqlx::query_scalar("SELECT steps #>> '{0,assignee}' FROM automation_rule")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(assignee, original.to_string());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM automation_rule")
             .fetch_one(&pool)
