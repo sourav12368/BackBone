@@ -74,3 +74,12 @@ The web crate already serves `GET /app/{plugin}/download/{item}` through `regist
 ### Plain-words errors
 
 An action's answer to a posted screen form is normally ignored and the browser returns to the form's `back` page. An answer that starts with `to:` and names a page of the same plugin (the same safe characters as `back`) now sends the browser there. Payroll uses it to open the new run after `run_create`, and to explain a refused pay item or calculation. The explaining answer is only given after the same check the action makes, and nothing is written.
+
+## Retention (proposal, owner to confirm periods)
+
+Payroll keeps three kinds of record that outlive a pay run: the calculation lines with their workings (`payroll_run_line`, `payroll_run_input`), locked runs, and export records (`payroll_export`, with the audit entry). The sealed salary and bank columns are covered by person erasure like any other personal data.
+
+- Run lines, inputs and export records are kept for the period the client's accountant or law requires for pay records, then erased together with the run's payslip workings. The period is the client's choice and is not set by this software; the processing register holds a placeholder that is not in force until the owner reviews it.
+- Rows of a locked run are never edited or deleted before that period ends (the lock triggers refuse it); expiry is an audited erasure action, not a database delete by hand.
+- Saving a retention rule does not delete anything (docs/SECURITY.md). Scheduled enforcement for these tables is not built; it needs the retention types for payroll added to the closed set in core (a core change in its own PR) once the owner picks the periods.
+- Audit entries hold opaque ids only and stay.

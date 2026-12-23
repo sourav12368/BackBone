@@ -17,6 +17,13 @@ pub enum Cell {
         text: String,
         to: String,
     },
+    /// Text that links to a page of another plugin (`/app/{plugin}/{to}`). Whether the person
+    /// may open that page is for that plugin to decide.
+    LinkTo {
+        text: String,
+        plugin: &'static str,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

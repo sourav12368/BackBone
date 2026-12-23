@@ -60,9 +60,16 @@ fn table(
     let rows = tasks
         .iter()
         .map(|task| {
-            let mut row = vec![Cell::Text(
-                titles.get(&task.id).cloned().unwrap_or_default(),
-            )];
+            let title = titles.get(&task.id).cloned().unwrap_or_default();
+            let mut row = vec![if title.is_empty() {
+                Cell::Text(title)
+            } else {
+                Cell::LinkTo {
+                    text: title,
+                    plugin: "projects",
+                    to: format!("task/{}", task.id),
+                }
+            }];
             if let Some(names) = names {
                 row.push(Cell::Text(
                     names.get(&task.assignee).cloned().unwrap_or_default(),

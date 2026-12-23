@@ -691,6 +691,11 @@ async fn balances_are_set_from_the_profile_and_read_with_scope(pool: PgPool) {
         .unwrap();
     assert_eq!(tables(&page)[1][0][..2], [text("Annual"), text("12")]);
     assert_eq!(forms(&page, "balance_set").len(), 1);
+    let year_field = forms(&page, "balance_set")[0]
+        .iter()
+        .find(|f| f.name == "year")
+        .unwrap();
+    assert_eq!(year_field.kind, FieldKind::Text(y.to_string()));
     assert_eq!(
         post(
             &pool,

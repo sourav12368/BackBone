@@ -146,6 +146,11 @@ async fn a_task_overdue_by_one_day_shows_first_and_to_the_manager_and_goes_when_
         .await
         .unwrap();
     let text = format!("{page:?}");
+    // Each title links to its task page in Projects.
+    assert!(
+        text.contains("LinkTo") && text.contains("plugin: \"projects\"") && text.contains("task/"),
+        "{text}"
+    );
     let (a, b) = (text.find("Late by a day"), text.find("Today"));
     assert!(a.is_some() && b.is_some() && a < b, "{text}");
     let page = backbone::my_work::screen::screen(&ctx(&pool, &OWNER_HASH), "team")
