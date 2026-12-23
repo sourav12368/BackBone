@@ -8,6 +8,7 @@ use backbone_core::{
         breach, consent, dpia,
         erase::EraseInput,
         groups::{self, GroupInput, GroupPerson, GroupRow, GroupsBoard, MemberInput},
+        invitation,
         people::{self, InviteInput, PersonRow},
         processing,
         retention::{self, DataType as RetentionDataType},
@@ -173,6 +174,13 @@ impl From<retention::RetentionRule> for RetentionRuleView {
 enum Page {
     Login(Option<&'static str>),
     Reset(bool, bool),
+    InviteStart(bool),
+    InviteComplete {
+        email: String,
+        challenge: String,
+        secret: String,
+    },
+    InviteCompleteError,
     Region(Regional, bool),
     Brand(BrandForm, Option<(&'static str, bool)>),
     People {
@@ -401,6 +409,10 @@ fn activity_action_key(action: ActivityAction) -> &'static str {
         ActivityAction::ConsentWithdrawn => "activity-action-consent-withdrawn",
         ActivityAction::RegionalSaved => "activity-action-regional-saved",
         ActivityAction::PersonInvited => "activity-action-person-invited",
+        ActivityAction::InvitationResent => "activity-action-invitation-resent",
+        ActivityAction::InvitationSetupStarted => "activity-action-invitation-started",
+        ActivityAction::InvitationAccepted => "activity-action-invitation-accepted",
+        ActivityAction::InvitationCleaned => "activity-action-invitation-cleaned",
         ActivityAction::PersonDeactivated => "activity-action-person-deactivated",
         ActivityAction::PersonErased => "activity-action-person-erased",
         ActivityAction::PersonHoldChanged => "activity-action-person-hold-changed",
@@ -498,6 +510,9 @@ fn document(
         Page::Menu => t("nav-menu"),
         Page::Signed(..) => String::new(),
         Page::Reset(..) => t("reset-title"),
+        Page::InviteStart(..) | Page::InviteComplete { .. } | Page::InviteCompleteError => {
+            t("invite-title")
+        }
         Page::Region(..) => t("regional"),
         Page::Brand(..) => t("admin-brand"),
         Page::People { .. } => t("admin-people"),
@@ -560,6 +575,46 @@ fn document(
                 })}
                 <button class="btn btn-primary" type="submit">{t(if confirm {"reset-title"} else {"reset-send"})}</button>
             </form>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
+        }.into_any(),
+        Page::InviteStart(failed) => view! {
+            <p class="text-base-content/80">{t("invite-start-info")}</p>
+            {failed.then(|| view! { <p role="alert" class="alert alert-error">{t("invite-start-error")}</p> })}
+            <form method="post" class="grid gap-5" action="/accept-invite">
+                <label class="grid gap-2 text-sm font-semibold">{t("email")}
+                    <input class="input w-full" type="email" autocomplete="username" name="email" maxlength="254" required/>
+                </label>
+                <label class="grid gap-2 text-sm font-semibold">{t("invite-code")}
+                    <input class="input w-full font-mono" name="code" autocomplete="off" maxlength="64" required/>
+                </label>
+                <button class="btn btn-primary w-full" type="submit">{t("invite-continue")}</button>
+            </form>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
+        }.into_any(),
+        Page::InviteComplete { email, challenge, secret } => view! {
+            <p class="text-base-content/80">{t("invite-complete-info")}</p>
+            <div class="rounded-box border border-base-300 bg-base-100 p-4 grid gap-2">
+                <p class="text-sm font-semibold">{t("invite-secret-label")}</p>
+                <code class="font-mono text-sm break-all select-all">{secret}</code>
+                <p class="text-sm text-base-content/80">{t("invite-secret-hint")}</p>
+            </div>
+            <form method="post" class="grid gap-5" action="/accept-invite/complete">
+                <input type="hidden" name="email" value=email/>
+                <input type="hidden" name="challenge" value=challenge/>
+                <label class="grid gap-2 text-sm font-semibold">{t("authenticator-code")}
+                    <input class="input w-full tracking-widest" name="totp" inputmode="numeric" autocomplete="one-time-code" minlength="6" maxlength="6" pattern="[0-9]{6}" required/>
+                    <span class="font-normal text-base-content/80">{t("code-hint")}</span>
+                </label>
+                <label class="grid gap-2 text-sm font-semibold">{t("new-password")}
+                    <input class="input w-full" name="password" type="password" autocomplete="new-password" minlength="15" maxlength="256" required/>
+                </label>
+                <button class="btn btn-primary w-full" type="submit">{t("invite-activate")}</button>
+            </form>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
+        }.into_any(),
+        Page::InviteCompleteError => view! {
+            <p role="alert" class="alert alert-error">{t("invite-complete-error")}</p>
+            <a class="btn btn-primary w-full" href="/accept-invite">{t("invite-start-again")}</a>
             <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
         }.into_any(),
         Page::Region(current,saved)=>{
@@ -648,6 +703,7 @@ fn document(
                     } else {
                         person.roles.join(", ")
                     };
+                    let resend_action = format!("/admin/people/{}/resend", person.id);
                     let deactivate_action = format!("/admin/people/{}/deactivate", person.id);
                     let erase_action = format!("/admin/people/{}/erase", person.id);
                     view! {
@@ -668,6 +724,11 @@ fn document(
                             </div>
                             {(!is_self).then(|| view! {
                                 <div class="grid min-w-0 gap-2">
+                                    {(person.status == "invited").then(|| view! {
+                                        <form action=resend_action method="post" class="grid min-w-0">
+                                            <button class="btn btn-outline btn-sm w-full sm:w-auto" type="submit">{t("people-resend")}</button>
+                                        </form>
+                                    })}
                                     {(person.status != "inactive").then(|| view! {
                                         <details class="min-w-0">
                                             <summary class="btn btn-outline btn-sm">{t("people-deactivate")}</summary>
@@ -2312,7 +2373,7 @@ pub(super) async fn authenticate(
     form: Result<Form<Credentials>, FormRejection>,
 ) -> Response {
     match sign_in(state.clone(), peer, headers.clone(), form).await {
-        Ok(response) => redirect_if_html(&headers, response, "/settings/region"),
+        Ok((response, destination)) => redirect_if_html(&headers, response, destination),
         Err(status) if html(&headers) => {
             let key = if status == StatusCode::TOO_MANY_REQUESTS {
                 "sign-in-limited"
@@ -3511,6 +3572,65 @@ pub(super) async fn invite_person(
                 state,
                 preserved,
                 Some(("people-invite-conflict", true)),
+                StatusCode::CONFLICT,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("access-denied"),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("people-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn resend_invitation(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match people_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(target) = id.parse::<Uuid>() else {
+        return render_people(
+            auth,
+            state,
+            InviteForm::default(),
+            Some(("people-resend-conflict", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match invitation::resend(&ctx, target).await {
+        Ok(()) => refresh_people(auth, state, ("people-resent-ok", false), StatusCode::OK).await,
+        Err(ActionError::Conflict | ActionError::NotFound | ActionError::Invalid) => {
+            render_people(
+                auth,
+                state,
+                InviteForm::default(),
+                Some(("people-resend-conflict", true)),
                 StatusCode::CONFLICT,
             )
             .await
@@ -6066,6 +6186,110 @@ pub(super) async fn change(
     }
     Ok(render(auth, Page::Reset(true, true), StatusCode::BAD_REQUEST).await)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InviteStartForm {
+    email: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InviteCompleteForm {
+    email: String,
+    challenge: String,
+    totp: String,
+    password: String,
+}
+
+pub(super) async fn invite_start_page(State(auth): State<Arc<Auth>>) -> Response {
+    render(auth, Page::InviteStart(false), StatusCode::OK).await
+}
+
+pub(super) async fn invite_start(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    form: Result<Form<InviteStartForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let result = match form {
+        Ok(Form(input)) => {
+            let allowed = auth
+                .invite_starts
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .allow(Instant::now(), peer.ip(), &input.email);
+            if allowed && input.email.len() <= 254 {
+                let key = Zeroizing::new(*auth.key);
+                actions::invitation::start_setup(
+                    &auth.pool,
+                    key,
+                    &input.email,
+                    Zeroizing::new(input.code),
+                )
+                .await
+                .ok()
+                .map(|setup| (input.email, setup))
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+    tokio::time::sleep_until(deadline).await;
+    if let Some((email, setup)) = result {
+        return Ok(render(
+            auth,
+            Page::InviteComplete {
+                email,
+                challenge: setup.challenge.to_string(),
+                secret: setup.secret.to_string(),
+            },
+            StatusCode::OK,
+        )
+        .await);
+    }
+    Ok(render(auth, Page::InviteStart(true), StatusCode::BAD_REQUEST).await)
+}
+
+pub(super) async fn invite_complete(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    form: Result<Form<InviteCompleteForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let Ok(Form(input)) = form else {
+        return Ok(render(auth, Page::InviteCompleteError, StatusCode::BAD_REQUEST).await);
+    };
+    let allowed = auth
+        .invite_completions
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &input.email);
+    if allowed
+        && actions::invitation::complete_setup(
+            &auth.pool,
+            &auth.key,
+            &input.email,
+            Zeroizing::new(input.challenge),
+            Zeroizing::new(input.totp),
+            Zeroizing::new(input.password),
+        )
+        .await
+        .is_ok()
+    {
+        let mut response = axum::response::Redirect::to("/sign-in").into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(response);
+    }
+    Ok(render(auth, Page::InviteCompleteError, StatusCode::BAD_REQUEST).await)
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn consent_document_lists_records_and_offers_both_forms() {
@@ -6171,6 +6395,14 @@ async fn every_screen_renders_with_every_label_present() {
     for (confirm, failed) in [(false, false), (true, false), (true, true)] {
         pages.push(Page::Reset(confirm, failed));
     }
+    pages.push(Page::InviteStart(false));
+    pages.push(Page::InviteStart(true));
+    pages.push(Page::InviteComplete {
+        email: "new@example.invalid".to_owned(),
+        challenge: "00".repeat(32),
+        secret: "JBSWY3DPEHPK3PXP".to_owned(),
+    });
+    pages.push(Page::InviteCompleteError);
     pages.push(Page::Region(regional.clone(), false));
     pages.push(Page::Region(regional, true));
     let brand_form = BrandForm {

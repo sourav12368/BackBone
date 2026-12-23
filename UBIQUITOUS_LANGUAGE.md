@@ -23,6 +23,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `AuditEntry` | Activity | A permanent record of who did what, when |
 | `BrandKit` | Branding | The `brand/` folder: name, logos, tokens, wording |
 | `OutgoingMessage` | Outgoing message | One email waiting in the shared queue for the worker to send. Its address is read from the person at send time, and its text is kept only until it is sent |
+| `StaffInvitation` | Invitation | A single-use expiring onboarding record linked to an outgoing invitation message. Stores only a proof digest and, after mailbox proof, a pending encrypted authenticator seed; deleted on activation, resend, cancellation or expiry |
 
 ## Work
 

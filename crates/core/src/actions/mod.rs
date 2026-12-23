@@ -17,6 +17,7 @@ pub mod gdpr;
 pub mod groups;
 pub mod install;
 pub mod intake;
+pub mod invitation;
 pub mod outbox;
 pub mod people;
 pub mod plugins;
@@ -94,6 +95,7 @@ pub enum AuthorityKind {
     SignedSource,
     /// A person proved by a reset code and a fresh authenticator code.
     ResetVerified,
+    Invitation,
     /// First-run install for an empty company.
     Install,
     /// A person proved by password and authenticator code, before a session exists.
@@ -703,6 +705,7 @@ enum Authority<'a> {
     SignedSource(&'a intake::Verified),
     System,
     ResetVerified(Uuid),
+    Invitation(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
     Credentials(Uuid),
@@ -758,7 +761,8 @@ async fn dispatch<A: Action>(
         (Authority::SignedSource(verified), AuthorityKind::SignedSource) => {
             intake::authorize_dispatch(A::NAME, A::CAPABILITY, verified, &mut tx).await?
         }
-        (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
+        (Authority::Invitation(actor), AuthorityKind::Invitation)
+        | (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
             scope: Scope::Own,
             session_id: None,

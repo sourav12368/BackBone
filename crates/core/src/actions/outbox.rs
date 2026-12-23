@@ -23,6 +23,8 @@ pub const MAX_BODY: usize = 850;
 /// the table's check constraint and a text in the worker's locale file.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Template {
+    /// Generated only while leasing a current invitation. Never accepted from a plugin.
+    Invitation { code: Zeroizing<String> },
     /// Tells the named approver there is a leave request to decide. Carries only the relative
     /// path (with the one-time token) of the page; the worker adds the site address.
     ApprovalLink { path_with_token: String },
@@ -43,6 +45,7 @@ impl std::fmt::Debug for Template {
 impl Template {
     pub const fn key(&self) -> &'static str {
         match self {
+            Self::Invitation { .. } => "staff_invitation",
             Self::ApprovalLink { .. } => "approval_link",
             Self::Rendered { .. } => "rendered",
         }
@@ -50,6 +53,7 @@ impl Template {
 
     pub(crate) fn validate(&self) -> Result<(), ActionError> {
         match self {
+            Self::Invitation { .. } => Err(ActionError::Denied),
             Self::ApprovalLink { path_with_token } => {
                 let ok = path_with_token.starts_with('/')
                     && !path_with_token.starts_with("//")
@@ -87,6 +91,7 @@ impl Template {
 
     pub(crate) fn payload(&self) -> Zeroizing<Vec<u8>> {
         match self {
+            Self::Invitation { .. } => Zeroizing::new(Vec::new()),
             Self::ApprovalLink { path_with_token } => {
                 Zeroizing::new(path_with_token.as_bytes().to_vec())
             }
@@ -235,6 +240,8 @@ impl std::fmt::Debug for Delivery {
 
 #[derive(Serialize)]
 struct Claimed {
+    #[serde(skip)]
+    invitation: Option<Zeroizing<String>>,
     id: Uuid,
     lease: Uuid,
     email: String,
@@ -251,6 +258,13 @@ pub async fn claim(pool: &PgPool) -> Result<Option<Delivery>, ActionError> {
         Err(e) => return Err(e),
     };
     let lease = row.lease;
+    if let Some(code) = row.invitation {
+        return Ok(Some(Delivery {
+            email: Zeroizing::new(row.email),
+            template: Template::Invitation { code },
+            lease,
+        }));
+    }
     let opened = crate::fields::open(TABLE, COLUMN, row.id, &row.payload)
         .and_then(|plain| Template::from_stored(&row.template, &plain));
     match opened {
@@ -287,7 +301,8 @@ impl Action for Claim {
     ) -> Result<(Self::Output, Vec<Event>), ActionError> {
         let row = sqlx::query!(
             "SELECT m.id,m.recipient_id,m.attempts,m.template,m.payload_enc,m.state,p.email,
-                    (p.status='active' AND p.anonymized_at IS NULL AND p.email<>'' AND p.company_id=m.company_id) AS \"usable!\"
+                    (p.status=CASE WHEN m.template='staff_invitation' THEN 'invited' ELSE 'active' END
+                     AND p.anonymized_at IS NULL AND p.email<>'' AND p.company_id=m.company_id) AS \"usable!\"
              FROM outbox_message m JOIN person p ON p.id=m.recipient_id
              WHERE (m.state='queued' AND m.next_attempt<=clock_timestamp())
                 OR (m.state='sending' AND m.lease_until<=clock_timestamp())
@@ -308,6 +323,15 @@ impl Action for Claim {
         } else {
             None
         };
+        let invitation = if failure.is_none() && row.template == "staff_invitation" {
+            invitation::issue_code(tx, row.id, row.recipient_id).await?
+        } else {
+            None
+        };
+        let failure = failure.or_else(|| {
+            (row.template == "staff_invitation" && invitation.is_none())
+                .then_some("invitation_closed")
+        });
         if let Some(code) = failure {
             sqlx::query!(
                 "UPDATE outbox_message SET state='failed',lease=NULL,lease_until=NULL,payload_enc='\\x'::bytea,
@@ -336,6 +360,7 @@ impl Action for Claim {
         .await?;
         Ok((
             Some(Claimed {
+                invitation,
                 id: row.id,
                 lease,
                 email: row.email,

@@ -90,6 +90,13 @@ mod cases {
             ("core.consent_withdraw", ActivityAction::ConsentWithdrawn),
             ("core.regional_save", ActivityAction::RegionalSaved),
             ("core.person_invite", ActivityAction::PersonInvited),
+            ("core.invitation_resend", ActivityAction::InvitationResent),
+            (
+                "core.invitation_start",
+                ActivityAction::InvitationSetupStarted,
+            ),
+            ("core.invitation_accept", ActivityAction::InvitationAccepted),
+            ("core.invitation_cleanup", ActivityAction::InvitationCleaned),
             ("core.person_deactivate", ActivityAction::PersonDeactivated),
             ("core.person_erase", ActivityAction::PersonErased),
             ("core.person_hold_set", ActivityAction::PersonHoldChanged),

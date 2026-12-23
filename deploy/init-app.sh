@@ -40,6 +40,12 @@ GRANT UPDATE (password_hash, updated_at) ON credential TO app;
 GRANT DELETE ON session TO app;
 GRANT INSERT, UPDATE (updated_at) ON session TO app;
 GRANT SELECT (person_id, password_hash, created_at, updated_at) ON credential TO app;
+GRANT INSERT (id, created_by, person_id, password_hash) ON credential TO app;
+GRANT INSERT (id, created_by, person_id, seed_enc, last_totp_step) ON totp TO app;
+REVOKE ALL ON staff_invitation FROM app;
+GRANT SELECT, DELETE ON staff_invitation TO app;
+GRANT INSERT (person_id, message_id, created_by) ON staff_invitation TO app;
+GRANT UPDATE (proof, seed_enc, expires_at) ON staff_invitation TO app;
 GRANT SELECT (person_id, seed_enc, last_totp_step, created_at, updated_at), UPDATE (last_totp_step, updated_at) ON totp TO app;
 
 GRANT SELECT (id, created_at, created_by, kind, subject, processed_at, attempts) ON event TO app;

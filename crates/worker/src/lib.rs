@@ -1,6 +1,7 @@
 //! Deliver password reset messages and consume durable event deliveries without exposing payloads or SMTP errors to logs.
 use backbone_core::{
     actions::{
+        invitation,
         outbox::{self, Template as Queued},
         reset,
     },
@@ -23,6 +24,8 @@ struct Template {
     body: String,
     approval_subject: String,
     approval_body: String,
+    invite_subject: String,
+    invite_body: String,
 }
 impl Template {
     fn new(from: &str) -> io::Result<Self> {
@@ -52,6 +55,8 @@ impl Template {
             body: text("reset-body")?,
             approval_subject: text("approval-link-subject")?,
             approval_body: text("approval-link-body")?,
+            invite_subject: text("invitation-subject")?,
+            invite_body: text("invitation-body")?,
         })
     }
     fn message(&self, email: &str, code: &str) -> io::Result<Message> {
@@ -64,6 +69,14 @@ impl Template {
     }
     fn queued_message(&self, email: &str, queued: &Queued, origin: &str) -> io::Result<Message> {
         let (subject, body) = match queued {
+            Queued::Invitation { code } => (
+                self.invite_subject.as_str(),
+                format!(
+                    "{}\r\n\r\n{origin}/accept-invite\r\n\r\n{}",
+                    self.invite_body,
+                    code.as_str()
+                ),
+            ),
             Queued::ApprovalLink { path_with_token } => (
                 self.approval_subject.as_str(),
                 format!("{}\r\n\r\n{origin}{path_with_token}", self.approval_body),
@@ -110,9 +123,9 @@ async fn deliver_queued<T: AsyncTransport + Sync>(
     let Some(delivery) = outbox::claim(pool).await? else {
         return Ok(false);
     };
-    // Only a message that carries a link needs the site address.
+    // Only messages that carry a link need the site address.
     let origin = match &delivery.template {
-        Queued::ApprovalLink { .. } => public_origin(origin),
+        Queued::ApprovalLink { .. } | Queued::Invitation { .. } => public_origin(origin),
         Queued::Rendered { .. } => Some(""),
     };
     let code = match (origin, &delivery.template) {
@@ -163,7 +176,10 @@ pub fn start_with_handlers(pool: PgPool, registry: events::HandlerRegistry) -> i
         eprintln!("mail.disabled");
         tokio::spawn(async move {
             loop {
-                if reset::cleanup(&pool).await.is_err() || outbox::cleanup(&pool).await.is_err() {
+                if reset::cleanup(&pool).await.is_err()
+                    || outbox::cleanup(&pool).await.is_err()
+                    || invitation::cleanup(&pool).await.is_err()
+                {
                     eprintln!("mail.cleanup_failed");
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -196,7 +212,9 @@ pub fn start_with_handlers(pool: PgPool, registry: events::HandlerRegistry) -> i
     let outbox_relay = relay.clone();
     tokio::spawn(async move {
         loop {
-            if outbox::cleanup(&outbox_pool).await.is_err() {
+            if outbox::cleanup(&outbox_pool).await.is_err()
+                || invitation::cleanup(&outbox_pool).await.is_err()
+            {
                 eprintln!("mail.cleanup_failed");
             }
             match deliver_queued(&outbox_pool, &outbox_template, &outbox_relay, &origin).await {
@@ -605,5 +623,91 @@ mod tests {
             .await
             .unwrap();
         assert!(blank);
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn queued_invitation_sends_fixed_url_and_separate_code_and_handles_origin_and_retry(
+        pool: PgPool,
+    ) {
+        backbone_core::fields::install_test_key();
+        sqlx::raw_sql(
+            "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+             VALUES ('00000000-0000-0000-0000-000000000002','00000000-0000-7000-8000-000000000001',
+                     'Worker test','UTC','GBP',1,'GB');
+             INSERT INTO person (id,company_id,created_by,name,email,status)
+             VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',
+                     '00000000-0000-7000-8000-000000000001','New Hire','newhire@example.invalid','invited');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let msg_id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO outbox_message (id,created_by,company_id,recipient_id,template,payload_enc)
+             VALUES ($1,'00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',
+                     '00000000-0000-0000-0000-000000000001','staff_invitation','\\x'::bytea)",
+        )
+        .bind(msg_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO staff_invitation (person_id,message_id,created_by)
+             VALUES ('00000000-0000-0000-0000-000000000001',$1,'00000000-0000-0000-0000-000000000001')",
+        )
+        .bind(msg_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let template = Template::new("sender@example.invalid").unwrap();
+        let bad_sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        // Plain HTTP non-localhost origin sends nothing.
+        assert!(
+            deliver_queued(&pool, &template, &bad_sink, "http://app.example.invalid")
+                .await
+                .unwrap()
+        );
+        assert!(bad_sink.messages().await.is_empty());
+        assert_eq!(
+            message_state(&pool).await,
+            ("queued".into(), 1, Some("origin_config".into()))
+        );
+
+        // Retry with valid HTTPS origin succeeds and never embeds the code in the URL.
+        sqlx::query("UPDATE outbox_message SET next_attempt=clock_timestamp()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ok_sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        assert!(
+            deliver_queued(&pool, &template, &ok_sink, "https://app.example.invalid")
+                .await
+                .unwrap()
+        );
+        let messages = ok_sink.messages().await;
+        assert_eq!(messages.len(), 1);
+        let body = &messages[0].1;
+        assert!(body.contains("To: newhire@example.invalid"));
+        assert!(body.contains("https://app.example.invalid/accept-invite\r\n"));
+        assert!(!body.contains("/accept-invite?"));
+        assert!(!body.contains("/accept-invite/"));
+        assert_eq!(message_state(&pool).await, ("sent".into(), 2, None));
+        let audit_dump: String = sqlx::query_scalar(
+            "SELECT COALESCE(string_agg(COALESCE(before::text,'')||COALESCE(after::text,''), ' '), '') FROM audit_entry",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!audit_dump.contains("newhire@example.invalid"));
+
+        // Expired invitation cleanup runs cleanly without sending.
+        sqlx::query(
+            "UPDATE staff_invitation SET expires_at = clock_timestamp() - interval '1 minute'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(invitation::cleanup(&pool).await.unwrap(), 1);
     }
 }

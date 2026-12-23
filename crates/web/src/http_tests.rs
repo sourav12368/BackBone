@@ -52,6 +52,10 @@ impl Call<'_> {
         self.accept = Some("application/json");
         self
     }
+    fn wants_html(mut self) -> Self {
+        self.accept = Some("text/html");
+        self
+    }
 }
 
 fn get<'a>(path: &'a str, cookie: Option<&'a str>) -> Call<'a> {
@@ -478,10 +482,19 @@ async fn every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_
             "/password-reset/confirm",
             "email=a%40b.invalid&code=00&totp=000000&password=x",
         ),
+        ("/accept-invite", "email=a%40b.invalid&code=00"),
+        (
+            "/accept-invite/complete",
+            "email=a%40b.invalid&challenge=00&totp=000000&password=x",
+        ),
         ("/gdpr/consent", "purpose=a&notice_version=v1"),
         ("/gdpr/consent/withdraw", "purpose=a"),
         ("/admin/brand", ""),
         ("/admin/people/invite", "name=A&email=a%40example.invalid"),
+        (
+            "/admin/people/00000000-0000-0000-0000-000000000009/resend",
+            "",
+        ),
         (
             "/admin/people/00000000-0000-0000-0000-000000000009/deactivate",
             "confirm=1",
@@ -5249,4 +5262,211 @@ async fn every_response_carries_the_baseline_headers(pool: PgPool) {
         assert!(policy.contains("default-src 'none'"), "{what}: {policy}");
         assert!(!policy.contains("unsafe"), "{what}: {policy}");
     }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn employee_invitation_accept_login_menu_and_resend_under_app_role(pool: PgPool) {
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+    let owner_cookie = sign_in(&router, &owner, None).await;
+
+    // Owner HTML login still lands on /settings/region.
+    sqlx::query("UPDATE totp SET last_totp_step = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let owner_login_body = format!(
+        "email={}&password={}&code={}",
+        owner.email.replace('@', "%40"),
+        owner.password,
+        owner.code()
+    );
+    let owner_login_req = post("/sign-in", None, vec![ORIGIN], &owner_login_body).wants_html();
+    let (owner_login_status, owner_login_headers) = send(&router, owner_login_req).await;
+    assert_eq!(owner_login_status, StatusCode::SEE_OTHER);
+    assert_eq!(owner_login_headers[header::LOCATION], "/settings/region");
+
+    // Owner invites an employee through the web form.
+    let email = "hire@example.invalid";
+    let (invite_status, invite_headers, invite_html) = send_bytes(
+        &router,
+        post(
+            "/admin/people/invite",
+            Some(&owner_cookie),
+            vec![ORIGIN],
+            "name=New+Hire&email=hire%40example.invalid",
+        ),
+    )
+    .await;
+    assert_eq!(invite_status, StatusCode::OK);
+    let invite_body = std::str::from_utf8(&invite_html).unwrap();
+    assert!(invite_body.contains("Resend invitation"));
+    assert_eq!(invite_headers[header::CACHE_CONTROL], "no-store");
+    let employee_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM person WHERE email = $1")
+        .bind(email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // First invitation code is claimed and invalidated when admin clicks resend.
+    let first_delivery = backbone_core::actions::outbox::claim(&app_pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_code = match &first_delivery.template {
+        backbone_core::actions::outbox::Template::Invitation { code } => code.to_string(),
+        _ => panic!("expected invitation"),
+    };
+    backbone_core::actions::outbox::finish_sent(&app_pool, first_delivery)
+        .await
+        .unwrap();
+    let (resend_status, _) = send(
+        &router,
+        post(
+            &format!("/admin/people/{employee_id}/resend"),
+            Some(&owner_cookie),
+            vec![ORIGIN],
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(resend_status, StatusCode::OK);
+    let (stale_status, _, _) = send_bytes(
+        &router,
+        post(
+            "/accept-invite",
+            None,
+            vec![ORIGIN],
+            &format!("email=hire%40example.invalid&code={first_code}"),
+        ),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::BAD_REQUEST);
+
+    // Worker claims the replacement invitation.
+    let second_delivery = backbone_core::actions::outbox::claim(&app_pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_code = match &second_delivery.template {
+        backbone_core::actions::outbox::Template::Invitation { code } => code.to_string(),
+        _ => panic!("expected replacement invitation"),
+    };
+    backbone_core::actions::outbox::finish_sent(&app_pool, second_delivery)
+        .await
+        .unwrap();
+
+    // GET /accept-invite renders step 1 with no-store.
+    let (page_status, page_headers, page_bytes) =
+        send_bytes(&router, get("/accept-invite", None)).await;
+    assert_eq!(page_status, StatusCode::OK);
+    assert_eq!(page_headers[header::CACHE_CONTROL], "no-store");
+    assert!(
+        std::str::from_utf8(&page_bytes)
+            .unwrap()
+            .contains("/accept-invite")
+    );
+
+    // Exchange code for setup challenge and one-time TOTP key.
+    let (start_status, start_headers, start_bytes) = send_bytes(
+        &router,
+        post(
+            "/accept-invite",
+            None,
+            vec![ORIGIN],
+            &format!("email=hire%40example.invalid&code={second_code}"),
+        ),
+    )
+    .await;
+    assert_eq!(start_status, StatusCode::OK);
+    assert_eq!(start_headers[header::CACHE_CONTROL], "no-store");
+    let start_html = std::str::from_utf8(&start_bytes).unwrap();
+    let between = |haystack: &str, left: &str, right: &str| {
+        let rest = haystack.split_once(left).unwrap().1;
+        rest.split_once(right).unwrap().0.to_owned()
+    };
+    let challenge = between(start_html, r#"name="challenge" value=""#, r#"""#);
+    let secret = between(start_html, "select-all\">", "</code>");
+
+    // Wrong TOTP refuses generically without echoing secret or challenge.
+    let (bad_complete_status, _, bad_complete_bytes) = send_bytes(
+        &router,
+        post(
+            "/accept-invite/complete",
+            None,
+            vec![ORIGIN],
+            &format!(
+                "email=hire%40example.invalid&challenge={challenge}&totp=000000&password=employee-password-15"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(bad_complete_status, StatusCode::BAD_REQUEST);
+    let bad_html = std::str::from_utf8(&bad_complete_bytes).unwrap();
+    assert!(!bad_html.contains(&secret));
+    assert!(!bad_html.contains(&challenge));
+
+    // Complete setup with a valid TOTP and 15+ char password; no session cookie is issued yet.
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 30
+        > 24
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let otp = testing::totp_code(&secret);
+    let (done_status, done_headers) = send(
+        &router,
+        post(
+            "/accept-invite/complete",
+            None,
+            vec![ORIGIN],
+            &format!(
+                "email=hire%40example.invalid&challenge={challenge}&totp={otp}&password=employee-password-15"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(done_status, StatusCode::SEE_OTHER);
+    assert_eq!(done_headers[header::LOCATION], "/sign-in");
+    assert!(done_headers.get(header::SET_COOKIE).is_none());
+
+    // Immediate replay with the consumed TOTP step is refused.
+    let (replay_status, _) = send(
+        &router,
+        post(
+            "/sign-in",
+            None,
+            vec![ORIGIN],
+            &format!("email=hire%40example.invalid&password=employee-password-15&code={otp}"),
+        ),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+
+    // Next TOTP step signs the employee in and routes HTML login to /menu (no admin.settings needed).
+    sqlx::query("UPDATE totp SET last_totp_step = last_totp_step - 1 WHERE person_id = $1")
+        .bind(employee_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let emp_login_body =
+        format!("email=hire%40example.invalid&password=employee-password-15&code={otp}");
+    let emp_login = post("/sign-in", None, vec![ORIGIN], &emp_login_body).wants_html();
+    let (emp_status, emp_headers) = send(&router, emp_login).await;
+    assert_eq!(emp_status, StatusCode::SEE_OTHER);
+    assert_eq!(emp_headers[header::LOCATION], "/menu");
+    let emp_cookie = emp_headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (menu_status, menu_html) = body_text(&router, "/menu", Some(&emp_cookie)).await;
+    assert_eq!(menu_status, StatusCode::OK);
+    assert!(!menu_html.is_empty());
 }

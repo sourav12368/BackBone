@@ -114,6 +114,24 @@ impl Action for Issue {
     }
 }
 
+pub(super) async fn hash_password(
+    password: Zeroizing<String>,
+) -> Result<Zeroizing<String>, ActionError> {
+    let permit = sessions::HASH_SLOTS
+        .try_acquire()
+        .map_err(|_| ActionError::Denied)?;
+    let hash = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        Argon2::default()
+            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+            .map(|h| Zeroizing::new(h.to_string()))
+            .map_err(|_| ActionError::Storage)
+    })
+    .await
+    .map_err(|_| ActionError::Storage)??;
+    Ok(hash)
+}
+
 struct Verified {
     id: Uuid,
     seed: Vec<u8>,
@@ -147,18 +165,7 @@ pub async fn complete(
         return Err(ActionError::Denied);
     }
     let step = sessions::verify_step(key, row.actor, &row.seed_enc, &totp)?;
-    let permit = sessions::HASH_SLOTS
-        .try_acquire()
-        .map_err(|_| ActionError::Denied)?;
-    let hash = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        Argon2::default()
-            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
-            .map(|h| Zeroizing::new(h.to_string()))
-            .map_err(|_| ActionError::Storage)
-    })
-    .await
-    .map_err(|_| ActionError::Storage)??;
+    let hash = hash_password(password).await?;
     dispatch::<Complete>(
         pool,
         Authority::ResetVerified(row.actor),

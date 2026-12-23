@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.id,m.recipient_id,m.attempts,m.template,m.payload_enc,m.state,p.email,\n                    (p.status='active' AND p.anonymized_at IS NULL AND p.email<>'' AND p.company_id=m.company_id) AS \"usable!\"\n             FROM outbox_message m JOIN person p ON p.id=m.recipient_id\n             WHERE (m.state='queued' AND m.next_attempt<=clock_timestamp())\n                OR (m.state='sending' AND m.lease_until<=clock_timestamp())\n             ORDER BY m.next_attempt LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
+  "query": "SELECT m.id,m.recipient_id,m.attempts,m.template,m.payload_enc,m.state,p.email,\n                    (p.status=CASE WHEN m.template='staff_invitation' THEN 'invited' ELSE 'active' END\n                     AND p.anonymized_at IS NULL AND p.email<>'' AND p.company_id=m.company_id) AS \"usable!\"\n             FROM outbox_message m JOIN person p ON p.id=m.recipient_id\n             WHERE (m.state='queued' AND m.next_attempt<=clock_timestamp())\n                OR (m.state='sending' AND m.lease_until<=clock_timestamp())\n             ORDER BY m.next_attempt LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
   "describe": {
     "columns": [
       {
@@ -101,5 +101,5 @@
       null
     ]
   },
-  "hash": "dba662c8318cab1219c196e7c8ecb74ecca08ab76269ec11a94ed0fcce46f377"
+  "hash": "98df11db824017b6ac762f90a7433c8da583a31fc25ddc95a3b8486d0703f22a"
 }

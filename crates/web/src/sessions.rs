@@ -38,6 +38,8 @@ struct Auth {
     limit: Mutex<Attempts>,
     requests: Mutex<Attempts>,
     confirmations: Mutex<Attempts>,
+    invite_starts: Mutex<Attempts>,
+    invite_completions: Mutex<Attempts>,
     exports: Mutex<Attempts>,
     erasures: Mutex<Attempts>,
     uploads: Mutex<Attempts>,
@@ -128,6 +130,11 @@ pub(crate) fn build(
             "/password-reset/confirm",
             get(screens::confirm).post(screens::change),
         )
+        .route(
+            "/accept-invite",
+            get(screens::invite_start_page).post(screens::invite_start),
+        )
+        .route("/accept-invite/complete", post(screens::invite_complete))
         .route("/gdpr/export", get(download_export))
         .route("/people/{id}/export", get(download_export_admin))
         .route(
@@ -148,6 +155,10 @@ pub(crate) fn build(
         .route("/menu", get(screens::menu))
         .route("/admin/people", get(screens::people))
         .route("/admin/people/invite", post(screens::invite_person))
+        .route(
+            "/admin/people/{id}/resend",
+            post(screens::resend_invitation),
+        )
         .route(
             "/admin/people/{id}/deactivate",
             post(screens::deactivate_person),
@@ -214,6 +225,8 @@ pub(crate) fn build(
             limit: limit(),
             requests: limit(),
             confirmations: limit(),
+            invite_starts: limit(),
+            invite_completions: limit(),
             exports: limit(),
             erasures: limit(),
             uploads: limit(),
@@ -405,7 +418,7 @@ async fn sign_in(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     form: Result<Form<Credentials>, FormRejection>,
-) -> Result<Response, StatusCode> {
+) -> Result<(Response, &'static str), StatusCode> {
     same_origin(&headers, &auth.origin)?;
     let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
     let password = Zeroizing::new(input.password);
@@ -421,7 +434,11 @@ async fn sign_in(
     let token = sessions::sign_in(&auth.pool, &auth.key, &input.email, password, code)
         .await
         .map_err(failure)?;
-    Ok(cookie(&token, 28800))
+    let destination = match sessions::digest(&token) {
+        Ok(hash) if sessions::has_all_settings(&auth.pool, &hash).await => "/settings/region",
+        _ => "/menu",
+    };
+    Ok((cookie(&token, 28800), destination))
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, StatusCode> {

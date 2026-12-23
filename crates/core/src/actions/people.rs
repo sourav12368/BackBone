@@ -89,6 +89,7 @@ impl Action for Invite {
         if created.rows_affected() != 1 {
             return Err(ActionError::Conflict);
         }
+        invitation::queue(tx, access.actor, id).await?;
         Ok((
             id,
             vec![Event {

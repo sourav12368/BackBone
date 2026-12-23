@@ -217,6 +217,32 @@ verify_outbox_grants() {
     run_app_sql "DELETE FROM outbox_message WHERE id = '$id';" >/dev/null
 }
 
+verify_staff_invitation_grants() {
+    local msg_id="00000000-0000-4000-8000-0000000000f1"
+    local invited_id="00000000-0000-4000-8000-0000000000f2"
+    run_app_sql "INSERT INTO person (id, created_by, company_id, name, email, status)
+                 VALUES ('$invited_id', '$person_id', '$company_id', 'Invited Test', 'invited-grant@example.invalid', 'invited');" >/dev/null
+    run_app_sql "INSERT INTO outbox_message (id, created_by, company_id, recipient_id, template, payload_enc)
+                 VALUES ('$msg_id', '$person_id', '$company_id', '$invited_id', 'staff_invitation', '\\x'::bytea);" >/dev/null
+    run_app_sql "INSERT INTO staff_invitation (person_id, message_id, created_by)
+                 VALUES ('$invited_id', '$msg_id', '$person_id');" >/dev/null
+    run_app_sql "UPDATE staff_invitation SET proof = decode(repeat('ab', 32), 'hex'), seed_enc = '\\x01'::bytea, expires_at = clock_timestamp() + interval '15 minutes' WHERE person_id = '$invited_id';" >/dev/null
+    test "$(run_app_sql "SELECT count(*) FROM staff_invitation WHERE person_id = '$invited_id';")" = "1"
+    expect_app_denied "invitation UPDATE person" "UPDATE staff_invitation SET person_id = person_id;"
+    expect_app_denied "invitation UPDATE message" "UPDATE staff_invitation SET message_id = message_id;"
+    expect_app_denied "invitation UPDATE created_by" "UPDATE staff_invitation SET created_by = created_by;"
+    expect_app_denied "invitation TRUNCATE" "TRUNCATE staff_invitation;"
+    run_app_sql "INSERT INTO credential (id, created_by, person_id, password_hash)
+                 VALUES (gen_random_uuid(), '$invited_id', '$invited_id', 'synthetic-hash');" >/dev/null
+    run_app_sql "INSERT INTO totp (id, created_by, person_id, seed_enc, last_totp_step)
+                 VALUES (gen_random_uuid(), '$invited_id', '$invited_id', '\\x01'::bytea, 1);" >/dev/null
+    run_app_sql "DELETE FROM staff_invitation WHERE person_id = '$invited_id';" >/dev/null
+    run_app_sql "DELETE FROM outbox_message WHERE id = '$msg_id';" >/dev/null
+    run_app_sql "DELETE FROM credential WHERE person_id = '$invited_id';" >/dev/null
+    run_app_sql "DELETE FROM totp WHERE person_id = '$invited_id';" >/dev/null
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM person WHERE id = '$invited_id';" >/dev/null
+}
+
 verify_role_deny_grants() {
     test "$(run_app_sql "SELECT inet_server_addr() IS NULL AND inet_server_port() IS NULL;")" = "t"
 
@@ -880,6 +906,7 @@ verify_scheduler_grants
 verify_file_grants
 verify_sign_in_lock_grants
 verify_outbox_grants
+verify_staff_invitation_grants
 verify_intake_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
@@ -940,6 +967,7 @@ GRANT ALL ON reports_digest_schedule, reports_digest TO app;
 GRANT ALL ON whatsapp_setting, whatsapp_template, whatsapp_contact, whatsapp_message TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT ALL ON outbox_message TO app;
+GRANT ALL ON staff_invitation TO app;
 GRANT ALL ON automation_rule, automation_run, automation_dead_letter TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -949,6 +977,7 @@ verify_scheduler_grants
 verify_file_grants
 verify_sign_in_lock_grants
 verify_outbox_grants
+verify_staff_invitation_grants
 verify_intake_grants
 verify_duty_grants
 verify_occurrence_grants

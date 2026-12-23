@@ -2983,6 +2983,12 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
             "outgoing email queue, not a record about the person; it holds no address, the sealed payload is blanked once sent or failed, and rows are removed after 30 or 90 days",
         ),
     ),
+    (
+        "staff_invitation",
+        Disposition::Excluded(
+            "single-use invitation proof digest and pending authenticator seed are security material, deleted on activation, cancellation or expiry",
+        ),
+    ),
 ];
 
 #[sqlx::test(migrations = "../../migrations/core")]

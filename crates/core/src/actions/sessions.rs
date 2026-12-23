@@ -25,6 +25,43 @@ pub fn digest(token: &str) -> Result<[u8; 32], ActionError> {
     Ok(Sha256::digest(bytes.as_slice()).into())
 }
 
+/// Whether the session identified by `token_hash` holds `admin.settings` at `all` scope
+/// (or is a superadmin). Used only to choose the post-sign-in landing page; every screen
+/// and action enforces permissions independently.
+pub async fn has_all_settings(pool: &PgPool, token_hash: &[u8; 32]) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM session s JOIN person p ON p.id = s.person_id
+             WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp()
+               AND p.status = 'active' AND p.anonymized_at IS NULL
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                       WHERE pr.person_id = p.id AND r.superadmin
+                   )
+                   OR (
+                       EXISTS (
+                           SELECT 1 FROM person_capability c
+                           WHERE c.person_id = p.id AND c.capability = 'admin.settings'
+                             AND c.scope = 'all'
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM person_capability c
+                           WHERE c.person_id = p.id AND c.capability = 'admin.settings'
+                             AND c.scope = 'off'
+                       )
+                   )
+               )
+         )",
+    )
+    .bind(&token_hash[..])
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
 /// Failures in one window that lock an account, the window, and how long the lock lasts
 /// (decision 0047). The in-memory limiter of decision 0017 still slows guessing within a
 /// minute; this part survives a restart.
