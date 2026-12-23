@@ -476,7 +476,7 @@ fn lead_rule(days: i64) -> Draft {
 async fn a_lead_rule_moves_the_follow_up_of_the_lead_the_event_is_about(pool: PgPool) {
     let app = fixture(&pool).await;
     save(&app, lead_rule(2), true).await.unwrap();
-    let lead = Uuid::from_u128(0xabc1);
+    let lead = Uuid::from_u128(0xab01);
     let done = deliver(&pool, &app, "lead.created", lead).await;
     assert_eq!((done[0].ran, done[0].failed), (1, 0));
     let rows: Vec<(Uuid, String)> =
@@ -592,4 +592,87 @@ async fn history_times_are_company_local_and_stopped_runs_do_not_count_toward_th
     .unwrap();
     let done = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
     assert_eq!((done[0].ran, done[0].failed), (1, 0));
+}
+
+fn open_leads_only(days: i64) -> Draft {
+    let mut d = lead_rule(days);
+    d.conditions = vec![Condition {
+        field: Field::LeadStage,
+        op: Op::Is,
+        value: 0,
+    }];
+    d
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_condition_on_the_lead_stage_is_read_when_the_rule_runs(pool: PgPool) {
+    let app = fixture(&pool).await;
+    save(&app, open_leads_only(1), true).await.unwrap();
+    // An open lead passes, a won lead is skipped and leaves no run, one the creator may not
+    // read fails and is listed.
+    let open = deliver(&pool, &app, "lead.created", Uuid::from_u128(0xab00)).await;
+    assert_eq!((open[0].ran, open[0].failed, open[0].skipped), (1, 0, 0));
+    let won = deliver(&pool, &app, "lead.created", Uuid::from_u128(0xab01)).await;
+    assert_eq!((won[0].ran, won[0].failed, won[0].skipped), (0, 0, 1));
+    let hidden = deliver(&pool, &app, "lead.created", Uuid::from_u128(0xabff)).await;
+    assert_eq!((hidden[0].ran, hidden[0].failed), (0, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_follow_up").await, 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM automation_run").await, 2);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_dead_letter").await,
+        1
+    );
+    // "Is not lost" passes a won lead and stops a lost one.
+    sqlx::query("DELETE FROM automation_dead_letter")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM automation_run")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM automation_rule")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut not_lost = lead_rule(1);
+    not_lost.conditions = vec![Condition {
+        field: Field::LeadStage,
+        op: Op::IsNot,
+        value: 2,
+    }];
+    save(&app, not_lost, true).await.unwrap();
+    let won = deliver(&pool, &app, "lead.created", Uuid::from_u128(0xab01)).await;
+    assert_eq!((won[0].ran, won[0].skipped), (1, 0));
+    let lost = deliver(&pool, &app, "lead.created", Uuid::from_u128(0xab02)).await;
+    assert_eq!((lost[0].ran, lost[0].skipped), (0, 1));
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_lead_condition_needs_a_lead_event_a_known_stage_and_the_grant(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let mut other_event = open_leads_only(1);
+    other_event.trigger = on("task.overdue");
+    other_event.steps = vec![step("x")];
+    assert_eq!(
+        save(&app, other_event, true).await,
+        Err(ActionError::Invalid)
+    );
+    for (op, value) in [(Op::Is, 3), (Op::AtLeast, 1), (Op::AtMost, 1), (Op::Is, -1)] {
+        let mut d = open_leads_only(1);
+        d.conditions = vec![Condition {
+            field: Field::LeadStage,
+            op,
+            value,
+        }];
+        assert_eq!(save(&app, d, true).await, Err(ActionError::Invalid));
+    }
+    sqlx::query("DELETE FROM person_grant WHERE capability='leads.view'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        save(&app, open_leads_only(1), true).await,
+        Err(ActionError::Denied)
+    );
 }

@@ -59,11 +59,33 @@ fn follow_up<'a, 'b>(_: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> CallFut
     })
 }
 
+/// Stands in for `leads.lead_stage_kind`: a lead id ending in `01` is won, `02` lost, `ff` is
+/// one the creator may not see, and any other is open.
+fn stage_kind<'a, 'b>(_: &'a Access, input: Value, _: &'a mut Tx<'b>) -> CallFuture<'a> {
+    Box::pin(async move {
+        let lead = input["lead"]
+            .as_str()
+            .and_then(|k| k.parse::<Uuid>().ok())
+            .ok_or(ActionError::Invalid)?;
+        let kind = match lead.as_u128() & 0xff {
+            0xff => return Err(ActionError::Denied),
+            0x01 => "won",
+            0x02 => "lost",
+            _ => "open",
+        };
+        Ok(CallOutput {
+            value: serde_json::json!({ "kind": kind }),
+            events: Vec::new(),
+        })
+    })
+}
+
 /// OWNER may edit rules and projects. MATE may only look at rules. Both are in one team.
 pub async fn fixture(pool: &PgPool) -> PgPool {
     crate::migrate(pool).await.unwrap();
     calls::register("projects.task_create_automated", create).unwrap();
     calls::register("leads.followup_set_automated", follow_up).unwrap();
+    calls::register("leads.lead_stage_kind", stage_kind).unwrap();
     sqlx::raw_sql(
         r#"
         CREATE TABLE stub_task (id uuid PRIMARY KEY, title text, due_on date);
@@ -90,6 +112,7 @@ pub async fn fixture(pool: &PgPool) -> PgPool {
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','automation.edit','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','projects.edit','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.edit','all'),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.view','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000012','automation.view','own');
         "#,
     )

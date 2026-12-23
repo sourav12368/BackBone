@@ -53,6 +53,9 @@ pub enum Field {
     Weekday,
     /// 0 to 23, in company time.
     Hour,
+    /// The kind of stage the event's lead is in: 0 open, 1 won, 2 lost. Read from Leads when
+    /// the rule runs, so only for rules that start on a lead event, and only with is / is not.
+    LeadStage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,8 @@ pub struct Condition {
 pub struct Facts {
     pub weekday: i64,
     pub hour: i64,
+    /// Set only when a condition asks for it, from the Leads read call.
+    pub lead_stage: Option<i64>,
 }
 
 impl Condition {
@@ -84,6 +89,9 @@ impl Condition {
         let ok = match self.field {
             Field::Weekday => (1..=7).contains(&self.value),
             Field::Hour => (0..=23).contains(&self.value),
+            Field::LeadStage => {
+                (0..=2).contains(&self.value) && matches!(self.op, Op::Is | Op::IsNot)
+            }
         };
         if ok {
             Ok(())
@@ -96,6 +104,11 @@ impl Condition {
         let actual = match self.field {
             Field::Weekday => facts.weekday,
             Field::Hour => facts.hour,
+            // A fact that was not read never matches, in either direction.
+            Field::LeadStage => match facts.lead_stage {
+                Some(stage) => stage,
+                None => return false,
+            },
         };
         match self.op {
             Op::Is => actual == self.value,
@@ -138,10 +151,11 @@ impl Draft {
             step.validate()?;
         }
         // "The lead" needs an event about a lead to start from.
-        if self
+        if (self
             .steps
             .iter()
             .any(|s| matches!(s, Step::SetLeadFollowUp { .. }))
+            || self.needs_lead())
             && !matches!(&self.trigger, Trigger::Event(kind)
                 if crate::catalogue::LEAD_EVENTS.contains(&kind.as_str()))
         {
@@ -158,6 +172,11 @@ impl Draft {
             }
         }
         Ok(())
+    }
+
+    /// Some condition looks at the event's lead.
+    pub fn needs_lead(&self) -> bool {
+        self.conditions.iter().any(|c| c.field == Field::LeadStage)
     }
 
     pub fn holds(&self, facts: Facts) -> bool {
@@ -200,6 +219,7 @@ mod tests {
         let facts = Facts {
             weekday: 3,
             hour: 9,
+            lead_stage: None,
         };
         let c = |field, op, value| Condition { field, op, value }.holds(facts);
         assert!(c(Field::Weekday, Op::Is, 3));

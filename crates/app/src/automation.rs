@@ -438,6 +438,7 @@ fn field_value(field: Field) -> &'static str {
     match field {
         Field::Weekday => "weekday",
         Field::Hour => "hour",
+        Field::LeadStage => "lead_stage",
     }
 }
 
@@ -542,6 +543,7 @@ async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> 
                     ("", "automation-build-none"),
                     ("weekday", "automation-build-weekday"),
                     ("hour", "automation-build-hour"),
+                    ("lead_stage", "automation-build-lead-stage"),
                 ],
                 c.map_or("", |c| field_value(c.field)),
             ),
@@ -673,6 +675,7 @@ fn parse_conditions(form: &[(String, String)]) -> Result<Vec<Condition>, ActionE
         let field = match field_name {
             "weekday" => Field::Weekday,
             "hour" => Field::Hour,
+            "lead_stage" => Field::LeadStage,
             _ => return Err(ActionError::Invalid),
         };
         let op = match one(form, slot("c", n, "op"))? {

@@ -27,6 +27,10 @@ async fn check_steps_allowed(
     for step in &draft.steps {
         access.scope_for(step.entry().capability, tx).await?;
     }
+    // A condition on the lead is read as this person too.
+    if draft.needs_lead() {
+        access.scope_for("leads.view", tx).await?;
+    }
     Ok(())
 }
 
