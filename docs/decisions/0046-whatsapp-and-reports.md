@@ -1,8 +1,8 @@
 # 0046: WhatsApp inbox, opt-in sending and owner digests (M7)
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-22
-- Decided by: Claude (design choices that are easy to change; the owner may reverse any of them)
+- Decided by: Claude (design choices that are easy to change; the owner may reverse any of them). Accepted by the owner on 2026-12-23.
 
 ## Context
 
