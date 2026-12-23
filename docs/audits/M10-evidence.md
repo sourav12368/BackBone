@@ -52,7 +52,19 @@ new regression tests in `b32dba3` and `cb43a7d` passed together after integratio
 | High | Fixed. `crates/plugins/finance/src/queries.rs:543–607` checks the customer and every document owner in the same statement. If any are outside scope the entire export returns NotFound, including invoice recipients. | `crates/plugins/finance/src/actions/erase/tests.rs:301–401` checks Own, Team, archived teams, All and 10,000 versus 10,001 rows. |
 | Medium | Fixed. `crates/core/src/screens.rs:256–283` refuses to write if unlink fails or another link remains on Unix. Finance and payroll call it at `crates/plugins/finance/src/screens.rs:1146` and `crates/plugins/payroll/src/screens.rs:1010`. | `crates/plugins/finance/src/screens/tests.rs:509` and `crates/plugins/payroll/src/screens/tests.rs:1098` check zero bytes on refusal, successful unlink and readable content after rewind. |
 | Medium | Fixed. `crates/plugins/automation/src/queries.rs:148,205–206,238–240` and `crates/plugins/automation/src/actions/rules.rs:280–282` require matching companies and consistent run and rule references. | `crates/plugins/automation/src/actions/tests.rs:898–925` checks history, open counts, valid controls and refused dismissal with no changes to records, audit or events. |
-| Low | `crates/web/src/lib.rs:28–43` caches CSS for the life of the process. | Restart after rebuilding local CSS. Consider bypassing this cache in debug builds. |
+| Low | Fixed. `app_css` in `crates/web/src/lib.rs` reads CSS from disk on every request in debug builds. Release builds still cache it. | Not covered by a test. |
+
+A second pass after `32babf8` found and fixed the following. The deployment changes
+were not run: no Docker host or Caddy build was available.
+
+| Severity | Finding and disposition | Verification |
+| --- | --- | --- |
+| High | Fixed. A queued digest was still sent after its reader lost `reports.view`, their scope narrowed or the schedule stopped. `still_allowed` in `crates/plugins/reports/src/actions.rs` recounts under the current scope at handoff. An email already handed to the outgoing queue is not rechecked. | `stale_digest_is_refused_after_scope_narrows_or_schedule_stops` and `revoked_reports_view_blocks_queued_whatsapp_before_dispatch` failed before the fix. |
+| Medium | Fixed. Login outcomes raced with lockout and erasure. `crates/core/src/actions/sessions.rs` now takes the person row lock before recording a failure or creating a session. | Regression tests added in `2e2cc45`. |
+| Medium | Fixed. Queued WhatsApp messages skipped the 24-hour window and template approval at send time, and joins did not compare companies. The inbox showed the oldest 500 messages instead of the newest. | `queued_replies_and_templates_need_current_window_or_approval` and `inbox_shows_latest_local_messages_and_refuses_mismatched_contacts`. |
+| Medium | Fixed. Invoice mail took a second pool connection while holding its claim, which could exhaust the pool. The row lock is still held while the relay accepts the message. | `invoice_mail_uses_the_claim_connection_for_company_lookup`. |
+| Low | Fixed. The My Work team screen read names without rechecking which staff the reader manages. | `team_screen_names_recheck_managed_staff_before_reading`. |
+| Medium | Changed, unverified. The proxy replaced the app's own content policy, and its limits missed the invitation, breach and DPIA paths. Production did not pass mail settings to the app, and the installer did not start the scanner. | Run `scripts/check-proxy.py` and `scripts/check-vps.sh` on a disposable host. |
 
 Antigravity reported a single local release run per load level from 42f3d47 to
 b3fd496. At 200 clients the p95 changed from 124 to 107 ms. At 50 clients it
