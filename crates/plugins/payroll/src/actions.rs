@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 pub mod export;
 pub mod pay_item;
+pub mod retention;
 pub mod run;
 pub mod salary;
 #[cfg(test)]

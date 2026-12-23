@@ -398,22 +398,30 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, company_id, period, status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, created_at, updated_at) ON payroll_run TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, period, preparers) ON payroll_run TO app';
         EXECUTE 'GRANT UPDATE (status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, updated_at) ON payroll_run TO app';
+        EXECUTE 'GRANT DELETE ON payroll_run TO app';
     END IF;
     IF to_regclass('public.payroll_run_input') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON payroll_run_input FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, name, value, created_at, updated_at) ON payroll_run_input TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, name, value) ON payroll_run_input TO app';
         EXECUTE 'GRANT UPDATE (value, updated_at) ON payroll_run_input TO app';
+        EXECUTE 'GRANT DELETE ON payroll_run_input TO app';
     END IF;
     IF to_regclass('public.payroll_run_line') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON payroll_run_line FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, revision, workings_enc, created_at) ON payroll_run_line TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, revision, workings_enc) ON payroll_run_line TO app';
+        EXECUTE 'GRANT DELETE ON payroll_run_line TO app';
     END IF;
     IF to_regclass('public.payroll_export') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON payroll_export FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, format, row_count, created_at) ON payroll_export TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, format, row_count) ON payroll_export TO app';
+        EXECUTE 'GRANT DELETE ON payroll_export TO app';
+    END IF;
+    IF to_regclass('public.payroll_retention_erasure') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_retention_erasure FROM app';
+        EXECUTE 'GRANT SELECT, INSERT ON payroll_retention_erasure TO app';
     END IF;
 END
 $$;
