@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE reports_digest SET status='handed_over', outbox_message_id=$2, updated_at=now()\n             WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8a9e201997c38afdae3d5ee178f7bacd9310abe2c2e8d03abecf234066c88ddf"
+}

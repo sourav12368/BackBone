@@ -321,3 +321,125 @@ async fn cleanup_removes_old_sent_and_failed_messages_one_audited_row_at_a_time(
             .unwrap();
     assert_eq!(audited, 2);
 }
+
+fn rendered(subject: &str, body: &str) -> Template {
+    Template::Rendered {
+        subject: subject.into(),
+        body: body.into(),
+    }
+}
+
+#[test]
+fn rendered_text_is_validated_strictly() {
+    let ok = |s: &str, b: &str| rendered(s, b).validate().is_ok();
+    assert!(ok("Summary", "One line\r\nTwo lines\nThree"));
+    // The seal holds 1024 bytes: the longest allowed text must still seal.
+    let longest = rendered(
+        &"s".repeat(outbox::MAX_SUBJECT),
+        &"b".repeat(outbox::MAX_BODY),
+    );
+    assert!(longest.validate().is_ok());
+    assert!(longest.payload().len() <= crate::fields::MAX_PLAIN);
+    assert!(!ok(&"s".repeat(outbox::MAX_SUBJECT + 1), "body"));
+    assert!(!ok("Summary", &"b".repeat(outbox::MAX_BODY + 1)));
+    // Empty, multi-line or control characters in the subject.
+    for subject in ["", "  ", "a\nb", "a\r\nb", "a\tb", "a\u{0}b", "a\u{7f}b"] {
+        assert!(!ok(subject, "body"), "{subject:?}");
+    }
+    // Body: only CRLF or LF are allowed; no lone CR, tab, NUL or other control characters.
+    for body in [
+        "",
+        " \n",
+        "a\rb",
+        "a\r",
+        "a\tb",
+        "a\u{0}b",
+        "a\u{1b}[0m",
+        "a\u{85}b",
+    ] {
+        assert!(!ok("Summary", body), "{body:?}");
+    }
+}
+
+#[test]
+fn rendered_text_survives_sealing_and_keeps_its_line_breaks() {
+    crate::fields::install_test_key();
+    let template = rendered("Hello", "First\r\nSecond\n\nThird");
+    let id = Uuid::now_v7();
+    let sealed =
+        crate::fields::seal("outbox_message", "payload_enc", id, &template.payload()).unwrap();
+    let plain = crate::fields::open("outbox_message", "payload_enc", id, &sealed).unwrap();
+    assert_eq!(Template::from_stored("rendered", &plain), Ok(template));
+    assert_eq!(
+        Template::from_stored("rendered", b"no line break"),
+        Err(ActionError::Storage)
+    );
+    assert_eq!(
+        Template::from_stored("rendered", b"Hi\na\x00b"),
+        Err(ActionError::Invalid)
+    );
+}
+
+struct QueueRendered;
+impl Action for QueueRendered {
+    const NAME: &'static str = "core.outbox_probe_rendered";
+    const CAPABILITY: &'static str = "self";
+    const AUTHORITY: AuthorityKind = AuthorityKind::ResetVerified;
+    const CHANGES_ACCESS: bool = false;
+    type Input = Uuid;
+    type Output = Uuid;
+    async fn authorize(_: &Access, _: &Uuid, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        Ok(Scope::Own)
+    }
+    async fn execute(
+        access: &Access,
+        recipient: Uuid,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Self::Output, Vec<Event>), ActionError> {
+        let template = rendered("Hello", "Counts\r\nTasks: 2");
+        let own = outbox::queue(access, tx, recipient, &template).await?;
+        // A person's action cannot name a company of its own.
+        let company = access.company_id(tx).await?;
+        let named = outbox::queue_system(access, tx, company, recipient, &template).await;
+        assert_eq!(named, Err(ActionError::Denied));
+        Ok((
+            own,
+            vec![Event {
+                kind: "outbox.probe",
+                subject: recipient,
+            }],
+        ))
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_rendered_message_is_claimed_whole_and_blanked_when_sent(pool: PgPool) {
+    crate::fields::install_test_key();
+    fixture(&pool).await;
+    let id = dispatch::<QueueRendered>(&pool, Authority::ResetVerified(ACTOR), TARGET)
+        .await
+        .unwrap();
+    let company: Uuid = sqlx::query_scalar("SELECT company_id FROM person WHERE id=$1")
+        .bind(TARGET)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox::status(&pool, company, id).await,
+        Ok(Some(outbox::Status::Pending))
+    );
+    // Another company's id sees nothing.
+    assert_eq!(outbox::status(&pool, Uuid::now_v7(), id).await, Ok(None));
+    let delivery = outbox::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(delivery.template, rendered("Hello", "Counts\r\nTasks: 2"));
+    outbox::finish_sent(&pool, delivery).await.unwrap();
+    assert_eq!(
+        outbox::status(&pool, company, id).await,
+        Ok(Some(outbox::Status::Sent))
+    );
+    let blank: bool = sqlx::query_scalar("SELECT payload_enc='\\x'::bytea FROM outbox_message")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(blank);
+}

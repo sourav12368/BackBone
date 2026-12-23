@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, s.person_id, s.channel, s.frequency,\n                  d.period_start::text AS \"period_start!\", d.period_end::text AS \"period_end!\",\n                  d.counts::text AS \"counts!\", p.email\n           FROM reports_digest d\n           JOIN reports_digest_schedule s ON s.id = d.schedule_id\n           JOIN person p ON p.id = s.person_id\n             AND p.status = 'active' AND p.anonymized_at IS NULL\n           WHERE d.status = 'queued'\n           ORDER BY d.created_at, d.id\n           LIMIT $1",
+  "query": "SELECT d.id, s.person_id, s.channel, s.frequency,\n                  d.period_start::text AS \"period_start!\", d.period_end::text AS \"period_end!\",\n                  d.counts::text AS \"counts!\"\n           FROM reports_digest d\n           JOIN reports_digest_schedule s ON s.id = d.schedule_id\n           JOIN person p ON p.id = s.person_id\n             AND p.status = 'active' AND p.anonymized_at IS NULL\n           WHERE d.status = 'queued'\n           ORDER BY d.created_at, d.id\n           LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -64,17 +64,6 @@
         "name": "counts!",
         "type_info": "Text",
         "origin": "Expression"
-      },
-      {
-        "ordinal": 7,
-        "name": "email",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "person",
-            "name": "email"
-          }
-        }
       }
     ],
     "parameters": {
@@ -89,9 +78,8 @@
       false,
       null,
       null,
-      null,
-      false
+      null
     ]
   },
-  "hash": "0701708126c3af0ff90c2f269fe38f4d544989a94d9bdd234ffa88ea7c911852"
+  "hash": "2bd582cf4b21392479e5c6b3b378ed88086d006d6d9a34e313bf12b4b8982710"
 }

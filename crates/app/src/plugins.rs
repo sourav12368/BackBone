@@ -307,28 +307,15 @@ pub fn start_scheduler(pool: PgPool) {
 }
 
 /// Once a minute, build every due digest and deliver the queued ones, with no session: the
-/// build and the outcome records are system actions (decision 0046). Email goes out through
-/// the SMTP relay the worker uses for password resets, so it runs only when `SMTP_RELAY` and
-/// `SMTP_FROM` are set; without them digests are still built and WhatsApp ones still go out.
-/// A failed step is reported by code only and tried again on the next tick.
+/// build, the hand-over to the outgoing email queue and the outcome records are system actions
+/// (decision 0046). Email digests are not sent from here: they go into the shared outgoing
+/// queue (decision 0045) and the worker's mail loop sends them, so they wait there while
+/// `SMTP_RELAY` and `SMTP_FROM` are unset. Queued WhatsApp digests still go out. A failed step
+/// is reported by code only and tried again on the next tick.
 pub fn start_digest_delivery(pool: PgPool) -> std::io::Result<()> {
     use backbone_core::actions::{ActionError, run_system};
     use backbone_plugin_reports::{actions::DigestBuildDue, deliver};
-    use lettre::{AsyncSmtpTransport, Tokio1Executor, message::Mailbox};
-    let host = std::env::var("SMTP_RELAY").unwrap_or_default();
-    let from = std::env::var("SMTP_FROM").unwrap_or_default();
-    let bad = || std::io::Error::other("mail.config");
-    let kit = backbone_web::load_kit().map_err(|_| bad())?;
-    let mail = if host.is_empty() || from.is_empty() {
-        None
-    } else {
-        let from: Mailbox = from.parse().map_err(|_| bad())?;
-        let relay = AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
-            .map_err(|_| bad())?
-            .timeout(Some(std::time::Duration::from_secs(10)))
-            .build();
-        Some((relay, from))
-    };
+    let kit = backbone_web::load_kit().map_err(|_| std::io::Error::other("mail.config"))?;
     tokio::spawn(async move {
         loop {
             // A plugin that is off makes the build refuse; that is not a failure to report.
@@ -336,11 +323,10 @@ pub fn start_digest_delivery(pool: PgPool) -> std::io::Result<()> {
                 Ok(_) | Err(ActionError::PluginDisabled) => {}
                 Err(_) => eprintln!("digest.build_failed"),
             }
-            if let Some((relay, from)) = &mail
-                && deliver::deliver_emails(&pool, relay, from, &kit)
-                    .await
-                    .is_err()
-            {
+            if deliver::settle_emails(&pool).await.is_err() {
+                eprintln!("digest.settle_failed");
+            }
+            if deliver::deliver_emails(&pool, &kit).await.is_err() {
                 eprintln!("digest.delivery_failed");
             }
             if deliver::deliver_whatsapp(&pool).await.is_err() {
