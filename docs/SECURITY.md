@@ -21,6 +21,7 @@
 | Webhooks | Meta and WhatsApp signatures verified before anything is stored; source tokens for web forms |
 | One-time links | Approval links are single-use, short-lived, scoped to one decision, audited |
 | Password reset | 15-minute single-use code; encrypted outbox; cleanup-only worker when SMTP is absent; never claims active unexpired mail without a relay; deletes only expired or inactive-person requests, one audited row at a time |
+| Outgoing email | One shared queue (`outbox_message`, decision 0045): closed set of templates, payload sealed with the field key and blanked when done, recipient address read from `person.email` at send time and never stored, links built from `PUBLIC_ORIGIN` only when it is https (or localhost), error codes only, three attempts, inactive or erased recipients failed unsent, finished rows removed after 30 days (sent) or 90 (failed) one audited row at a time |
 | Logs | Structured, with secrets and personal data redacted |
 | Event history | Append-only for the app role: insert references only, no update, delete or truncate; payload columns are reserved and unused |
 | Dependencies | `cargo audit` and `cargo deny` in CI; license allowlist excludes AGPL/GPL/SSPL |

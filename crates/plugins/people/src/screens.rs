@@ -1,6 +1,7 @@
 //! People screens for the web crate to render (decision 0039). They read through the same
 //! authorised queries as everything else, so scope and company are decided there, and every
 //! change is posted to one of this plugin's actions through [`act`].
+use crate::actions::approval::{Issue, IssueInput, Use as UseLink, UseInput};
 use crate::actions::attendance::{CheckIn, CheckOut, Mark};
 use crate::actions::documents::{
     Abandon, DocumentInput, Fetch, Kind, Publish, Reserve, ReserveInput, Stage, StageInput, Unlink,
@@ -13,8 +14,8 @@ use crate::actions::settings::{
     HolidayAdd, HolidayInput, HolidayRemove, HolidayRemoveInput, LeaveTypeInput, LeaveTypeSave,
 };
 use crate::queries::{
-    self, Paged, balances, get_employee, holds, leave_types, list_documents, list_employees,
-    my_requests, pending_decisions, people_without_profile, recent_attendance,
+    self, Paged, approver_choices, balances, get_employee, holds, leave_types, list_documents,
+    list_employees, my_requests, pending_decisions, people_without_profile, recent_attendance,
 };
 use backbone_core::actions::{ActionError, Ctx, run};
 use backbone_core::screens::{
@@ -653,6 +654,37 @@ async fn approvals(ctx: &Ctx<'_>, page: i64) -> Result<Screen, ActionError> {
                 submit,
             });
         }
+        let choices = approver_choices(ctx, r.id).await?;
+        if choices.is_empty() {
+            blocks.push(Block::Text("people-ask-none"));
+        } else {
+            blocks.push(Block::Form {
+                action: "approval_link_issue",
+                back: "leave/approvals".to_owned(),
+                fields: vec![
+                    hidden("request", r.id),
+                    field(
+                        "approver",
+                        "people-ask-approver",
+                        Some("people-ask-help"),
+                        FieldKind::Choice {
+                            value: String::new(),
+                            options: choices
+                                .into_iter()
+                                .map(|(id, name)| (id.to_string(), text(name)))
+                                .collect(),
+                        },
+                    ),
+                    field(
+                        "valid_hours",
+                        "people-ask-hours",
+                        Some("people-ask-hours-help"),
+                        FieldKind::Text("48".to_owned()),
+                    ),
+                ],
+                submit: "people-ask-submit",
+            });
+        }
     }
     blocks.extend(pager("leave/approvals", page, &list));
     blocks.push(link("people-nav-leave", "leave"));
@@ -660,6 +692,50 @@ async fn approvals(ctx: &Ctx<'_>, page: i64) -> Result<Screen, ActionError> {
         title: "people-approvals-title",
         blocks,
     })
+}
+
+/// The page behind the emailed link. Reading it never spends the link; it only shows the
+/// named approver who asked and for which dates, with the two buttons.
+async fn approve_page(ctx: &Ctx<'_>, token: &str) -> Result<Screen, ActionError> {
+    let view = queries::link_view(ctx, token).await?;
+    let mut blocks = vec![
+        Block::Text("people-link-intro"),
+        Block::Table {
+            head: LEAVE_HEAD[..5].to_vec(),
+            rows: vec![vec![
+                text(view.person_name),
+                text(view.leave_type),
+                text(view.starts_on),
+                text(view.ends_on),
+                text(view.days.to_string()),
+            ]],
+            empty: "people-approvals-empty",
+        },
+    ];
+    for (approve, submit) in [("true", "people-approve"), ("false", "people-decline")] {
+        blocks.push(Block::Form {
+            action: "approval_link_use",
+            back: "leave/approvals".to_owned(),
+            fields: vec![hidden("token", token), hidden("approve", approve)],
+            submit,
+        });
+    }
+    blocks.push(link("people-nav-approvals", "leave/approvals"));
+    Ok(Screen {
+        title: "people-link-title",
+        blocks,
+    })
+}
+
+/// Shown after a link was emailed. It never shows the link.
+fn ask_sent() -> Screen {
+    Screen {
+        title: "people-ask-sent-title",
+        blocks: vec![
+            Block::Text("people-ask-sent"),
+            link("people-nav-approvals", "leave/approvals"),
+        ],
+    }
 }
 
 async fn settings(ctx: &Ctx<'_>, page: i64) -> Result<Screen, ActionError> {
@@ -844,7 +920,9 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
             ["attendance"] => attendance_page(ctx, None, 0).await,
             ["attendance", n] => attendance_page(ctx, None, page_of(n)?).await,
             ["leave"] => leave_page(ctx, 0).await,
+            ["approve", token] => approve_page(ctx, token).await,
             ["leave", "approvals"] => approvals(ctx, 0).await,
+            ["leave", "approvals", "sent"] => Ok(ask_sent()),
             ["leave", "approvals", n] => approvals(ctx, page_of(n)?).await,
             ["leave", "settings"] => settings(ctx, 0).await,
             ["leave", "settings", "type", which] => type_form(ctx, which).await,
@@ -997,6 +1075,37 @@ pub fn act<'a>(
                     ctx,
                     DecideInput {
                         request: post.id("request")?,
+                        approve,
+                    },
+                )
+                .await?;
+                Ok(String::new())
+            }
+            "approval_link_issue" => {
+                post.only(&["request", "approver", "valid_hours"])?;
+                run::<Issue>(
+                    ctx,
+                    IssueInput {
+                        request: post.id("request")?,
+                        approver: post.id("approver")?,
+                        valid_hours: post.number("valid_hours")?,
+                    },
+                )
+                .await?;
+                // The token stays unseen: it only travels in the email.
+                Ok("to:leave/approvals/sent".to_owned())
+            }
+            "approval_link_use" => {
+                post.only(&["token", "approve"])?;
+                let approve = match post.one("approve")? {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(ActionError::Invalid),
+                };
+                run::<UseLink>(
+                    ctx,
+                    UseInput {
+                        token: post.one("token")?.to_owned(),
                         approve,
                     },
                 )

@@ -29,6 +29,13 @@ GRANT SELECT (id, created_at, created_by, person_id, failures, window_started_at
 GRANT INSERT (id, created_by, person_id, failures) ON sign_in_lock TO app;
 GRANT UPDATE (failures, window_started_at, locked_until, updated_at) ON sign_in_lock TO app;
 GRANT DELETE ON sign_in_lock TO app;
+-- Outgoing email queue (decision 0045): the app queues a message, leases and settles it, and
+-- the clean-up action removes old finished ones. It never rewrites who or what a message is for.
+REVOKE ALL ON outbox_message FROM app;
+GRANT SELECT (id, created_at, updated_at, created_by, company_id, recipient_id, template, payload_enc, state, attempts, lease, lease_until, next_attempt, last_error_code, sent_at) ON outbox_message TO app;
+GRANT INSERT (id, created_by, company_id, recipient_id, template, payload_enc) ON outbox_message TO app;
+GRANT UPDATE (payload_enc, state, attempts, lease, lease_until, next_attempt, last_error_code, sent_at, updated_at) ON outbox_message TO app;
+GRANT DELETE ON outbox_message TO app;
 GRANT UPDATE (password_hash, updated_at) ON credential TO app;
 GRANT DELETE ON session TO app;
 GRANT INSERT, UPDATE (updated_at) ON session TO app;

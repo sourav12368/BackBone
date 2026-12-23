@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE outbox_message SET state='failed',lease=NULL,lease_until=NULL,payload_enc='\\x'::bytea,\n                 last_error_code=$2,updated_at=clock_timestamp() WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d98b6f944ff26682ddc1ba319f8677c225eed1d6963d2304ffa0fed78646ec90"
+}

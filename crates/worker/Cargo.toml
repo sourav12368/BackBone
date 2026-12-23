@@ -16,4 +16,5 @@ serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+backbone-core = { workspace = true, features = ["test-support"] }
 sqlx.workspace = true

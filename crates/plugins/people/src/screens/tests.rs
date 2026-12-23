@@ -1150,3 +1150,346 @@ async fn every_refused_download_is_refused_and_a_ready_file_opens_for_those_in_s
     assert!(files(&page).is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// MATE asks for leave; OWNER may decide it. Returns the request id.
+async fn mate_asks(pool: &PgPool) -> String {
+    let kind = leave_type(pool, "Annual").await;
+    let y = year(pool).await;
+    balance(pool, MATE, kind, y + 1, 10).await;
+    post(
+        pool,
+        &MATE_HASH,
+        "leave_request",
+        &[
+            ("leave_type", &kind.to_string()),
+            ("starts_on", &format!("{}-05-03", y + 1)),
+            ("ends_on", &format!("{}-05-07", y + 1)),
+        ],
+    )
+    .await
+    .unwrap()
+}
+
+/// OWNER asks OUTSIDER (given people.approve) by email; returns the request id and the link's token, read straight from
+/// the database only because the screens never show it.
+async fn owner_asks_mate(pool: &PgPool) -> (String, String) {
+    let request = mate_asks(pool).await;
+    grant(pool, OUTSIDER, "people.approve", "all").await;
+    let issued = backbone_core::actions::run::<Issue>(
+        &ctx(pool, &OWNER_HASH),
+        IssueInput {
+            request: request.parse().unwrap(),
+            approver: OUTSIDER,
+            valid_hours: 24,
+        },
+    )
+    .await
+    .unwrap();
+    (request, issued.token)
+}
+
+async fn queued_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM outbox_message")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn asking_a_named_approver_by_email_queues_one_message_and_shows_no_token(pool: PgPool) {
+    setup(&pool, "all").await;
+    let request = mate_asks(&pool).await;
+    // The control offers only people who may decide it, with an address, other than the caller.
+    let page = show(&pool, &OWNER_HASH, "leave/approvals").await.unwrap();
+    assert!(
+        forms(&page, "approval_link_issue").is_empty(),
+        "OUTSIDER lacks people.approve and OWNER is the caller"
+    );
+    grant(&pool, OUTSIDER, "people.approve", "all").await;
+    let page = show(&pool, &OWNER_HASH, "leave/approvals").await.unwrap();
+    let form = &forms(&page, "approval_link_issue")[0];
+    let FieldKind::Choice { options, .. } = &form[1].kind else {
+        panic!("the approver is a choice");
+    };
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].1, text("Outsider"));
+    assert_eq!(options[0].0, OUTSIDER.to_string());
+
+    let sent = post(
+        &pool,
+        &OWNER_HASH,
+        "approval_link_issue",
+        &[
+            ("request", &request),
+            ("approver", &OUTSIDER.to_string()),
+            ("valid_hours", "48"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent, "to:leave/approvals/sent");
+    assert_eq!(queued_count(&pool).await, 1);
+    let page = show(&pool, &OWNER_HASH, "leave/approvals/sent")
+        .await
+        .unwrap();
+    assert_eq!(page.title, "people-ask-sent-title");
+    assert!(!format!("{page:?}").contains("approve/"));
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_refused_ask_by_email_writes_and_queues_nothing(pool: PgPool) {
+    setup(&pool, "all").await;
+    let request = mate_asks(&pool).await;
+    let base = event_audit_counts(&pool).await;
+    let ask = |hash: &'static [u8; 32], approver: Uuid, hours: &str, request: String| {
+        let pool = pool.clone();
+        let hours = hours.to_owned();
+        async move {
+            post(
+                &pool,
+                hash,
+                "approval_link_issue",
+                &[
+                    ("request", &request),
+                    ("approver", &approver.to_string()),
+                    ("valid_hours", &hours),
+                ],
+            )
+            .await
+        }
+    };
+    // No capability.
+    assert_eq!(
+        ask(&OUTSIDER_HASH, OWNER, "24", request.clone()).await,
+        Err(ActionError::Denied)
+    );
+    // Asking oneself about one's own request, a bad number of hours, an unknown request.
+    assert_eq!(
+        ask(&MATE_HASH, OWNER, "24", request.clone()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        ask(&OWNER_HASH, MATE, "24", request.clone()).await,
+        Err(ActionError::Invalid),
+        "the requester cannot be the approver"
+    );
+    assert_eq!(
+        ask(&OWNER_HASH, OUTSIDER, "0", request.clone()).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        ask(&OWNER_HASH, OUTSIDER, "soon", request.clone()).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        ask(&OWNER_HASH, OUTSIDER, "24", Uuid::from_u128(9).to_string()).await,
+        Err(ActionError::NotFound)
+    );
+    // An approver with no address on file.
+    sqlx::query("UPDATE person SET email='' WHERE id=$1")
+        .bind(OUTSIDER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ask(&OWNER_HASH, OUTSIDER, "24", request.clone()).await,
+        Err(ActionError::Invalid)
+    );
+    // Unknown fields are refused.
+    assert_eq!(
+        post(
+            &pool,
+            &OWNER_HASH,
+            "approval_link_issue",
+            &[
+                ("request", &request),
+                ("approver", &MATE.to_string()),
+                ("valid_hours", "24"),
+                ("x", "1")
+            ]
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(queued_count(&pool).await, 0);
+    assert_eq!(event_audit_counts(&pool).await, base);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_emailed_link_page_shows_the_request_without_spending_the_link(pool: PgPool) {
+    setup(&pool, "all").await;
+    let (_, token) = owner_asks_mate(&pool).await;
+    let path = format!("approve/{token}");
+    let base = event_audit_counts(&pool).await;
+    for _ in 0..2 {
+        let page = show(&pool, &OUTSIDER_HASH, &path).await.unwrap();
+        assert_eq!(page.title, "people-link-title");
+        assert_eq!(tables(&page)[0][0][0], text("Mate"));
+        assert_eq!(tables(&page)[0][0][1], text("Annual"));
+        assert_eq!(tables(&page)[0][0][4], text("5"));
+        assert_eq!(forms(&page, "approval_link_use").len(), 2);
+    }
+    assert_eq!(event_audit_counts(&pool).await, base);
+    let unused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM people_approval_link WHERE used_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unused, 1);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_link_page_is_not_found_for_anyone_but_the_named_approver_and_for_dead_links(
+    pool: PgPool,
+) {
+    setup(&pool, "all").await;
+    let (request, token) = owner_asks_mate(&pool).await;
+    let path = format!("approve/{token}");
+    // Not the named approver, no capability, unknown and malformed tokens.
+    assert_eq!(
+        show(&pool, &OWNER_HASH, &path).await.err(),
+        Some(ActionError::NotFound)
+    );
+    assert_eq!(
+        show(&pool, &MATE_HASH, &path).await.err(),
+        Some(ActionError::NotFound)
+    );
+    for bad in [
+        "approve/zz".to_owned(),
+        format!("approve/{}", "ab".repeat(32)),
+    ] {
+        assert_eq!(
+            show(&pool, &OUTSIDER_HASH, &bad).await.err(),
+            Some(ActionError::NotFound)
+        );
+    }
+    // Expired.
+    sqlx::query(
+        "UPDATE people_approval_link SET expires_at = clock_timestamp() - interval '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        show(&pool, &OUTSIDER_HASH, &path).await.err(),
+        Some(ActionError::NotFound)
+    );
+    sqlx::query(
+        "UPDATE people_approval_link SET expires_at = clock_timestamp() + interval '1 hour'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    show(&pool, &OUTSIDER_HASH, &path).await.unwrap();
+    // Authority withdrawn.
+    revoke(&pool, OUTSIDER, "people.approve").await;
+    assert_eq!(
+        show(&pool, &OUTSIDER_HASH, &path).await.err(),
+        Some(ActionError::NotFound)
+    );
+    grant(&pool, OUTSIDER, "people.approve", "all").await;
+    // Used.
+    post(
+        &pool,
+        &OUTSIDER_HASH,
+        "approval_link_use",
+        &[("token", &token), ("approve", "true")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        show(&pool, &OUTSIDER_HASH, &path).await.err(),
+        Some(ActionError::NotFound)
+    );
+    let _ = request;
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn using_the_link_decides_once_and_a_refusal_writes_nothing(pool: PgPool) {
+    setup(&pool, "all").await;
+    let (request, token) = owner_asks_mate(&pool).await;
+    let before = event_audit_counts(&pool).await;
+    let use_link = |hash: &'static [u8; 32], token: String, approve: &'static str| {
+        let pool = pool.clone();
+        async move {
+            post(
+                &pool,
+                hash,
+                "approval_link_use",
+                &[("token", &token), ("approve", approve)],
+            )
+            .await
+        }
+    };
+    // Wrong person, no capability, unknown token, malformed token, bad choice.
+    assert_eq!(
+        use_link(&OWNER_HASH, token.clone(), "true").await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        use_link(&MATE_HASH, token.clone(), "true").await,
+        Err(ActionError::NotFound)
+    );
+    revoke(&pool, OUTSIDER, "people.approve").await;
+    assert_eq!(
+        use_link(&OUTSIDER_HASH, token.clone(), "true").await,
+        Err(ActionError::Denied)
+    );
+    grant(&pool, OUTSIDER, "people.approve", "all").await;
+    assert_eq!(
+        use_link(&OUTSIDER_HASH, "ab".repeat(32), "true").await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        use_link(&OUTSIDER_HASH, "zz".into(), "true").await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        use_link(&OUTSIDER_HASH, token.clone(), "maybe").await,
+        Err(ActionError::Invalid)
+    );
+    // Expired.
+    sqlx::query(
+        "UPDATE people_approval_link SET expires_at = clock_timestamp() - interval '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        use_link(&OUTSIDER_HASH, token.clone(), "true").await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(event_audit_counts(&pool).await, before);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM people_leave_request WHERE id=$1::uuid")
+            .bind(&request)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending");
+    sqlx::query(
+        "UPDATE people_approval_link SET expires_at = clock_timestamp() + interval '1 hour'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The named approver declines; the link is spent.
+    assert_eq!(
+        use_link(&OUTSIDER_HASH, token.clone(), "false").await,
+        Ok(String::new())
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM people_leave_request WHERE id=$1::uuid")
+            .bind(&request)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "declined");
+    let after = event_audit_counts(&pool).await;
+    assert_ne!(after, before);
+    assert_eq!(
+        use_link(&OUTSIDER_HASH, token, "true").await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(event_audit_counts(&pool).await, after);
+}

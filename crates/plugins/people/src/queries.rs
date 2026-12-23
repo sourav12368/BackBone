@@ -54,9 +54,11 @@ async fn require_same_company(
     }
 }
 
+mod approval;
 mod attendance;
 mod documents;
 mod leave;
+pub use approval::*;
 pub use attendance::*;
 pub use documents::*;
 pub use leave::*;
