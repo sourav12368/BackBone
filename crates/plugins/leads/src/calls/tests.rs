@@ -261,3 +261,44 @@ async fn a_rule_moves_the_follow_up_of_an_open_lead_the_creator_covers(pool: PgP
         .is_err()
     );
 }
+
+fn stage_of(lead: u128) -> Req {
+    Req(
+        "leads.lead_stage_kind".into(),
+        json!({ "lead": Uuid::from_u128(lead) }),
+    )
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_rule_reads_the_stage_kind_of_a_lead_the_creator_covers(pool: PgPool) {
+    setup(&pool, "own").await;
+    sqlx::query(
+        "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+         VALUES (gen_random_uuid(),$1,'automation',true)",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    put(&pool, 0x1, OWNER, "447700900123", None).await;
+    put(&pool, 0x2, MATE, "447700900124", None).await;
+    put(&pool, 0x3, OWNER, "447700900125", Some(0x1)).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let out = run::<RuleProbe>(&c, stage_of(0x1)).await.unwrap();
+    assert_eq!(out["kind"], json!("open"));
+    sqlx::query("UPDATE leads_stage SET kind='won'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let out = run::<RuleProbe>(&c, stage_of(0x1)).await.unwrap();
+    assert_eq!(out["kind"], json!("won"));
+    for (req, wanted) in [
+        (stage_of(0x2), ActionError::Denied),
+        (stage_of(0x3), ActionError::Conflict),
+        (stage_of(0x9), ActionError::NotFound),
+    ] {
+        assert_eq!(run::<RuleProbe>(&c, req).await.err(), Some(wanted));
+    }
+    // Only automation may ask.
+    assert!(run::<Probe>(&c, stage_of(0x1)).await.is_err());
+}

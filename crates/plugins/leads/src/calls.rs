@@ -11,7 +11,45 @@ use uuid::Uuid;
 /// Hand the calls to core. Call once at start-up.
 pub fn register() -> Result<(), ActionError> {
     calls::register("leads.lead_find_by_phone", lead_find_by_phone)?;
-    calls::register("leads.followup_set_automated", followup_set_automated)
+    calls::register("leads.followup_set_automated", followup_set_automated)?;
+    calls::register("leads.lead_stage_kind", lead_stage_kind)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageInput {
+    lead: Uuid,
+}
+
+/// Whether the lead's stage is `open`, `won` or `lost`, for an automation rule's condition.
+/// Needs the creator's current `leads.view` and a lead their scope covers; a lead from another
+/// company reads as not found, a merged lead is a record only and conflicts.
+fn lead_stage_kind<'a, 'b>(access: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> CallFuture<'a> {
+    Box::pin(async move {
+        let input: StageInput = serde_json::from_value(input).map_err(|_| ActionError::Invalid)?;
+        let access = access.narrowed_to("leads.view", tx).await?;
+        let company = access.company_id(tx).await?;
+        let row: Option<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT l.owner_id, l.status, s.kind FROM leads_lead l
+             JOIN leads_stage s ON s.id = l.stage_id
+             WHERE l.id=$1 AND l.company_id=$2",
+        )
+        .bind(input.lead)
+        .bind(company)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let (owner, status, kind) = row.ok_or(ActionError::NotFound)?;
+        if !access.covers(owner, tx).await? {
+            return Err(ActionError::Denied);
+        }
+        if status == "merged" {
+            return Err(ActionError::Conflict);
+        }
+        Ok(CallOutput {
+            value: json!({ "kind": kind }),
+            events: Vec::new(),
+        })
+    })
 }
 
 #[derive(Deserialize)]

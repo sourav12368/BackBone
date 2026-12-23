@@ -48,6 +48,7 @@ impl Local {
             facts: Facts {
                 weekday: row.0,
                 hour: row.1,
+                lead_stage: None,
             },
             day: row.2,
             week: row.3,
@@ -190,12 +191,24 @@ pub async fn run_rules(
     let mut summary = Summary::default();
     let mut events = Vec::new();
     for rule in rules {
+        let mut read_error = None;
         let draft = match &rule.draft {
-            Ok(draft) if !draft.holds(local.facts) => {
-                summary.skipped += 1;
-                continue;
+            Ok(draft) => {
+                let mut facts = local.facts;
+                if draft.needs_lead() {
+                    match read_lead_stage(access, company, rule.created_by, subject, tx).await {
+                        Ok(stage) => facts.lead_stage = Some(stage),
+                        // A rule that cannot read what it asked about fails and is listed,
+                        // not skipped, so the person sees why it is not working.
+                        Err(error) => read_error = Some(error),
+                    }
+                }
+                if read_error.is_none() && !draft.holds(facts) {
+                    summary.skipped += 1;
+                    continue;
+                }
+                Some(draft)
             }
-            Ok(draft) => Some(draft),
             Err(_) => None,
         };
         let run = Uuid::now_v7();
@@ -226,6 +239,11 @@ pub async fn run_rules(
             > crate::guard::RUNS_PER_MINUTE;
         let result = match draft {
             _ if busy => Err((ActionError::Conflict, 0, Vec::new())),
+            _ if read_error.is_some() => Err((
+                read_error.take().unwrap_or(ActionError::Invalid),
+                0,
+                Vec::new(),
+            )),
             Some(draft) => {
                 run_steps(access, company, rule.created_by, draft, run, subject, tx).await
             }
@@ -277,6 +295,36 @@ pub async fn run_rules(
         }
     }
     Ok((summary, events))
+}
+
+/// The stage kind of the event's lead as 0 open, 1 won, 2 lost, read as the rule's creator.
+async fn read_lead_stage(
+    access: &Access,
+    company: Uuid,
+    creator: Uuid,
+    subject: Option<Uuid>,
+    tx: &mut Tx<'_>,
+) -> Result<i64, ActionError> {
+    let lead = subject
+        .filter(|s| !s.is_nil())
+        .ok_or(ActionError::Invalid)?;
+    let acting = access
+        .acting_for_rule(company, creator, "leads.view", tx)
+        .await?;
+    let out = calls::invoke(
+        crate::ID,
+        "leads.lead_stage_kind",
+        &acting,
+        tx,
+        json!({ "lead": lead }),
+    )
+    .await?;
+    match out.value["kind"].as_str() {
+        Some("open") => Ok(0),
+        Some("won") => Ok(1),
+        Some("lost") => Ok(2),
+        _ => Err(ActionError::Invalid),
+    }
 }
 
 type StepFailure = (ActionError, usize, Vec<Value>);

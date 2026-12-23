@@ -50,7 +50,7 @@ In the rule form each step row has a kind: create a task (project, title, days) 
 ## What waits on other milestones
 
 - More Leads steps (stage move, reassign), WhatsApp (send an approved template to an opted-in number), Finance (remind about an invoice) and People (notify a manager): each needs the owning plugin to publish a call in `core::calls` and a catalogue entry.
-- Conditions on record fields (lead stage, invoice total, task priority) need a read call from the owning plugin. Today conditions see the weekday and hour in company time only.
+- Conditions on other record fields (invoice total, task priority) need a read call from the owning plugin. Conditions see the weekday and hour in company time, and, on rules that start on a lead event, the kind of stage the lead is in (open, won or lost, read through `leads.lead_stage_kind` as the rule's creator when the rule runs, with is / is not only). A rule that cannot read it fails and is listed under rules that did not finish; it is not skipped. Reading kinds only, not stage names, is a choice that is easy to extend.
 - Triggers on `invoice.*`, `employee.joined` and the like are accepted and delivered, but nothing publishes them yet.
 - `rule.run_finished` is declared but not written: a worker-authority event has no company, so it cannot be delivered. It needs a company-bound payload variant in core.
 - Steps other than "create a task", and conditions on anything but weekday and hour (see above). The editor has three condition rows and three step rows; a repeating-rows field kind in `core::screens` is not needed.

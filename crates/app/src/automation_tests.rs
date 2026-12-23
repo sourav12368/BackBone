@@ -338,7 +338,8 @@ async fn the_editor_builds_a_lead_step_that_moves_the_real_leads_follow_up(pool:
         INSERT INTO plugin_state (id,created_by,plugin,enabled)
         VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','leads',true);
         INSERT INTO person_grant (id,created_by,person_id,capability,scope)
-        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.edit','all');
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.edit','all'),
+               (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.view','all');
         INSERT INTO leads_pipeline (id,created_by,company_id,name)
         VALUES ('00000000-0000-0000-0000-0000000000d1','00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-0000000000a1','P');
         INSERT INTO leads_stage (id,created_by,pipeline_id,name,kind,position)
@@ -355,6 +356,9 @@ async fn the_editor_builds_a_lead_step_that_moves_the_real_leads_follow_up(pool:
     let base = [
         ("name", "Follow up new leads"),
         ("trigger", "event:lead.created"),
+        ("c1_field", "lead_stage"),
+        ("c1_op", "is"),
+        ("c1_value", "0"),
         ("s1_kind", "lead_follow_up"),
         ("s1_days", "3"),
         ("enabled", "on"),
@@ -367,6 +371,8 @@ async fn the_editor_builds_a_lead_step_that_moves_the_real_leads_follow_up(pool:
         vec![("s1_project", PROJECT)],
         vec![("s1_kind", "other")],
         vec![("s1_days", "")],
+        vec![("c1_value", "3")],
+        vec![("c1_op", "at_least")],
     ] {
         let mut fields = base.to_vec();
         for (k, v) in bad {
