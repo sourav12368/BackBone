@@ -1,4 +1,6 @@
 use backbone_core::db;
+#[cfg(test)]
+mod audit_per_action_tests;
 mod graph;
 mod intake;
 #[cfg(test)]
