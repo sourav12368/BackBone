@@ -82,7 +82,9 @@ mount_key "$cfg/keys/APP_DB_PASSWORD" 65532 app
 mount_key "$cfg/keys/FIELD_KEY" 65532 field
 mount_key "$cfg/repository" 999 repository
 install -d -o 999 -g 999 -m 0700 "$data/pg"
-[[ -d $data/files ]] || install -d -o 999 -g 999 -m 0700 "$data/files"
+# Attachments are written by the app (uid 65532), so it owns the directory; install -d fixes an older
+# install that created it for the database user.
+install -d -o 65532 -g 65532 -m 0700 "$data/files"
 echo "Installer step database"
 dc up -d --wait db
 if [[ ! -f $data/installed ]]; then
