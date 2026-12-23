@@ -49,6 +49,7 @@ impl Local {
                 weekday: row.0,
                 hour: row.1,
                 lead_stage: None,
+                invoice_owing: None,
             },
             day: row.2,
             week: row.3,
@@ -203,6 +204,12 @@ pub async fn run_rules(
                         Err(error) => read_error = Some(error),
                     }
                 }
+                if draft.needs_invoice() && read_error.is_none() {
+                    match read_invoice_owing(access, company, rule.created_by, subject, tx).await {
+                        Ok(owing) => facts.invoice_owing = Some(owing),
+                        Err(error) => read_error = Some(error),
+                    }
+                }
                 if read_error.is_none() && !draft.holds(facts) {
                     summary.skipped += 1;
                     continue;
@@ -211,6 +218,31 @@ pub async fn run_rules(
             }
             Err(_) => None,
         };
+        // Past the cap the rule stops before it writes anything, and is listed as not finished.
+        // Only the first stopped run in a minute is recorded, so a flood cannot grow the history
+        // and the failed-runs list without bound; the rest are counted as skipped.
+        let busy = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM automation_run
+             WHERE company_id=$1 AND created_at > now() - interval '1 minute'
+               AND error_code IS DISTINCT FROM 'rate_limited'",
+        )
+        .bind(company)
+        .fetch_one(&mut **tx)
+        .await?
+            >= crate::guard::RUNS_PER_MINUTE;
+        if busy
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM automation_run
+                 WHERE company_id=$1 AND created_at > now() - interval '1 minute'
+                   AND error_code = 'rate_limited')",
+            )
+            .bind(company)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            summary.skipped += 1;
+            continue;
+        }
         let run = Uuid::now_v7();
         let started = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key)
@@ -227,16 +259,6 @@ pub async fn run_rules(
             summary.skipped += 1;
             continue;
         }
-        // Past the cap the rule stops before it writes anything, and is listed as not finished.
-        let busy = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM automation_run
-             WHERE company_id=$1 AND created_at > now() - interval '1 minute'
-               AND error_code IS DISTINCT FROM 'rate_limited'",
-        )
-        .bind(company)
-        .fetch_one(&mut **tx)
-        .await?
-            > crate::guard::RUNS_PER_MINUTE;
         let result = match draft {
             _ if busy => Err((ActionError::Conflict, 0, Vec::new())),
             _ if read_error.is_some() => Err((
@@ -325,6 +347,34 @@ async fn read_lead_stage(
         Some("lost") => Ok(2),
         _ => Err(ActionError::Invalid),
     }
+}
+
+/// What the event's invoice still owes, in minor units, read as the rule's creator.
+async fn read_invoice_owing(
+    access: &Access,
+    company: Uuid,
+    creator: Uuid,
+    subject: Option<Uuid>,
+    tx: &mut Tx<'_>,
+) -> Result<i64, ActionError> {
+    let invoice = subject
+        .filter(|s| !s.is_nil())
+        .ok_or(ActionError::Invalid)?;
+    let acting = access
+        .acting_for_rule(company, creator, "finance.view", tx)
+        .await?;
+    let out = calls::invoke(
+        crate::ID,
+        "finance.invoice_summary",
+        &acting,
+        tx,
+        json!({ "invoice": invoice }),
+    )
+    .await?;
+    out.value["owing_minor"]
+        .as_i64()
+        .filter(|n| *n >= 0)
+        .ok_or(ActionError::Invalid)
 }
 
 type StepFailure = (ActionError, usize, Vec<Value>);

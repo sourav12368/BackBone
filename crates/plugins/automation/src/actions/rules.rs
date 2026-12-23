@@ -31,6 +31,9 @@ async fn check_steps_allowed(
     if draft.needs_lead() {
         access.scope_for("leads.view", tx).await?;
     }
+    if draft.needs_invoice() {
+        access.scope_for("finance.view", tx).await?;
+    }
     Ok(())
 }
 

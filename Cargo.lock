@@ -224,6 +224,8 @@ dependencies = [
  "backbone-plugin-payroll",
  "backbone-plugin-people",
  "backbone-plugin-projects",
+ "backbone-plugin-reports",
+ "backbone-plugin-whatsapp",
  "backbone-web",
  "backbone-worker",
  "hex",
@@ -294,6 +296,7 @@ dependencies = [
  "backbone-core",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tokio",
  "uuid",
@@ -380,6 +383,36 @@ dependencies = [
  "sqlx",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "backbone-plugin-reports"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "lettre",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "backbone-plugin-whatsapp"
+version = "0.1.0"
+dependencies = [
+ "backbone-core",
+ "hex",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "subtle",
+ "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ pub mod dates;
 pub mod db;
 pub mod fields;
 pub mod graph;
+pub mod marketing;
 pub mod plugin;
 pub mod screens;
 pub mod upload;

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_CONDITIONS: usize = 5;
 pub const MAX_STEPS: usize = 5;
 pub const NAME_MAX: usize = 80;
+/// The most a condition on an amount owing may name, in the smallest currency unit.
+pub const OWING_MAX: i64 = 1_000_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +58,9 @@ pub enum Field {
     /// The kind of stage the event's lead is in: 0 open, 1 won, 2 lost. Read from Leads when
     /// the rule runs, so only for rules that start on a lead event, and only with is / is not.
     LeadStage,
+    /// What the event's invoice still owes, in the smallest unit of its currency (pence, cents).
+    /// Read from Finance when the rule runs, so only for rules that start on an invoice event.
+    InvoiceOwing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +87,8 @@ pub struct Facts {
     pub hour: i64,
     /// Set only when a condition asks for it, from the Leads read call.
     pub lead_stage: Option<i64>,
+    /// Set only when a condition asks for it, from the Finance read call.
+    pub invoice_owing: Option<i64>,
 }
 
 impl Condition {
@@ -92,6 +99,7 @@ impl Condition {
             Field::LeadStage => {
                 (0..=2).contains(&self.value) && matches!(self.op, Op::Is | Op::IsNot)
             }
+            Field::InvoiceOwing => (0..=OWING_MAX).contains(&self.value),
         };
         if ok {
             Ok(())
@@ -107,6 +115,10 @@ impl Condition {
             // A fact that was not read never matches, in either direction.
             Field::LeadStage => match facts.lead_stage {
                 Some(stage) => stage,
+                None => return false,
+            },
+            Field::InvoiceOwing => match facts.invoice_owing {
+                Some(owing) => owing,
                 None => return false,
             },
         };
@@ -161,6 +173,17 @@ impl Draft {
         {
             return Err(ActionError::Invalid);
         }
+        // "The invoice" needs an event about an invoice to start from.
+        if (self
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::QueueInvoiceReminder))
+            || self.needs_invoice())
+            && !matches!(&self.trigger, Trigger::Event(kind)
+                if crate::catalogue::INVOICE_EVENTS.contains(&kind.as_str()))
+        {
+            return Err(ActionError::Invalid);
+        }
         // A rule must not start on what its own steps write, or it would feed itself.
         if let Trigger::Event(kind) = &self.trigger {
             let feeds_itself = self
@@ -172,6 +195,13 @@ impl Draft {
             }
         }
         Ok(())
+    }
+
+    /// Some condition looks at the event's invoice.
+    pub fn needs_invoice(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|c| c.field == Field::InvoiceOwing)
     }
 
     /// Some condition looks at the event's lead.
@@ -220,6 +250,7 @@ mod tests {
             weekday: 3,
             hour: 9,
             lead_stage: None,
+            invoice_owing: None,
         };
         let c = |field, op, value| Condition { field, op, value }.holds(facts);
         assert!(c(Field::Weekday, Op::Is, 3));

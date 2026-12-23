@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE whatsapp_message SET status=$3,\n                            failure = CASE WHEN $3='failed' THEN 'provider_failed' ELSE failure END,\n                            updated_at=now()\n                     WHERE company_id=$1 AND provider_id=$2 AND direction='out'\n                       AND status IN ('sent','delivered','read')\n                       AND CASE status WHEN 'sent' THEN 1 WHEN 'delivered' THEN 2 ELSE 3 END < $4\n                     RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_message",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8b3cd13cde493094b1258aebacbf483df929bb39b8519524af97674c2eac4157"
+}

@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_char(d.today, 'YYYY-MM-DD') AS \"today!\",\n                  to_char(d.today - ((extract(isodow FROM d.today)::int - c.week_start + 7) % 7),\n                          'YYYY-MM-DD') AS \"week_from!\",\n                  to_char(date_trunc('month', d.today), 'YYYY-MM-DD') AS \"month_from!\"\n           FROM company c\n           CROSS JOIN LATERAL (SELECT (now() AT TIME ZONE c.timezone)::date AS today) d\n           WHERE c.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "today!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "week_from!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "month_from!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "207beb1c6bf1d986050313776204a26b364583b32857f1aab2e035de991c833f"
+}

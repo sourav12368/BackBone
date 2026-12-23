@@ -195,3 +195,47 @@ impl Action for OverdueMark {
         Ok((ids.len(), events))
     }
 }
+
+/// Announce every newly overdue invoice in every company, once, with no person involved
+/// (decision 0046). Each is recorded against its owner. Returns how many it announced.
+pub struct OverdueMarkDue;
+
+impl Action for OverdueMarkDue {
+    const NAME: &'static str = "finance.overdue_mark_due";
+    const CAPABILITY: &'static str = "finance.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::System;
+    const CHANGES_ACCESS: bool = false;
+    type Input = OverdueInput;
+    type Output = usize;
+
+    async fn authorize(_: &Access, _: &OverdueInput, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        _: &Access,
+        _: OverdueInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(usize, Vec<Event>), ActionError> {
+        let sql = format!(
+            "INSERT INTO finance_invoice_overdue (invoice_id, created_by)
+             SELECT i.id, i.owner_id FROM finance_invoice i
+             JOIN company c ON c.id = i.company_id
+             WHERE {}
+             ORDER BY i.id
+             ON CONFLICT DO NOTHING RETURNING invoice_id",
+            crate::queries::OVERDUE_SQL,
+        );
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut **tx)
+            .await?;
+        let events = ids
+            .iter()
+            .map(|&subject| Event {
+                kind: "invoice.overdue",
+                subject,
+            })
+            .collect();
+        Ok((ids.len(), events))
+    }
+}

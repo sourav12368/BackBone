@@ -13,7 +13,7 @@ use std::sync::{LazyLock, RwLock};
 
 /// Every call that exists, with the one plugin that may invoke it. A name that is not here
 /// cannot be registered or invoked; adding one is a core change with a decision record.
-pub const CALLS: [(&str, &str); 8] = [
+pub const CALLS: [(&str, &str); 9] = [
     ("projects.destination_check", "my_work"),
     ("projects.task_create_scheduled", "my_work"),
     // A rule creates one task as its creator (decision 0042). Same input and checks as the
@@ -26,6 +26,7 @@ pub const CALLS: [(&str, &str); 8] = [
     ("leads.followup_set_automated", "automation"),
     // A rule reads whether a lead's stage is open, won or lost (decision 0042).
     ("leads.lead_stage_kind", "automation"),
+    ("whatsapp.digest_send", "reports"),
 ];
 
 /// What a call returns: a JSON value, and events for the calling action to write.

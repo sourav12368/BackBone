@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(last_inbound_at > clock_timestamp() - interval '24 hours', false) AS \"open!\"\n               FROM whatsapp_contact WHERE id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "open!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "74ad4b9481d0becbcfd756fe4ddc629194d3f20692d81d21982842fcb7f32791"
+}
