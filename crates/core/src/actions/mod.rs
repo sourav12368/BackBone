@@ -220,6 +220,23 @@ fn parse_scope(scope: &str) -> Result<Scope, ActionError> {
     }
 }
 
+/// Tell the database which company the caller acts for, so the row-level security policies on
+/// pay and personal tables (decision 0048) show only that company's rows. The setting lasts for
+/// this transaction only. A caller with no company (the worker's own passes, a reset) sets it
+/// to nothing, and those tables then show no rows to it.
+pub(crate) async fn bind_row_security(access: &Access, tx: &mut Tx<'_>) -> Result<(), ActionError> {
+    let company = access
+        .company_id(tx)
+        .await
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    sqlx::query("SELECT set_config('app.company', $1, true)")
+        .bind(company)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn access(
     plugin: &str,
     capability: &str,
@@ -573,7 +590,9 @@ pub async fn authorize_read(
     tx: &mut Tx<'_>,
 ) -> Result<Access, ActionError> {
     lock(false, tx).await?;
-    access(plugin, capability, ctx, tx).await
+    let access = access(plugin, capability, ctx, tx).await?;
+    bind_row_security(&access, tx).await?;
+    Ok(access)
 }
 
 /// Resolve the caller from a live session, for reads limited to their own records.
@@ -745,6 +764,7 @@ async fn dispatch<A: Action>(
         }
         _ => return Err(ActionError::Denied),
     };
+    bind_row_security(&actor, &mut tx).await?;
     let requested = A::authorize(&actor, &input, &mut tx).await?;
     if requested > actor.scope {
         return Err(ActionError::Denied);

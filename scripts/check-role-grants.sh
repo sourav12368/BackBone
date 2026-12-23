@@ -501,6 +501,8 @@ verify_people_grants() {
 }
 
 verify_payroll_grants() {
+    # Row-level security (decision 0048): the app role sees only the company named here.
+    export PGOPTIONS="-c app.company=$company_id"
     local item="00000000-0000-4000-8000-000000000071" sal="00000000-0000-4000-8000-000000000072"
     local run="00000000-0000-4000-8000-000000000073" inp="00000000-0000-4000-8000-000000000074"
     local line="00000000-0000-4000-8000-000000000075" exp="00000000-0000-4000-8000-000000000076"
@@ -567,6 +569,7 @@ verify_payroll_grants() {
                  VALUES ('$run2', '$person_id', '$company_id', '2027-02', ARRAY['$person_id']::uuid[]);" >/dev/null
     # Cleanup bypasses the guard triggers, which only the database owner may do.
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "SET session_replication_role = replica; DELETE FROM payroll_export; DELETE FROM payroll_run_line; DELETE FROM payroll_run_input; DELETE FROM payroll_run; DELETE FROM payroll_salary; DELETE FROM payroll_pay_item; DELETE FROM person WHERE id = '$approver';" >/dev/null
+    unset PGOPTIONS
 }
 
 verify_duty_grants() {
