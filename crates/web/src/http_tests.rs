@@ -5139,7 +5139,7 @@ async fn every_response_carries_the_baseline_headers(pool: PgPool) {
         );
         assert_eq!(
             headers[header::REFERRER_POLICY],
-            "no-referrer",
+            "same-origin",
             "{what} ({status})"
         );
         let policy = headers

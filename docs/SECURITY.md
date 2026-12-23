@@ -11,7 +11,7 @@
 
 | Area | Control |
 | --- | --- |
-| Transport | HTTPS only, HSTS, strict CSP, secure headers. The app itself puts `nosniff`, `Referrer-Policy: no-referrer` and a strict CSP (`default-src 'none'; frame-ancestors 'none'; base-uri 'none'`) on every response it sends, errors and redirects included (`web::harden`); a page may set a stricter or board-specific CSP of its own. The proxy adds HSTS. Tests: `every_response_carries_the_baseline_headers`, `scripts/check-proxy.py` |
+| Transport | HTTPS only, HSTS, strict CSP, secure headers. The app itself puts `nosniff`, `Referrer-Policy: same-origin` (not `no-referrer`: with that policy browsers send `Origin: null` on form posts and the same-origin check refuses them) and a strict CSP (`default-src 'none'; frame-ancestors 'none'; base-uri 'none'`) on every response it sends, errors and redirects included (`web::harden`); a page may set a stricter or board-specific CSP of its own. The proxy adds HSTS. Tests: `every_response_carries_the_baseline_headers`, `scripts/check-proxy.py` |
 | Sign-in | Argon2id; rate limit and lockout (ten failures in 15 minutes lock the account for 15 minutes, kept in the database, decision 0047); TOTP required for owner, admins and anyone who sees pay; passkeys later |
 | Sessions | Server-side, HTTP-only, SameSite=Strict cookies; expiry; revocable from Admin; all ended on deactivation |
 | CSRF | Same-site cookies plus origin checks on every state-changing request |
