@@ -280,9 +280,10 @@ async fn queue_send_and_pdf_work_with_the_least_privilege_app_role(pool: PgPool)
             .unwrap()
             .starts_with(b"%PDF")
     );
+    // The address may be cleared (erasure on request, `finance.customer_erase`) but the row
+    // cannot be deleted or moved to another invoice.
     for sql in [
         "DELETE FROM finance_invoice_email",
-        "UPDATE finance_invoice_email SET to_address = 'x@example.invalid'",
         "UPDATE finance_invoice_email SET invoice_id = invoice_id",
     ] {
         assert!(sqlx::query(sql).execute(&app).await.is_err(), "{sql}");

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 pub mod customer;
+pub mod erase;
 pub mod estimate;
 pub mod invoice;
 pub mod payment;
@@ -92,7 +93,7 @@ pub(crate) async fn customer_row(
 ) -> Result<CustomerRow, ActionError> {
     let (owner, reverse_charge): (Uuid, bool) = sqlx::query_as(
         "SELECT owner_id, reverse_charge FROM finance_customer
-         WHERE id=$1 AND company_id=$2 FOR SHARE",
+         WHERE id=$1 AND company_id=$2 AND erased_at IS NULL FOR SHARE",
     )
     .bind(id)
     .bind(company)

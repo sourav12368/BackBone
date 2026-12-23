@@ -464,3 +464,43 @@ async fn recurring_templates_can_be_created_listed_and_edited_from_forms(pool: P
         Err(ActionError::NotFound)
     ));
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_customer_page_offers_erasure_and_an_erased_one_cannot_be_edited(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    let customer = new_customer(&pool, &OWNER_HASH, "Acme Ltd")
+        .await
+        .to_string();
+    let page = screen(&c, &format!("customers/edit/{customer}"))
+        .await
+        .unwrap();
+    assert!(page.blocks.iter().any(|b| matches!(
+        b,
+        Block::Form {
+            action: "customer_erase",
+            ..
+        }
+    )));
+    // A wrong confirmation changes nothing; the right one erases.
+    assert!(matches!(
+        act(
+            &c,
+            "customer_erase",
+            &form(&[("customer", &customer), ("confirm_name", "Nope")])
+        )
+        .await,
+        Err(ActionError::Confirmation)
+    ));
+    act(
+        &c,
+        "customer_erase",
+        &form(&[("customer", &customer), ("confirm_name", "Acme Ltd")]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        screen(&c, &format!("customers/edit/{customer}")).await,
+        Err(ActionError::Conflict)
+    ));
+}

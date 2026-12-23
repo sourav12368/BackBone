@@ -221,6 +221,17 @@ impl Action for Issue {
         if !due_ok {
             return Err(ActionError::Invalid);
         }
+        // An erased customer's details are gone, so a bill cannot be made out to them.
+        let erased: bool = sqlx::query_scalar(
+            "SELECT c.erased_at IS NOT NULL FROM finance_invoice i
+             JOIN finance_customer c ON c.id = i.customer_id WHERE i.id = $1",
+        )
+        .bind(input.id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if erased {
+            return Err(ActionError::Conflict);
+        }
         let number = next_number(tx, company, "invoice").await?;
         // Keep the customer's details as they are today; a later edit must not rewrite a bill.
         sqlx::query(

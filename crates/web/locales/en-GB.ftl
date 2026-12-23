@@ -1304,3 +1304,8 @@ whatsapp-setup-header = Meta signs each message with this header
 reports-schedule-help = Choose when you want your summary and how it should reach you. Saving the same choice again changes it.
 reports-schedule-submit = Save summary
 reports-schedule-enabled = Send it
+
+finance-customer-erase-title = Erase this customer's details
+finance-customer-erase-intro = This clears the name, email, address and VAT number from the customer record, the addresses emails were sent to and any waiting emails, and pauses recurring invoices. Issued invoices and credit notes are kept, as the law requires, with the name and address they were issued to. This cannot be undone.
+finance-customer-erase-confirm = Type the customer's name to confirm
+finance-customer-erase = Erase details
