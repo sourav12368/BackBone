@@ -62,7 +62,7 @@ fn assets(kit: &Kit) -> Router {
 /// default. Without this, a 404 or a body-limit refusal would leave the browser to guess.
 const BASELINE: [(header::HeaderName, &str); 3] = [
     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-    (header::REFERRER_POLICY, "no-referrer"),
+    (header::REFERRER_POLICY, "same-origin"),
     (
         header::CONTENT_SECURITY_POLICY,
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
