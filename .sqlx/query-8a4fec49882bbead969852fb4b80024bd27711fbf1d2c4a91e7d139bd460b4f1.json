@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE payroll_run SET status='draft', submitted_at=NULL, updated_at=now() WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8a4fec49882bbead969852fb4b80024bd27711fbf1d2c4a91e7d139bd460b4f1"
+}

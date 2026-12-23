@@ -96,6 +96,8 @@ pub enum FieldKind {
     },
     /// Longer text with line breaks.
     Area(String),
+    /// A value to type but never to show back: a masked box that always starts empty.
+    Secret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

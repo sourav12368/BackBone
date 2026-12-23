@@ -271,6 +271,49 @@ BEGIN
 END
 $$;
 
+-- Payroll: each table is granted once it exists. Salary and bank columns are sealed by the
+-- application and written only by actions. Lines and exports are append only, and so are
+-- inputs (changed only through their value) and runs (never deleted); the server sets
+-- created_at, so it is not granted. Triggers refuse any change to a locked run as well.
+DO $$
+BEGIN
+    IF to_regclass('public.payroll_pay_item') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_pay_item FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, label, kind, formula, position, active, created_at, updated_at) ON payroll_pay_item TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name, label, kind, formula, position, active) ON payroll_pay_item TO app';
+        EXECUTE 'GRANT UPDATE (label, kind, formula, active, updated_at) ON payroll_pay_item TO app';
+    END IF;
+    IF to_regclass('public.payroll_salary') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_salary FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, salary_enc, bank_account_enc, bank_sort_code_enc, created_at, updated_at) ON payroll_salary TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, salary_enc, bank_account_enc, bank_sort_code_enc) ON payroll_salary TO app';
+        EXECUTE 'GRANT UPDATE (salary_enc, bank_account_enc, bank_sort_code_enc, updated_at) ON payroll_salary TO app';
+    END IF;
+    IF to_regclass('public.payroll_run') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_run FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, period, status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, created_at, updated_at) ON payroll_run TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, period, preparers) ON payroll_run TO app';
+        EXECUTE 'GRANT UPDATE (status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, updated_at) ON payroll_run TO app';
+    END IF;
+    IF to_regclass('public.payroll_run_input') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_run_input FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, name, value, created_at, updated_at) ON payroll_run_input TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, name, value) ON payroll_run_input TO app';
+        EXECUTE 'GRANT UPDATE (value, updated_at) ON payroll_run_input TO app';
+    END IF;
+    IF to_regclass('public.payroll_run_line') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_run_line FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, revision, workings_enc, created_at) ON payroll_run_line TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, revision, workings_enc) ON payroll_run_line TO app';
+    END IF;
+    IF to_regclass('public.payroll_export') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_export FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, format, row_count, created_at) ON payroll_export TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, format, row_count) ON payroll_export TO app';
+    END IF;
+END
+$$;
+
 -- My Work duties and task projection: tables exist only once the my_work migrations
 -- have run, so grant on first sight and on every later run. Rows are never deleted
 -- by the app, and the server sets created_at/updated_at defaults, so neither is granted.

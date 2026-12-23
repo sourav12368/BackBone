@@ -154,13 +154,24 @@ All actions bind the caller's company, return `NotFound` for another company's r
 
 ## payroll
 
+Every payroll action acts for the whole company, so each needs its capability at scope `All`; a narrower grant is refused. Salary and bank details are sealed with `backbone_core::fields` and never appear in events, audit entries or `Debug` output. Money is whole minor units. Nobody who created, changed, calculated or submitted a run may approve it, and a locked run never changes again (the actions refuse, and database triggers refuse writes that bypass them).
+
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `payroll.pay_item_save` | `payroll.setup` | Named formula, e.g. `base * days_present / working_days` | `pay_item.changed` |
-| `payroll.run_draft` | `payroll.run` | Calculates all payslips for a month with workings | `payroll.drafted` |
-| `payroll.run_approve` | `payroll.approve` | Approves draft | `payroll.approved` |
-| `payroll.run_lock` | `payroll.approve` | Locks month; changes need a correction run | `payroll.locked` |
-| `payroll.payslip_view` | self, or `payroll.view` | Payslip with line-by-line workings, PDF | — |
+| `payroll.pay_item_save` | `payroll.setup` | Create or edit a named formula (`earning` or `deduction`). The formula must parse in the pay-item grammar and may read only `salary`, an input or an item before it; the name never changes | `pay_item.saved` |
+| `payroll.salary_set` | `payroll.setup` | Set a person's monthly salary and, optionally, bank account and sort code, all sealed. Absent bank fields stay as they are | `salary.changed` |
+| `payroll.salary_reveal` | `payroll.setup` | Return one sealed pay detail in the clear; audited because it is an action | `salary.revealed` |
+| `payroll.run_create` | `payroll.run` | Start the draft run for a month (`YYYY-MM`); one run per company and month | `payroll.drafted` |
+| `payroll.run_input_set` | `payroll.run` | Supply or replace one whole-number input (hours, minor units) for one paid person on a draft run; marks the calculation out of date | `run_input.set` |
+| `payroll.run_calculate` | `payroll.run` | Evaluate every active pay item for every paid, active person and store sealed workings as a new revision; returns the totals. Refuses (never guesses) on a missing input, a formula error or negative pay | `payroll.calculated` |
+| `payroll.run_submit` | `payroll.run` | Send a calculated, up-to-date draft to review | `payroll.submitted` |
+| `payroll.run_reopen` | `payroll.approve` | Send a run in review back to draft | `payroll.reopened` |
+| `payroll.run_approve` | `payroll.approve` | Approve a run in review. Refused for anyone who prepared it | `payroll.approved` |
+| `payroll.run_lock` | `payroll.approve` | Lock an approved run for good; changes need a correction run | `payroll.locked` |
+| `payroll.export_csv` | `payroll.run` | Write the locked run's figures and bank details as the provider CSV (cells that start like a formula are neutralised); keeps an export record. No statutory filing | `payroll.exported` |
+| `payroll.run_list`, `payroll.pay_item_list`, `payroll.payslip_view`, `payroll.payslip_pdf` (reads) | `payroll.view` | All scope: every run with totals, the pay items, any payslip. Anyone else: only approved or locked runs that include them, without totals, and only their own payslip (team scope adds team mates). Payslip PDF prints every formula, what it read and its result | (none) |
+| `payroll.run_detail`, `payroll.staff_pay`, `payroll.paid_people`, `payroll.this_month`, `payroll.view_scope` (reads for the screens) | `payroll.view` (run detail, scope), `payroll.setup` (staff pay), `payroll.run` (paid people, this month); all scope | One run with its state, preparers, approver, locker, totals, per-person lines and inputs; every active person with which pay details are saved (yes or no, never the values); people who can be given inputs; the current month; the caller's view scope | (none) |
+| Screens `/app/payroll/...` (posted actions `pay_item_save`, `salary_set`, `run_create`, `run_input_set`, `run_calculate`, `run_submit`, `run_reopen`, `run_approve`, `run_lock`; downloads `download/slip_<run>_<person>` and `download/csv_<run>`) | the action's own | Each posted name runs the action of the same name as the signed-in caller; the screen decides nothing. The payslip PDF is `payroll.payslip_pdf` and the provider CSV is `payroll.export_csv` (audited, recorded), served through the file hooks | the action's own |
 
 ## whatsapp
 

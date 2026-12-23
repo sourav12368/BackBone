@@ -53,6 +53,18 @@ pub fn register_screens() {
         backbone_plugin_people::ID,
         backbone_plugin_people::screens::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_payroll::ID,
+        backbone_plugin_payroll::screens::screen,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_payroll::ID,
+        backbone_plugin_payroll::screens::act,
+    );
+    backbone_core::screens::register_files(
+        backbone_plugin_payroll::ID,
+        backbone_plugin_payroll::screens::FILE_HOOKS,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
@@ -171,6 +183,15 @@ mod tests {
                 "my_work", "projects", "leads", "people", "payroll", "finance"
             ]
         );
+    }
+
+    #[test]
+    fn payroll_screens_actions_and_downloads_are_registered() {
+        register_screens();
+        let id = backbone_plugin_payroll::ID;
+        assert!(backbone_core::screens::lookup(id).is_some());
+        assert!(backbone_core::screens::lookup_actions(id).is_some());
+        assert!(backbone_core::screens::lookup_files(id).is_some());
     }
 
     #[test]

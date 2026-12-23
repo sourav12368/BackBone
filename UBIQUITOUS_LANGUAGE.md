@@ -75,6 +75,12 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `PayItem` | Pay item | One named salary formula, such as Base or Overtime |
 | `PayrollRun` | Payroll | One month's pay calculation: draft, review, approved, locked |
 | `Payslip` | Payslip | One person's result of a payroll run, with workings shown |
+| `Salary` | Salary | A person's monthly pay and bank details, sealed at field level; only changed or revealed by an action |
+| `RunInput` | Pay input | A whole number (hours, minor units) supplied for one person on one draft run for formulas to read |
+| `Workings` | Workings | Every formula, the values it read and its result for one person in one calculation |
+| `Preparer` | Preparer | Anyone who created, changed, calculated or submitted a run; may not approve it |
+| `PayrollLock` | Locked | The final state of a run: nothing about it can change |
+| `ProviderExport` | Provider file | The CSV a company's own payroll provider imports; Backbone files nothing with any authority |
 | `Scorecard` | Scorecard | One person's work numbers: on-time tasks, overdue, hours, leads won |
 
 ## Money

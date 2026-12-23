@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE payroll_pay_item SET label=$2, kind=$3, formula=$4, active=$5, updated_at=now()\n                     WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e1cc66fc6cf82298af133b9f9315c205923fcb2ca49012a30e0c7083ea4432d"
+}
