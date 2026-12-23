@@ -1,8 +1,8 @@
 use backbone_core::db;
 #[cfg(test)]
-mod automation_tests;
-#[cfg(test)]
 mod audit_per_action_tests;
+#[cfg(test)]
+mod automation_tests;
 mod graph;
 mod intake;
 #[cfg(test)]
