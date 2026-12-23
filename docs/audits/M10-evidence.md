@@ -41,13 +41,17 @@ for expiry, concurrent acceptance, rollback, cancellation and replay tests.
 database role. The mail worker uses a synthetic transport in tests. No live inbox
 or browser was exercised.
 
-Open findings against the imported code at `6317dd6` require follow-up before release.
+The three security findings from `6317dd6` were reproduced locally against
+`1f97521` and resolved in `071d68b`. The four database regression tests failed
+before the fix. A separate probe of both original download write sequences
+returned success and wrote nine synthetic bytes after unlink failed. The seven
+new regression tests in `b32dba3` and `cb43a7d` passed together after integration.
 
-| Severity | Evidence | Follow-up |
+| Severity | Finding and disposition | Verification |
 | --- | --- | --- |
-| High | `crates/plugins/finance/src/queries.rs:586–622` scopes export documents to the customer and company only. The customer and document can have different owners. No production caller was found. | Enforce document scope on estimates, invoices and associated email rows before exposing the export. Test mixed owners. |
-| Medium | `crates/plugins/finance/src/screens.rs:1146–1148` and `crates/plugins/payroll/src/screens.rs:1011–1012` ignore unlink errors. | Fail before writing personal data when a temporary file cannot be unlinked. |
-| Medium | `crates/plugins/automation/src/queries.rs:148,205` joins a rule by ID alone. | Require the same company on both sides and test inconsistent references. |
+| High | Fixed. `crates/plugins/finance/src/queries.rs:543–607` checks the customer and every document owner in the same statement. If any are outside scope the entire export returns NotFound, including invoice recipients. | `crates/plugins/finance/src/actions/erase/tests.rs:301–401` checks Own, Team, archived teams, All and 10,000 versus 10,001 rows. |
+| Medium | Fixed. `crates/core/src/screens.rs:256–283` refuses to write if unlink fails or another link remains on Unix. Finance and payroll call it at `crates/plugins/finance/src/screens.rs:1146` and `crates/plugins/payroll/src/screens.rs:1010`. | `crates/plugins/finance/src/screens/tests.rs:509` and `crates/plugins/payroll/src/screens/tests.rs:1098` check zero bytes on refusal, successful unlink and readable content after rewind. |
+| Medium | Fixed. `crates/plugins/automation/src/queries.rs:148,205–206,238–240` and `crates/plugins/automation/src/actions/rules.rs:280–282` require matching companies and consistent run and rule references. | `crates/plugins/automation/src/actions/tests.rs:898–925` checks history, open counts, valid controls and refused dismissal with no changes to records, audit or events. |
 | Low | `crates/web/src/lib.rs:28–43` caches CSS for the life of the process. | Restart after rebuilding local CSS. Consider bypassing this cache in debug builds. |
 
 Antigravity reported a single local release run per load level from 42f3d47 to
