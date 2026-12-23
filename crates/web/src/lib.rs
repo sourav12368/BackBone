@@ -91,36 +91,41 @@ fn liveness() -> Router {
 
 pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
     let kit = load_kit().map_err(std::io::Error::other)?;
-    Ok(harden(liveness()
-        .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
-        .route(
-            "/assets/app.css",
-            get(async || {
-                let path = if cfg!(debug_assertions) {
-                    "crates/web/assets/dist/app.css"
-                } else {
-                    "assets/app.css"
-                };
-                let bytes = tokio::fs::read(path)
+    Ok(harden(
+        liveness()
+            .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
+            .route(
+                "/assets/app.css",
+                get(async || {
+                    let path = if cfg!(debug_assertions) {
+                        "crates/web/assets/dist/app.css"
+                    } else {
+                        "assets/app.css"
+                    };
+                    let bytes = tokio::fs::read(path)
+                        .await
+                        .map_err(|_| StatusCode::NOT_FOUND)?;
+                    Ok::<_, StatusCode>((
+                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                        bytes,
+                    ))
+                }),
+            )
+            .route(
+                "/readyz",
+                get(move || async move {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        backbone_core::db::ready(&pool),
+                    )
                     .await
-                    .map_err(|_| StatusCode::NOT_FOUND)?;
-                Ok::<_, StatusCode>(([(header::CONTENT_TYPE, "text/css; charset=utf-8")], bytes))
-            }),
-        )
-        .route(
-            "/readyz",
-            get(move || async move {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    backbone_core::db::ready(&pool),
-                )
-                .await
-                {
-                    Ok(true) => StatusCode::OK,
-                    _ => StatusCode::SERVICE_UNAVAILABLE,
-                }
-            }),
-        )))
+                    {
+                        Ok(true) => StatusCode::OK,
+                        _ => StatusCode::SERVICE_UNAVAILABLE,
+                    }
+                }),
+            ),
+    ))
 }
 
 #[cfg(test)]

@@ -26,13 +26,15 @@ fn app(pool: &PgPool) -> Router {
         include_str!("../locales/en-GB.ftl"),
     )
     .unwrap();
-    crate::harden(sessions::build(
-        pool.clone(),
-        Arc::new(kit),
-        ORIGIN.to_owned(),
-        Zeroizing::new(KEY),
+    crate::harden(
+        sessions::build(
+            pool.clone(),
+            Arc::new(kit),
+            ORIGIN.to_owned(),
+            Zeroizing::new(KEY),
+        )
+        .unwrap(),
     )
-    .unwrap())
     .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000))))
 }
 
@@ -5105,22 +5107,44 @@ async fn every_response_carries_the_baseline_headers(pool: PgPool) {
         ("signed-out page", get("/menu", None)),
         ("sign-in page", get("/sign-in", None)),
         ("unknown path", get("/no/such/page", Some(&cookie))),
-        ("unknown plugin page", get("/app/nothing/here", Some(&cookie))),
+        (
+            "unknown plugin page",
+            get("/app/nothing/here", Some(&cookie)),
+        ),
         ("wrong method", get("/sign-out", Some(&cookie))),
         ("json", get("/api/plugins", Some(&cookie))),
-        ("refused origin", post("/theme", Some(&cookie), vec!["https://other.invalid"], "theme=dark")),
+        (
+            "refused origin",
+            post(
+                "/theme",
+                Some(&cookie),
+                vec!["https://other.invalid"],
+                "theme=dark",
+            ),
+        ),
         ("asset", get("/assets/theme.css", Some(&cookie))),
     ];
     for (what, call) in calls {
         let (status, headers) = send(&app, call).await;
-        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{what} ({status})");
-        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{what} ({status})");
+        assert_eq!(
+            headers[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff",
+            "{what} ({status})"
+        );
+        assert_eq!(
+            headers[header::REFERRER_POLICY],
+            "no-referrer",
+            "{what} ({status})"
+        );
         let policy = headers
             .get(header::CONTENT_SECURITY_POLICY)
             .unwrap_or_else(|| panic!("{what} ({status}) has no CSP"))
             .to_str()
             .unwrap();
-        assert!(policy.contains("frame-ancestors 'none'"), "{what}: {policy}");
+        assert!(
+            policy.contains("frame-ancestors 'none'"),
+            "{what}: {policy}"
+        );
         assert!(policy.contains("default-src 'none'"), "{what}: {policy}");
         assert!(!policy.contains("unsafe"), "{what}: {policy}");
     }
