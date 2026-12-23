@@ -1,8 +1,8 @@
 # 0048: Row-level security on pay and personal tables
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-23
-- Proposed by Claude, at the coordinator's request; acceptance is the owner's
+- Proposed by Claude, at the coordinator's request; accepted by the owner on 2026-12-23
 
 ## Context
 

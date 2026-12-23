@@ -1,8 +1,8 @@
 # 0047: Lock an account after repeated failed sign-ins, in the database
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-23
-- Proposed by Claude, at the coordinator's request; acceptance is the owner's
+- Proposed by Claude, at the coordinator's request; accepted by the owner on 2026-12-23
 
 ## Context
 
@@ -30,3 +30,7 @@ their row. The app role gets column-level grants only.
   holder are not built; they are the next step if this is a problem.
 - The peer and global limits of decision 0017 stay in memory.
 - The numbers (10, 15, 15) are constants in `core::actions::sessions`.
+
+## Accepted trade-offs (2026-12-23)
+
+The owner accepted the decision with its catch: someone who knows a colleague's address can lock that account out for 15 minutes at a time on purpose. The counters are written directly by the sign-in action and are not audit-logged. An administrator unlock and a notice to the account holder are not built.
