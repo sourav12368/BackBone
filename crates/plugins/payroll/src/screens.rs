@@ -535,8 +535,12 @@ async fn run_page(ctx: &Ctx<'_>, run_id: Uuid) -> Result<Screen, ActionError> {
         }
         "review" if can_decide => {
             blocks.push(Block::Heading("payroll-steps-title"));
-            blocks.push(Block::Text("payroll-step-review"));
-            blocks.push(button("run_approve", &back, run_id, "payroll-btn-approve"));
+            if r.prepared_by_me {
+                blocks.push(Block::Text("payroll-step-review-own"));
+            } else {
+                blocks.push(Block::Text("payroll-step-review"));
+                blocks.push(button("run_approve", &back, run_id, "payroll-btn-approve"));
+            }
             blocks.push(button("run_reopen", &back, run_id, "payroll-btn-reopen"));
         }
         "approved" if can_decide => {
