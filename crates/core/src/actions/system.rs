@@ -7,12 +7,14 @@
 use super::*;
 
 /// The only actions that may declare [`AuthorityKind::System`].
-pub const SYSTEM_ACTIONS: [&str; 5] = [
+pub const SYSTEM_ACTIONS: [&str; 7] = [
     "whatsapp.outbound_claim",
     "whatsapp.outbound_finish",
     "reports.digest_build_due",
     "reports.digest_mark",
     "reports.digest_whatsapp_send",
+    "finance.recurring_run_due",
+    "finance.overdue_mark_due",
 ];
 
 /// The actor background actions run as.
