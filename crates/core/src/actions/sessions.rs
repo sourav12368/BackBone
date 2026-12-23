@@ -68,19 +68,30 @@ pub async fn has_all_settings(pool: &PgPool, token_hash: &[u8; 32]) -> bool {
 const LOCK_AFTER_FAILURES: i32 = 10;
 const LOCK_WINDOW_MINUTES: i32 = 15;
 
-async fn locked(pool: &PgPool, person: Uuid) -> Result<bool, ActionError> {
+async fn locked(tx: &mut Tx<'_>, person: Uuid) -> Result<bool, ActionError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT COALESCE(locked_until > clock_timestamp(), false) AS "locked!"
            FROM sign_in_lock WHERE person_id=$1"#,
         person
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await?
     .unwrap_or(false))
 }
 
 /// Count one failed sign-in for a known person; the tenth in a window locks the account.
 async fn record_failure(pool: &PgPool, person: Uuid) -> Result<(), ActionError> {
+    // The password check runs outside a transaction. Serialize both outcomes on
+    // the same person row as activation, sign-in and erasure, then recheck the
+    // account in a fresh statement before writing a failure.
+    let mut tx = pool.begin().await?;
+    let active = sqlx::query_scalar::<_,Uuid>(
+        "SELECT id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL FOR UPDATE"
+    ).bind(person).fetch_optional(&mut *tx).await?.is_some();
+    if !active || locked(&mut tx, person).await? {
+        tx.commit().await?;
+        return Ok(());
+    }
     sqlx::query!(
         "INSERT INTO sign_in_lock (id, created_by, person_id, failures)
          VALUES ($1, $2, $2, 1)
@@ -99,18 +110,19 @@ async fn record_failure(pool: &PgPool, person: Uuid) -> Result<(), ActionError> 
         LOCK_AFTER_FAILURES,
         LOCK_WINDOW_MINUTES
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-async fn clear_failures(pool: &PgPool, person: Uuid) -> Result<(), ActionError> {
+async fn clear_failures(tx: &mut Tx<'_>, person: Uuid) -> Result<(), ActionError> {
     sqlx::query!(
         "UPDATE sign_in_lock SET failures=0, locked_until=NULL, window_started_at=clock_timestamp(), updated_at=clock_timestamp()
          WHERE person_id=$1 AND (failures<>0 OR locked_until IS NOT NULL)",
         person
     )
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -152,9 +164,6 @@ pub async fn sign_in(
     })
     .await
     .map_err(|_| ActionError::Storage)??;
-    if locked(pool, actor).await? {
-        return Err(ActionError::Denied);
-    }
     if !password_ok {
         record_failure(pool, actor).await?;
         return Err(ActionError::Denied);
@@ -176,7 +185,6 @@ pub async fn sign_in(
         digest: digest(&token)?,
     };
     dispatch::<SignIn>(pool, Authority::Credentials(actor), input).await?;
-    clear_failures(pool, actor).await?;
     Ok(token)
 }
 
@@ -214,6 +222,11 @@ impl Action for SignIn {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::Denied)?;
+        // A concurrent failure may have committed while verification was running.
+        // Check after taking the row lock, in the session transaction itself.
+        if locked(tx, access.actor).await? {
+            return Err(ActionError::Denied);
+        }
         Ok(Scope::Own)
     }
 
@@ -224,6 +237,7 @@ impl Action for SignIn {
     ) -> Result<((), Vec<Event>), ActionError> {
         let actor = access.actor;
         consume_step(tx, actor, input.step).await?;
+        clear_failures(tx, actor).await?;
         let id = Uuid::now_v7();
         sqlx::query!(
             "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
