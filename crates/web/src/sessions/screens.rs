@@ -1962,7 +1962,7 @@ fn document(
             let blocks=screen.blocks.iter().map(|block|match block{
                 backbone_core::screens::Block::Heading(key)=>view!{<h2 class="text-lg font-semibold">{t(key)}</h2>}.into_any(),
                 backbone_core::screens::Block::Text(key)=>view!{<p class="text-base-content/80">{t(key)}</p>}.into_any(),
-                backbone_core::screens::Block::Section(heading)=>view!{<h2 class="text-lg font-semibold">{cell(heading)}</h2>}.into_any(),
+                backbone_core::screens::Block::Section(heading)=>view!{<h2 class="text-lg font-semibold">{cell_view(heading)}</h2>}.into_any(),
                 backbone_core::screens::Block::Link{label,to}=>{
                     let safe=to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'));
                     if safe&&!to.contains("//"){
@@ -1987,6 +1987,10 @@ fn document(
                         view!{<ul class="grid gap-3">{items}</ul>}.into_any()
                     }
                 },
+                backbone_core::screens::Block::Value{label,value}=>view!{
+                    <div class="grid gap-1"><span class="font-semibold">{t(label)}</span>
+                        <code class="rounded-box bg-base-200 p-2 break-all select-all">{value.clone()}</code></div>
+                }.into_any(),
                 backbone_core::screens::Block::Form{action,back,fields,submit}=>{
                     use backbone_core::screens::FieldKind;
                     let post=format!("/app/{plugin_id}/do/{action}");
@@ -1998,6 +2002,10 @@ fn document(
                             FieldKind::Text(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="text" name=name value=value.clone() maxlength="120"/>{help}</label>
+                            }.into_any(),
+                            FieldKind::Paste(value)=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <textarea class="textarea textarea-bordered w-full font-mono" rows="8" name=name>{value.clone()}</textarea>{help}</label>
                             }.into_any(),
                             FieldKind::Date(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
@@ -2451,9 +2459,8 @@ async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &s
     }
 }
 
-/// A page name inside a plugin that is safe to put in a redirect: letters, digits, `-`, `_`
-/// and single `/`.
-fn safe_back(value: &str) -> bool {
+/// A page of a plugin, as a redirect target: letters, digits, `-`, `_` and `/` only, no `//`.
+fn is_safe_page(value: &str) -> bool {
     !value.is_empty()
         && !value.contains("//")
         && value
@@ -2489,7 +2496,7 @@ pub(super) async fn plugin_do(
         .iter()
         .find(|(key, _)| key == "back")
         .map(|(_, value)| value.clone())
-        .filter(|value| safe_back(value))
+        .filter(|value| is_safe_page(value))
         .unwrap_or_default();
     fields.retain(|(key, _)| key != "back");
     let ctx = Ctx {
@@ -2521,23 +2528,23 @@ pub(super) async fn plugin_do(
             serde_json::json!({ "column": column }).to_string(),
         )
             .into_response(),
-        Ok((key, column)) => {
-            // An action may answer `to:<page>` to send the browser to another page of the
-            // plugin, such as one that explains why the form was not accepted. The page name
-            // is held to the same characters as `back`.
-            let to = column
-                .strip_prefix("to:")
-                .filter(|page| safe_back(page))
-                .unwrap_or(&back);
-            (
-                StatusCode::SEE_OTHER,
-                [
-                    (header::LOCATION, format!("/app/{key}/{to}")),
-                    (header::CACHE_CONTROL, "no-store".to_owned()),
-                ],
-            )
-                .into_response()
-        }
+        Ok((key, column)) => (
+            StatusCode::SEE_OTHER,
+            [
+                (
+                    header::LOCATION,
+                    // A plugin can send the person to a page of its own after a post, with
+                    // `to:<page>`; the page is held to the same few characters as `back`.
+                    match column.strip_prefix("to:").filter(|page| is_safe_page(page)) {
+                        Some(page) => format!("/app/{key}/{page}"),
+                        None if back.is_empty() => format!("/app/{key}"),
+                        None => format!("/app/{key}/{back}"),
+                    },
+                ),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+        )
+            .into_response(),
         Err(error) => {
             let status = match error {
                 ActionError::NotFound => StatusCode::NOT_FOUND,
@@ -2705,7 +2712,14 @@ pub(super) async fn plugin_upload(
         Ok(()) => (
             StatusCode::SEE_OTHER,
             [
-                (header::LOCATION, format!("/app/{key}/{back}")),
+                (
+                    header::LOCATION,
+                    if back.is_empty() {
+                        format!("/app/{key}")
+                    } else {
+                        format!("/app/{key}/{back}")
+                    },
+                ),
                 (header::CACHE_CONTROL, "no-store".to_owned()),
             ],
         )
@@ -7649,7 +7663,7 @@ fn downloads_name_a_csv_as_csv_and_redirect_targets_stay_inside_the_plugin() {
             .starts_with("attachment; filename=\"attachment.pdf\"")
     );
     for ok in ["run/abc", "items/problem/char/8", "a-b_c"] {
-        assert!(safe_back(ok), "{ok}");
+        assert!(is_safe_page(ok), "{ok}");
     }
     for bad in [
         "",
@@ -7661,7 +7675,7 @@ fn downloads_name_a_csv_as_csv_and_redirect_targets_stay_inside_the_plugin() {
         "a b",
         "a?b",
     ] {
-        assert!(!safe_back(bad), "{bad}");
+        assert!(!is_safe_page(bad), "{bad}");
     }
 }
 

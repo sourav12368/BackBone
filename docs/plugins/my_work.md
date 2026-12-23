@@ -70,6 +70,11 @@ Scheduled authority (decision 0037): runs as the person who gave the go-ahead, o
 - Titles and names are read live for the tasks and people the caller may already see, never stored in the projection. A task whose title the caller cannot read shows an empty title rather than disappearing. Each group shows at most one page of 100 candidates; paging controls are not built yet.
 - Tested end to end through the real events, worker handler and screens: a task overdue by one day shows first for its assignee and to the manager, stays out of a peer's views, and goes when moved to done.
 
+## Lead follow-ups (M4, #158)
+
+- `/app/my_work` ends with a "Lead follow-ups" table: open leads the caller owns whose follow-up is overdue or due in the next seven days, overdue first. It is read live through `leads::followups::due`, so a new lead (a Meta test lead included) is there as soon as it is filed, far inside the one-minute promise, and a lead that is handed to someone else (`leads.lead_reassign`) leaves the old owner's list and joins the new owner's on the next view.
+- Why live and not a projection: the list is small, scoped to one person, and a projection would add a second copy that could lag. The section is left out for someone who cannot see Leads or when Leads is switched off.
+- Tested end to end: a signed Meta lead is filed, shows for its owner only, and follows a reassignment.
 ### Duties screens and the go-ahead (#142)
 
 `/app/my_work/duties` lists the duties inside the caller's `my_work.duties` scope, with the day the current go-ahead was given (or "Not creating tasks"), a way to change each, and "Stop creating tasks" where a go-ahead stands. `/app/my_work/duties/new` and `/duties/<id>` show the form: title, how often (and the weekday or month day that cadence uses), first and last day, the project for its tasks (only projects the person works on) and a checkbox "Create its tasks automatically" that says plainly that tasks are created as that person, while signed out, and that changing the duty stops it until ticked again.

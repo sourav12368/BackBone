@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT last_assigned_to FROM leads_pipeline WHERE id=$1 AND company_id=$2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_assigned_to",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leads_pipeline",
+            "name": "last_assigned_to"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "25847504c657590d051609b09f82361f93cc980035e84e5acfc438317cefbf21"
+}

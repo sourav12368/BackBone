@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_source SET name=$1, updated_at=now() WHERE id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9fc6928b4a3d7640803eb95fdc722fd63951b0020d62d8586762cada52df2f8e"
+}

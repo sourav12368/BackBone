@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_lead SET email=$1, phone=$2, email_norm=$3, phone_norm=$4, updated_at=now()\n             WHERE id=$5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc53d286a9df0d2867d44942fbf30f42fd9dd429911c5982409c80cc046dee8d"
+}

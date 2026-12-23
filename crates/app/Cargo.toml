@@ -19,3 +19,18 @@ backbone-plugin-people.workspace = true
 backbone-plugin-payroll.workspace = true
 backbone-plugin-finance.workspace = true
 uuid.workspace = true
+serde_json.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true

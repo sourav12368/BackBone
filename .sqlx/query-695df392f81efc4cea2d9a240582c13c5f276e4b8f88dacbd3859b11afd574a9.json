@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_lead SET next_follow_up_on=$1::text::date, updated_at=now()\n             WHERE id=$2 AND status='open'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "695df392f81efc4cea2d9a240582c13c5f276e4b8f88dacbd3859b11afd574a9"
+}

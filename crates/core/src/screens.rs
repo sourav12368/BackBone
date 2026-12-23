@@ -52,6 +52,9 @@ pub enum Block {
         column_field: &'static str,
         columns: Vec<BoardColumn>,
     },
+    /// A label and a value that came from data, shown set apart so it can be copied, such as a
+    /// secret that is shown once.
+    Value { label: &'static str, value: String },
     /// A form that posts its fields to the plugin action `action`
     /// (`POST /app/{id}/do/{action}`); after success the browser returns to `back`.
     Form {
@@ -105,6 +108,9 @@ pub enum FieldKind {
     Area(String),
     /// A value to type but never to show back: a masked box that always starts empty.
     Secret,
+    /// A large pasted block such as a CSV file: no length limit in the browser, shown in a
+    /// fixed-width font. The server's own body limit still applies.
+    Paste(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
