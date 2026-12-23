@@ -114,7 +114,8 @@ pub fn register_screens() {
 pub fn register_calls() -> std::io::Result<()> {
     backbone_plugin_projects::calls::register()
         .map_err(|_| std::io::Error::other("calls.register"))?;
-    backbone_plugin_finance::calls::register().map_err(|_| std::io::Error::other("calls.register"))?;
+    backbone_plugin_finance::calls::register()
+        .map_err(|_| std::io::Error::other("calls.register"))?;
     backbone_plugin_leads::calls::register().map_err(|_| std::io::Error::other("calls.register"))
 }
 
