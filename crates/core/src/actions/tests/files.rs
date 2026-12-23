@@ -535,6 +535,75 @@ async fn old_reservations_expire_and_recent_or_staged_ones_do_not(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn the_sweep_removes_only_object_files_no_row_needs(pool: PgPool) {
+    seed(&pool).await;
+    let d = dirs();
+    let root = d._objects_tmp.path().to_path_buf();
+    let put = |age_secs: u64| {
+        let key = ObjectKey::generate();
+        let path = root.join(key.as_str());
+        let file = std::fs::File::create_new(&path).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs))
+            .unwrap();
+        key
+    };
+    let row = |key: &ObjectKey, state: &str| {
+        let key = key.as_str().to_owned();
+        let pool = pool.clone();
+        let state = state.to_owned();
+        async move {
+            sqlx::query(
+                "INSERT INTO file_object (id, created_by, company_id, size_bytes, detected_type, state, storage_key, ready_at)
+                 VALUES (gen_random_uuid(), $1, $2, 10, 'png', $3, $4, CASE WHEN $3 = 'ready' THEN now() END)",
+            )
+            .bind(BOSS)
+            .bind(CO1)
+            .bind(state)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let ready = put(7200);
+    let quarantined = put(7200);
+    let failed = put(7200);
+    let missing = put(7200);
+    let recent_orphan = put(5);
+    row(&ready, "ready").await;
+    row(&quarantined, "quarantined").await;
+    row(&failed, "failed").await;
+    // A stray file that is not a key is left alone.
+    std::fs::write(root.join("notes.txt"), b"x").unwrap();
+
+    assert_eq!(
+        files::sweep_orphan_objects(&pool, &d.objects, 5)
+            .await
+            .err(),
+        Some(ActionError::Invalid)
+    );
+    assert_eq!(
+        files::sweep_orphan_objects(&pool, &d.objects, 3600)
+            .await
+            .unwrap(),
+        2
+    );
+    let there = |key: &ObjectKey| root.join(key.as_str()).exists();
+    assert!(there(&ready) && there(&quarantined) && there(&recent_orphan));
+    assert!(!there(&failed) && !there(&missing));
+    assert!(root.join("notes.txt").exists());
+    // Repeating it finds nothing more.
+    assert_eq!(
+        files::sweep_orphan_objects(&pool, &d.objects, 3600)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn failing_a_quarantined_file_releases_its_quota_and_keeps_its_key(pool: PgPool) {
     seed(&pool).await;
     set_quota(&pool, 100).await;

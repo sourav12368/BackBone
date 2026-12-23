@@ -62,9 +62,16 @@ fn table(
     let rows = tasks
         .iter()
         .map(|task| {
-            let mut row = vec![Cell::Text(
-                titles.get(&task.id).cloned().unwrap_or_default(),
-            )];
+            let title = titles.get(&task.id).cloned().unwrap_or_default();
+            let mut row = vec![if title.is_empty() {
+                Cell::Text(title)
+            } else {
+                Cell::LinkTo {
+                    text: title,
+                    plugin: "projects",
+                    to: format!("task/{}", task.id),
+                }
+            }];
             if let Some(names) = names {
                 row.push(Cell::Text(
                     names.get(&task.assignee).cloned().unwrap_or_default(),
@@ -115,10 +122,10 @@ async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
                 .into_iter()
                 .map(|r| {
                     vec![
-                        // A page of another plugin: the leading slash names it.
-                        Cell::Link {
+                        Cell::LinkTo {
                             text: r.name,
-                            to: format!("/leads/lead/{}", r.lead),
+                            plugin: "leads",
+                            to: format!("lead/{}", r.lead),
                         },
                         Cell::Text(r.due_on),
                     ]

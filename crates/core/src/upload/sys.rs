@@ -137,6 +137,10 @@ impl VerifiedDir {
         })
     }
 
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
     pub fn dir_fd(&self) -> &OwnedFd {
         &self.fd
     }
