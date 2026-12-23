@@ -11,6 +11,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY .sqlx .sqlx
 COPY migrations migrations
 COPY crates crates
+COPY brand/default brand/default
 RUN cargo build --locked --release -p backbone
 
 FROM debian:bookworm-slim
