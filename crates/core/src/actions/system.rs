@@ -7,11 +7,12 @@
 use super::*;
 
 /// The only actions that may declare [`AuthorityKind::System`].
-pub const SYSTEM_ACTIONS: [&str; 7] = [
+pub const SYSTEM_ACTIONS: [&str; 8] = [
     "whatsapp.outbound_claim",
     "whatsapp.outbound_finish",
     "reports.digest_build_due",
     "reports.digest_mark",
+    "reports.digest_email_queue",
     "reports.digest_whatsapp_send",
     "finance.recurring_run_due",
     "finance.overdue_mark_due",

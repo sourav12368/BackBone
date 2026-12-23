@@ -24,7 +24,7 @@ Details:
 - A message whose recipient is inactive, erased or has no address is failed without sending. With mail disabled (`SMTP_RELAY` and `SMTP_FROM` unset) messages stay queued.
 - Sent messages are removed after 30 days and failed ones after 90, one audited row at a time by a system action, the same pattern as reset clean-up. These periods are fixed in code, not owner-set retention rules.
 - The system actions reuse the password-reset system authority; no new authority kind was added.
-- The email digest sender in the reports plugin is not migrated. It can move to this queue later with a new template.
+- The email digest sender in the reports plugin moved to this queue (see 0046 point 9). It uses a second template, `Rendered { subject, body }`: text the plugin already wrote, validated strictly (subject one line, body CRLF or LF only, no other control characters, 150 and 850 bytes so the sealed payload stays within the field seal's 1024 bytes). The worker sends it as written and needs no site address for it. A system action (which has no person, so no company) queues with `queue_system`, which names the company from its own rows and refuses any actor but the system; `status` lets the queuing plugin read a message's state. Migration `0029_outbox_rendered.sql` only widens the template check.
 - Until a person has an email address and the worker has a relay, approvers still decide from the pending list.
 
 Options B (a one-time result flash) and C (do nothing) were not chosen. Showing a link on screen once is still not offered; the link is only ever emailed.

@@ -1,5 +1,6 @@
 //! Digest actions. Every write goes through `backbone_core::actions::run`.
 use crate::queries::{KINDS, count_events};
+use backbone_core::actions::outbox::{self, Template};
 use backbone_core::actions::{
     Access, Action, ActionError, ActionEvent, AuthorityKind, Event, Scope, Tx, Validate,
 };
@@ -440,9 +441,10 @@ impl Validate for MarkInput {
     }
 }
 
-/// Record how delivering a queued digest went. Only a `queued` digest changes, so a second
-/// worker that raced this one gets `NotFound` and changes nothing. A failed digest is not
-/// retried.
+/// Record how delivering a digest went. Only a `queued` digest (WhatsApp, or an email one the
+/// queue refused) or a `handed_over` one (the shared outgoing queue has settled the message)
+/// changes, so a second worker that raced this one gets `NotFound` and changes nothing. A
+/// failed digest is not retried.
 pub struct DigestMark;
 
 impl Action for DigestMark {
@@ -467,7 +469,7 @@ impl Action for DigestMark {
             "UPDATE reports_digest
              SET status=CASE WHEN $2 THEN 'sent' ELSE 'failed' END,
                  sent_at=CASE WHEN $2 THEN now() END, updated_at=now()
-             WHERE id=$1 AND status='queued'",
+             WHERE id=$1 AND status IN ('queued','handed_over')",
             input.digest,
             sent
         )
@@ -608,6 +610,98 @@ impl Action for DigestWhatsappSend {
     }
 
     fn audit_subject(_: &Access, input: &WhatsappInput) -> Option<Uuid> {
+        Some(input.digest)
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EmailQueueInput {
+    pub digest: Uuid,
+    /// The rendered subject: one line.
+    pub subject: String,
+    /// The rendered plain-text body.
+    pub body: String,
+}
+
+impl Validate for EmailQueueInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        if self.digest.is_nil() {
+            return Err(ActionError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// The queued email digest and, from its schedule row, the company and person it is for.
+async fn queued_email(digest: Uuid, tx: &mut Tx<'_>) -> Result<(Uuid, Uuid), ActionError> {
+    let row = sqlx::query!(
+        "SELECT s.company_id, s.person_id
+         FROM reports_digest d JOIN reports_digest_schedule s ON s.id = d.schedule_id
+         WHERE d.id=$1 AND s.channel='email' AND d.status='queued'
+         FOR UPDATE OF d",
+        digest
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    Ok((row.company_id, row.person_id))
+}
+
+/// Hand one queued email digest to the shared outgoing queue (decision 0045): the rendered
+/// subject and body go in as a `rendered` message to the schedule's person, and the digest
+/// becomes `handed_over` and remembers the message, all in one transaction. A recipient who
+/// is no longer active or has no address refuses (`Invalid`) and the digest stays `queued`;
+/// the worker then marks it failed. A digest that is no longer `queued` is `NotFound`, so a
+/// repeat pass queues nothing. No person can run it, and nothing here talks to the network.
+pub struct DigestEmailQueue;
+
+impl Action for DigestEmailQueue {
+    const NAME: &'static str = "reports.digest_email_queue";
+    const CAPABILITY: &'static str = "reports.view";
+    const AUTHORITY: AuthorityKind = AuthorityKind::System;
+    const CHANGES_ACCESS: bool = false;
+    type Input = EmailQueueInput;
+    type Output = Uuid;
+
+    async fn authorize(
+        _: &Access,
+        input: &EmailQueueInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        queued_email(input.digest, tx).await?;
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        access: &Access,
+        input: EmailQueueInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(Uuid, Vec<Event>), ActionError> {
+        let (company, person) = queued_email(input.digest, tx).await?;
+        let message = outbox::queue_system(
+            access,
+            tx,
+            company,
+            person,
+            &Template::Rendered {
+                subject: input.subject,
+                body: input.body,
+            },
+        )
+        .await?;
+        sqlx::query!(
+            "UPDATE reports_digest SET status='handed_over', outbox_message_id=$2, updated_at=now()
+             WHERE id=$1",
+            input.digest,
+            message
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok((message, Vec::new()))
+    }
+
+    fn audit_subject(_: &Access, input: &EmailQueueInput) -> Option<Uuid> {
         Some(input.digest)
     }
 }

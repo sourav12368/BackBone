@@ -468,7 +468,8 @@ END
 $$;
 
 -- Reports digests: the schedule is edited in place and a digest is built once per period, then
--- only its status changes, and only through reports.digest_mark and the WhatsApp digest send.
+-- only its status changes, and only through reports.digest_mark, reports.digest_email_queue and
+-- the WhatsApp digest send.
 -- The app never deletes either, so DELETE is not granted.
 DO $$
 BEGIN
@@ -480,9 +481,9 @@ BEGIN
     END IF;
     IF to_regclass('public.reports_digest') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON reports_digest FROM app';
-        EXECUTE 'GRANT SELECT (id, created_by, schedule_id, period_start, period_end, counts, body, status, sent_at, created_at, updated_at) ON reports_digest TO app';
+        EXECUTE 'GRANT SELECT (id, created_by, schedule_id, period_start, period_end, counts, body, status, sent_at, outbox_message_id, created_at, updated_at) ON reports_digest TO app';
         EXECUTE 'GRANT INSERT (id, created_by, schedule_id, period_start, period_end, counts, body, status) ON reports_digest TO app';
-        EXECUTE 'GRANT UPDATE (status, sent_at, updated_at) ON reports_digest TO app';
+        EXECUTE 'GRANT UPDATE (status, sent_at, outbox_message_id, updated_at) ON reports_digest TO app';
     END IF;
 END
 $$;
