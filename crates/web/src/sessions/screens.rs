@@ -1864,6 +1864,10 @@ fn document(
                         let days_str = rule.retention_days.to_string();
                         let days_text = t_with("gdpr-retention-days-value", &[("days", &days_str)]);
                         let updated_text = date(&rule.updated_at).to_owned();
+                        let suggested = rule.data_type.suggested_days().map(|days| {
+                            let days = days.to_string();
+                            t_with("gdpr-retention-suggested", &[("days", &days)])
+                        });
                         view! {
                             <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
                                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1875,6 +1879,9 @@ fn document(
                                         <dt class="font-semibold">{t("gdpr-retention-days-label")}</dt>
                                         <dd>{days_text}</dd>
                                     </div>
+                                    {suggested.map(|text| view! {
+                                        <p class="text-sm text-base-content/70">{text}</p>
+                                    })}
                                     <div class="flex flex-wrap gap-x-2">
                                         <dt class="font-semibold">{t("gdpr-retention-updated-label")}</dt>
                                         <dd>{updated_text}</dd>
