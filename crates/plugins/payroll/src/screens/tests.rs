@@ -641,7 +641,10 @@ async fn the_run_page_offers_only_the_next_steps_for_its_state_and_the_callers_r
     crate::testing::grant(&pool, OWNER, "payroll.approve", "all").await;
     let page = show(&pool, &OWNER_HASH, &path).await.unwrap();
     assert_eq!(button_actions(&page), ["run_reopen"]);
-    assert!(page.blocks.contains(&Block::Text("payroll-step-review-own")));
+    assert!(
+        page.blocks
+            .contains(&Block::Text("payroll-step-review-own"))
+    );
     crate::testing::revoke(&pool, OWNER, "payroll.approve").await;
     post(&pool, &MATE_HASH, "run_approve", &[("run", &run_field(id))])
         .await
