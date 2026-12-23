@@ -23,6 +23,12 @@ GRANT UPDATE (name, updated_at) ON role TO app;
 GRANT INSERT (id, created_by, role_id, capability, scope), DELETE ON role_grant TO app;
 GRANT INSERT (id, created_by, person_id, role_id) ON person_role TO app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON password_reset TO app;
+-- Sign-in lockout counters (decision 0047): counters and a lock time per known person.
+REVOKE ALL ON sign_in_lock FROM app;
+GRANT SELECT (id, created_at, created_by, person_id, failures, window_started_at, locked_until, updated_at) ON sign_in_lock TO app;
+GRANT INSERT (id, created_by, person_id, failures) ON sign_in_lock TO app;
+GRANT UPDATE (failures, window_started_at, locked_until, updated_at) ON sign_in_lock TO app;
+GRANT DELETE ON sign_in_lock TO app;
 GRANT UPDATE (password_hash, updated_at) ON credential TO app;
 GRANT DELETE ON session TO app;
 GRANT INSERT, UPDATE (updated_at) ON session TO app;

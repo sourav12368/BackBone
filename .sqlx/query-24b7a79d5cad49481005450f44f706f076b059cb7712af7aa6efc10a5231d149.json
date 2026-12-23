@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sign_in_lock (id, created_by, person_id, failures)\n         VALUES ($1, $2, $2, 1)\n         ON CONFLICT (person_id) DO UPDATE SET\n            failures = CASE WHEN sign_in_lock.window_started_at < clock_timestamp() - make_interval(mins => $4)\n                            THEN 1 ELSE sign_in_lock.failures + 1 END,\n            window_started_at = CASE WHEN sign_in_lock.window_started_at < clock_timestamp() - make_interval(mins => $4)\n                                     THEN clock_timestamp() ELSE sign_in_lock.window_started_at END,\n            locked_until = CASE WHEN (CASE WHEN sign_in_lock.window_started_at < clock_timestamp() - make_interval(mins => $4)\n                                           THEN 1 ELSE sign_in_lock.failures + 1 END) >= $3\n                                THEN clock_timestamp() + make_interval(mins => $4)\n                                ELSE sign_in_lock.locked_until END,\n            updated_at = clock_timestamp()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "24b7a79d5cad49481005450f44f706f076b059cb7712af7aa6efc10a5231d149"
+}

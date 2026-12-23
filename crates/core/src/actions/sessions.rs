@@ -25,6 +25,59 @@ pub fn digest(token: &str) -> Result<[u8; 32], ActionError> {
     Ok(Sha256::digest(bytes.as_slice()).into())
 }
 
+/// Failures in one window that lock an account, the window, and how long the lock lasts
+/// (decision 0047). The in-memory limiter of decision 0017 still slows guessing within a
+/// minute; this part survives a restart.
+const LOCK_AFTER_FAILURES: i32 = 10;
+const LOCK_WINDOW_MINUTES: i32 = 15;
+
+async fn locked(pool: &PgPool, person: Uuid) -> Result<bool, ActionError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT COALESCE(locked_until > clock_timestamp(), false) AS "locked!"
+           FROM sign_in_lock WHERE person_id=$1"#,
+        person
+    )
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false))
+}
+
+/// Count one failed sign-in for a known person; the tenth in a window locks the account.
+async fn record_failure(pool: &PgPool, person: Uuid) -> Result<(), ActionError> {
+    sqlx::query!(
+        "INSERT INTO sign_in_lock (id, created_by, person_id, failures)
+         VALUES ($1, $2, $2, 1)
+         ON CONFLICT (person_id) DO UPDATE SET
+            failures = CASE WHEN sign_in_lock.window_started_at < clock_timestamp() - make_interval(mins => $4)
+                            THEN 1 ELSE sign_in_lock.failures + 1 END,
+            window_started_at = CASE WHEN sign_in_lock.window_started_at < clock_timestamp() - make_interval(mins => $4)
+                                     THEN clock_timestamp() ELSE sign_in_lock.window_started_at END,
+            locked_until = CASE WHEN (CASE WHEN sign_in_lock.window_started_at < clock_timestamp() - make_interval(mins => $4)
+                                           THEN 1 ELSE sign_in_lock.failures + 1 END) >= $3
+                                THEN clock_timestamp() + make_interval(mins => $4)
+                                ELSE sign_in_lock.locked_until END,
+            updated_at = clock_timestamp()",
+        Uuid::now_v7(),
+        person,
+        LOCK_AFTER_FAILURES,
+        LOCK_WINDOW_MINUTES
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn clear_failures(pool: &PgPool, person: Uuid) -> Result<(), ActionError> {
+    sqlx::query!(
+        "UPDATE sign_in_lock SET failures=0, locked_until=NULL, window_started_at=clock_timestamp(), updated_at=clock_timestamp()
+         WHERE person_id=$1 AND (failures<>0 OR locked_until IS NOT NULL)",
+        person
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn sign_in(
     pool: &PgPool,
     key: &[u8; 32],
@@ -44,7 +97,9 @@ pub async fn sign_in(
     )
     .fetch_optional(pool)
     .await?;
-    let (actor, hash, seed) = tokio::task::spawn_blocking(move || {
+    // The password is always checked (an unknown address does the same work), so a locked
+    // account, a wrong password and an unknown address take about as long and answer the same.
+    let (actor, hash, seed, password_ok) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let Some(row) = row else {
             let _ = Argon2::default()
@@ -53,14 +108,27 @@ pub async fn sign_in(
         };
         let hash = Zeroizing::new(row.password_hash);
         let parsed = PasswordHash::new(&hash).map_err(|_| ActionError::Denied)?;
-        Argon2::default()
+        let ok = Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
-            .map_err(|_| ActionError::Denied)?;
-        Ok((row.id, hash, row.seed_enc))
+            .is_ok();
+        Ok((row.id, hash, row.seed_enc, ok))
     })
     .await
     .map_err(|_| ActionError::Storage)??;
-    let step = verify_step(key, actor, &seed, &code)?;
+    if locked(pool, actor).await? {
+        return Err(ActionError::Denied);
+    }
+    if !password_ok {
+        record_failure(pool, actor).await?;
+        return Err(ActionError::Denied);
+    }
+    let step = match verify_step(key, actor, &seed, &code) {
+        Ok(step) => step,
+        Err(error) => {
+            record_failure(pool, actor).await?;
+            return Err(error);
+        }
+    };
     let mut bytes = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(bytes.as_mut());
     let token = Zeroizing::new(hex::encode(bytes.as_slice()));
@@ -71,6 +139,7 @@ pub async fn sign_in(
         digest: digest(&token)?,
     };
     dispatch::<SignIn>(pool, Authority::Credentials(actor), input).await?;
+    clear_failures(pool, actor).await?;
     Ok(token)
 }
 
