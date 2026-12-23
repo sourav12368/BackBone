@@ -293,8 +293,14 @@ name = "backbone-plugin-finance"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "krilla",
+ "lettre",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
+ "typst-assets",
+ "uuid",
 ]
 
 [[package]]
@@ -329,8 +335,13 @@ name = "backbone-plugin-payroll"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "krilla",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
+ "typst-assets",
+ "uuid",
 ]
 
 [[package]]
@@ -338,8 +349,14 @@ name = "backbone-plugin-people"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
+ "getrandom 0.4.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

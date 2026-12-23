@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id, a.work_date::text AS \"work_date!\",\n                  to_char(a.checked_in_at AT TIME ZONE c.timezone, 'HH24:MI') AS \"checked_in!\",\n                  to_char(a.checked_out_at AT TIME ZONE c.timezone, 'HH24:MI') AS checked_out\n           FROM people_attendance a\n           JOIN person me ON me.id = $1 AND me.company_id = a.company_id\n           JOIN company c ON c.id = a.company_id\n           WHERE a.person_id = $2\n           ORDER BY a.checked_in_at DESC, a.id\n           LIMIT $3 OFFSET $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_attendance",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "work_date!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "checked_in!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "checked_out",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "11c1fcef6d9634e15974e139b7236cac512284931495102085e639a40164939b"
+}

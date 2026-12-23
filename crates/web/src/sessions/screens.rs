@@ -2003,10 +2003,6 @@ fn document(
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="text" name=name value=value.clone() maxlength="120"/>{help}</label>
                             }.into_any(),
-                            FieldKind::Secret=>view!{
-                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
-                                    <input class="input input-bordered w-full" type="password" name=name value="" autocomplete="new-password" maxlength="400"/>{help}</label>
-                            }.into_any(),
                             FieldKind::Paste(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <textarea class="textarea textarea-bordered w-full font-mono" rows="8" name=name>{value.clone()}</textarea>{help}</label>
@@ -2014,6 +2010,10 @@ fn document(
                             FieldKind::Date(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="date" name=name value=value.clone()/>{help}</label>
+                            }.into_any(),
+                            FieldKind::Secret=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <input class="input input-bordered w-full" type="password" name=name value="" maxlength="120" autocomplete="off"/>{help}</label>
                             }.into_any(),
                             FieldKind::Check(checked)=>view!{
                                 <label class="flex items-start gap-2"><input class="checkbox mt-1" type="checkbox" name=name value="on" checked=*checked/>
@@ -2459,10 +2459,6 @@ async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &s
     }
 }
 
-/// `POST /app/{id}/do/{action}`: a form posted by a plugin screen, such as a board move.
-/// Same-origin and session are checked here, the plugin switch by `plugins::route`, and the
-/// plugin's own action decides everything else. A script asks for JSON and gets the new
-/// column; a plain form gets a redirect back to the page it came from.
 /// A page of a plugin, as a redirect target: letters, digits, `-`, `_` and `/` only, no `//`.
 fn is_safe_page(value: &str) -> bool {
     !value.is_empty()
@@ -2472,6 +2468,10 @@ fn is_safe_page(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_'))
 }
 
+/// `POST /app/{id}/do/{action}`: a form posted by a plugin screen, such as a board move.
+/// Same-origin and session are checked here, the plugin switch by `plugins::route`, and the
+/// plugin's own action decides everything else. A script asks for JSON and gets the new
+/// column; a plain form gets a redirect back to the page it came from.
 pub(super) async fn plugin_do(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
@@ -2742,6 +2742,7 @@ pub(super) async fn plugin_upload(
 fn attachment_disposition(name: &str, content_type: &str) -> String {
     let extension = match content_type {
         "application/pdf" => "pdf",
+        "text/csv" => "csv",
         "image/png" => "png",
         _ => "jpg",
     };
@@ -6646,16 +6647,16 @@ async fn every_screen_renders_with_every_label_present() {
                                 },
                             },
                             backbone_core::screens::FormField {
+                                name: "bank",
+                                label: "my-work-duty-title",
+                                help: None,
+                                kind: backbone_core::screens::FieldKind::Secret,
+                            },
+                            backbone_core::screens::FormField {
                                 name: "go_ahead",
                                 label: "my-work-duty-go-ahead",
                                 help: Some("my-work-duty-go-ahead-help"),
                                 kind: backbone_core::screens::FieldKind::Check(true),
-                            },
-                            backbone_core::screens::FormField {
-                                name: "secret",
-                                label: "my-work-duty-title",
-                                help: None,
-                                kind: backbone_core::screens::FieldKind::Secret,
                             },
                         ],
                     },
@@ -7649,4 +7650,59 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
     }
     assert!(!populated_retention.contains("action=\"/admin/gdpr"));
     assert_eq!(populated_retention.matches("<h1").count(), 1);
+}
+
+#[test]
+fn downloads_name_a_csv_as_csv_and_redirect_targets_stay_inside_the_plugin() {
+    assert!(
+        attachment_disposition("payroll-2027-01.csv", "text/csv")
+            .starts_with("attachment; filename=\"attachment.csv\"")
+    );
+    assert!(
+        attachment_disposition("a.pdf", "application/pdf")
+            .starts_with("attachment; filename=\"attachment.pdf\"")
+    );
+    for ok in ["run/abc", "items/problem/char/8", "a-b_c"] {
+        assert!(is_safe_page(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "//evil",
+        "a//b",
+        "https://evil",
+        "../x",
+        "a.b",
+        "a b",
+        "a?b",
+    ] {
+        assert!(!is_safe_page(bad), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_masked_field_renders_as_a_password_box_that_is_always_empty() {
+    use backbone_core::screens::{Block, FieldKind, FormField, Screen};
+    let html = body_of(Page::Signed(
+        vec![],
+        Box::new(Page::PluginScreen(
+            "payroll",
+            Screen {
+                title: "payroll-pay-title",
+                blocks: vec![Block::Form {
+                    action: "salary_set",
+                    back: "pay".to_owned(),
+                    submit: "payroll-salary-save",
+                    fields: vec![FormField {
+                        name: "bank_account",
+                        label: "payroll-salary-account",
+                        help: None,
+                        kind: FieldKind::Secret,
+                    }],
+                }],
+            },
+        )),
+    ))
+    .await;
+    assert!(html.contains(r#"type="password""#) && html.contains(r#"autocomplete="off""#));
+    assert!(html.contains(r#"name="bank_account""#));
 }

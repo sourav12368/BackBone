@@ -106,12 +106,11 @@ pub enum FieldKind {
     },
     /// Longer text with line breaks.
     Area(String),
+    /// A value to type but never to show back: a masked box that always starts empty.
+    Secret,
     /// A large pasted block such as a CSV file: no length limit in the browser, shown in a
     /// fixed-width font. The server's own body limit still applies.
     Paste(String),
-    /// A secret such as a token: shown as dots, never filled in with a saved value, and not
-    /// offered to the browser's password saver. Left blank, the caller keeps what is stored.
-    Secret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

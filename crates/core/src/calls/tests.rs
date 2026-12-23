@@ -118,7 +118,7 @@ fn req(caller: &str, name: &str) -> Req {
 
 #[test]
 fn only_the_listed_calls_can_be_registered() {
-    assert_eq!(CALLS.len(), 4);
+    assert_eq!(CALLS.len(), 6);
     assert!(register("projects.destination_check", stub).is_ok());
     assert!(register("projects.task_create_scheduled", stub).is_ok());
     assert!(register("leads.lead_find_by_phone", stub).is_ok());
