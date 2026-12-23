@@ -239,6 +239,24 @@ verify_finance_grants() {
         "INSERT INTO finance_recurring (id, created_by, company_id, owner_id, customer_id, currency, frequency, next_run_on, anchor_day, created_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', '$customer_id', 'GBP', 'monthly', '2027-01-31', 31, now());"
     expect_app_denied "recurring line UPDATE" "UPDATE finance_recurring_line SET description = description;"
     expect_app_denied "recurring line TRUNCATE" "TRUNCATE finance_recurring_line;"
+    # Payment reminders: the email kind column, and the limit table the call counts.
+    local invoice_id email_id
+    invoice_id=$(run_app_sql "SELECT gen_random_uuid();")
+    email_id=$(run_app_sql "SELECT gen_random_uuid();")
+    run_app_sql "INSERT INTO finance_invoice (id, created_by, company_id, owner_id, customer_id, kind, currency, reverse_charge, net_minor, vat_minor, gross_minor)
+                 VALUES ('$invoice_id', '$person_id', '$company_id', '$person_id', '$customer_id', 'invoice', 'GBP', false, 0, 0, 0);" >/dev/null
+    run_app_sql "INSERT INTO finance_invoice_email (id, created_by, invoice_id, to_address, kind)
+                 VALUES ('$email_id', '$person_id', '$invoice_id', 'client@example.invalid', 'reminder');" >/dev/null
+    run_app_sql "INSERT INTO finance_reminder (id, created_by, invoice_id, key, email_id)
+                 VALUES (gen_random_uuid(), '$person_id', '$invoice_id', gen_random_uuid(), '$email_id');" >/dev/null
+    test "$(run_app_sql "SELECT count(*) FROM finance_reminder WHERE invoice_id = '$invoice_id';")" = "1"
+    run_app_sql "UPDATE finance_invoice_email SET status = 'failed', attempts = 1, error_code = 'x' WHERE id = '$email_id';" >/dev/null
+    expect_app_denied "email kind UPDATE" "UPDATE finance_invoice_email SET kind = 'invoice' WHERE id = '$email_id';"
+    expect_app_denied "reminder UPDATE" "UPDATE finance_reminder SET invoice_id = invoice_id;"
+    expect_app_denied "reminder DELETE" "DELETE FROM finance_reminder;"
+    expect_app_denied "reminder TRUNCATE" "TRUNCATE finance_reminder;"
+    expect_app_denied "reminder INSERT created_at" \
+        "INSERT INTO finance_reminder (id, created_by, invoice_id, key, email_id, created_at) VALUES (gen_random_uuid(), '$person_id', '$invoice_id', gen_random_uuid(), '$email_id', now());"
 }
 
 verify_projects_grants() {
