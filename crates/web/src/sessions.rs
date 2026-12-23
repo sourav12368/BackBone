@@ -40,6 +40,7 @@ struct Auth {
     confirmations: Mutex<Attempts>,
     exports: Mutex<Attempts>,
     erasures: Mutex<Attempts>,
+    uploads: Mutex<Attempts>,
 }
 
 struct Attempts {
@@ -204,6 +205,7 @@ pub(crate) fn build(
             confirmations: limit(),
             exports: limit(),
             erasures: limit(),
+            uploads: limit(),
         })))
 }
 
@@ -670,6 +672,20 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
 fn export_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), StatusCode> {
     if auth
         .exports
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &hex::encode(hash))
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
+/// Counts one upload against the session's allowance (eight a minute).
+fn upload_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), StatusCode> {
+    if auth
+        .uploads
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .allow(Instant::now(), peer.ip(), &hex::encode(hash))
