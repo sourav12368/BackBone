@@ -1951,11 +1951,12 @@ fn document(
             let cell=|cell:&backbone_core::screens::Cell|match cell{
                 backbone_core::screens::Cell::Label(key)=>t(key),
                 backbone_core::screens::Cell::Text(text)=>text.clone(),
-                backbone_core::screens::Cell::Link{text,..}=>text.clone(),
+                backbone_core::screens::Cell::Link{text,..}|backbone_core::screens::Cell::LinkTo{text,..}=>text.clone(),
             };
             let safe_path=|to:&str|to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'))&&!to.contains("//");
             let cell_view=|value:&backbone_core::screens::Cell|match value{
                 backbone_core::screens::Cell::Link{text,to} if safe_path(to)=>view!{<a class="link link-primary" href=format!("/app/{plugin_id}/{to}")>{text.clone()}</a>}.into_any(),
+                backbone_core::screens::Cell::LinkTo{text,plugin,to} if safe_path(to)&&safe_path(plugin)=>view!{<a class="link link-primary" href=format!("/app/{plugin}/{to}")>{text.clone()}</a>}.into_any(),
                 other=>view!{{cell(other)}}.into_any(),
             };
             let blocks=screen.blocks.iter().map(|block|match block{
@@ -2002,10 +2003,6 @@ fn document(
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="text" name=name value=value.clone() maxlength="120"/>{help}</label>
                             }.into_any(),
-                            FieldKind::Area(value)=>view!{
-                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
-                                    <textarea class="textarea textarea-bordered w-full font-mono" rows="8" name=name>{value.clone()}</textarea>{help}</label>
-                            }.into_any(),
                             FieldKind::Date(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="date" name=name value=value.clone()/>{help}</label>
@@ -2014,6 +2011,18 @@ fn document(
                                 <label class="flex items-start gap-2"><input class="checkbox mt-1" type="checkbox" name=name value="on" checked=*checked/>
                                     <span class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>{help}</span></label>
                             }.into_any(),
+                            FieldKind::Area(value)=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <textarea class="textarea textarea-bordered w-full" name=name rows="4" maxlength="2000">{value.clone()}</textarea>{help}</label>
+                            }.into_any(),
+                            FieldKind::Many{values,options}=>{
+                                let items=options.iter().map(|(option,shown)|view!{
+                                    <label class="flex items-center gap-2"><input class="checkbox" type="checkbox" name=name value=option.clone() checked=values.contains(option)/><span>{cell(shown)}</span></label>
+                                }).collect_view();
+                                view!{
+                                    <fieldset class="grid gap-1"><legend class="font-semibold">{t(field.label)}</legend>{items}{help}</fieldset>
+                                }.into_any()
+                            },
                             FieldKind::Choice{value,options}=>{
                                 let items=options.iter().map(|(option,shown)|view!{
                                     <option value=option.clone() selected=option==value>{cell(shown)}</option>
@@ -2160,7 +2169,7 @@ fn document(
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-                <title>{title}" · "{brand}</title>
+                <title>{format!("{title} · {brand}")}</title>
                 <link rel="stylesheet" href="/assets/app.css"/>
                 <link rel="stylesheet" href="/assets/theme.css"/>
             </head>
@@ -2177,10 +2186,35 @@ async fn render_document(
 ) -> Response {
     // Direct handlers bypass the executor setup in Leptos route registration.
     let _ = any_spawner::Executor::init_tokio();
-    leptos_axum::render_app_async(move || document(&kit, &overrides, theme, page.clone()))(
-        Request::new(Body::empty()),
-    )
-    .await
+    let rendered =
+        leptos_axum::render_app_async(move || document(&kit, &overrides, theme, page.clone()))(
+            Request::new(Body::empty()),
+        )
+        .await;
+    without_inline_scripts(rendered).await
+}
+
+/// The renderer puts small inline scripts at the end of a page for resources and hydration. These
+/// pages use neither, and the content security policy refuses inline scripts, so the browser
+/// would only log an error for each. The only scripts left are the ones loaded from this site.
+async fn without_inline_scripts(response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 8 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let html = String::from_utf8_lossy(&bytes);
+    let mut cleaned = String::with_capacity(html.len());
+    let mut rest: &str = &html;
+    while let Some(start) = rest.find("<script nonce=") {
+        let Some(end) = rest[start..].find("</script>") else {
+            break;
+        };
+        cleaned.push_str(&rest[..start]);
+        rest = &rest[start + end + "</script>".len()..];
+    }
+    cleaned.push_str(rest);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(cleaned))
 }
 
 async fn render_themed(
@@ -2438,7 +2472,7 @@ pub(super) async fn plugin_do(
         return plugin_do_refusal(auth, wants_json, StatusCode::UNAUTHORIZED).await;
     };
     let Ok(Form(mut fields)) = form else {
-        return plugin_do_refusal(auth, wants_json, StatusCode::BAD_REQUEST).await;
+        return plugin_refusal(auth, Some(&hash), wants_json, StatusCode::BAD_REQUEST).await;
     };
     // `back` only says which page of this plugin to return to; the plugin never sees it.
     let back = fields
@@ -2499,12 +2533,13 @@ pub(super) async fn plugin_do(
         )
             .into_response(),
         Err(error) => {
-            let status = if error == ActionError::NotFound {
-                StatusCode::NOT_FOUND
-            } else {
-                plugin_failure(error)
+            let status = match error {
+                ActionError::NotFound => StatusCode::NOT_FOUND,
+                // Something this form clashes with, such as a name already in use.
+                ActionError::Conflict => StatusCode::CONFLICT,
+                other => plugin_failure(other),
             };
-            plugin_do_refusal(auth, wants_json, status).await
+            plugin_refusal(auth, Some(&hash), wants_json, status).await
         }
     }
 }
@@ -2514,6 +2549,7 @@ pub(super) async fn plugin_do(
 /// staged bytes are discarded afterwards whatever happened.
 pub(super) async fn plugin_upload(
     State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
     multipart: Result<Multipart, MultipartRejection>,
@@ -2525,11 +2561,14 @@ pub(super) async fn plugin_upload(
     let Ok(hash) = session_hash(&headers) else {
         return plugin_do_refusal(auth, false, StatusCode::UNAUTHORIZED).await;
     };
+    if let Err(status) = super::upload_allowed(&auth, peer, &hash) {
+        return plugin_refusal(auth, Some(&hash), false, status).await;
+    }
     let Ok(mut multipart) = multipart else {
-        return plugin_do_refusal(auth, false, StatusCode::BAD_REQUEST).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::BAD_REQUEST).await;
     };
     let Ok(stores) = FileStores::current() else {
-        return plugin_do_refusal(auth, false, StatusCode::SERVICE_UNAVAILABLE).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::SERVICE_UNAVAILABLE).await;
     };
     let ctx = Ctx {
         pool: &auth.pool,
@@ -2541,7 +2580,7 @@ pub(super) async fn plugin_upload(
         .map(|(key, _)| key.as_str());
     let (Some(key), Some(hooks)) = (known, known.and_then(backbone_core::screens::lookup_files))
     else {
-        return plugin_do_refusal(auth, false, StatusCode::NOT_FOUND).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::NOT_FOUND).await;
     };
     if let Err(error) = plugins::route(&ctx, key).await {
         let status = if error == ActionError::NotFound {
@@ -2549,7 +2588,7 @@ pub(super) async fn plugin_upload(
         } else {
             plugin_failure(error)
         };
-        return plugin_do_refusal(auth, false, status).await;
+        return plugin_refusal(auth, Some(&hash), false, status).await;
     }
 
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -2599,10 +2638,12 @@ pub(super) async fn plugin_upload(
                     }
                 }
                 Ok(None) => break,
-                Err(_) => {
-                    failed = Some(backbone_core::upload::UploadError::Io(
-                        std::io::ErrorKind::UnexpectedEof,
-                    ));
+                Err(error) => {
+                    failed = Some(if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                        backbone_core::upload::UploadError::TooLarge
+                    } else {
+                        backbone_core::upload::UploadError::Io(std::io::ErrorKind::UnexpectedEof)
+                    });
                     break;
                 }
             }
@@ -2645,7 +2686,7 @@ pub(super) async fn plugin_upload(
         .unwrap_or_default();
     fields.retain(|(key, _)| key != "back");
     let Some(staged) = staged else {
-        return plugin_do_refusal(auth, false, status).await;
+        return plugin_refusal(auth, Some(&hash), false, status).await;
     };
     let pending = backbone_core::screens::PendingUpload {
         name,
@@ -2658,14 +2699,7 @@ pub(super) async fn plugin_upload(
         Ok(()) => (
             StatusCode::SEE_OTHER,
             [
-                (
-                    header::LOCATION,
-                    if back.is_empty() {
-                        format!("/app/{key}")
-                    } else {
-                        format!("/app/{key}/{back}")
-                    },
-                ),
+                (header::LOCATION, format!("/app/{key}/{back}")),
                 (header::CACHE_CONTROL, "no-store".to_owned()),
             ],
         )
@@ -2674,9 +2708,11 @@ pub(super) async fn plugin_upload(
             let status = match error {
                 ActionError::NotFound => StatusCode::NOT_FOUND,
                 ActionError::Conflict => StatusCode::CONFLICT,
+                // The plugin's way of saying the file did not pass its safety check.
+                ActionError::Held => StatusCode::UNPROCESSABLE_ENTITY,
                 other => plugin_failure(other),
             };
-            plugin_do_refusal(auth, false, status).await
+            plugin_refusal(auth, Some(&hash), false, status).await
         }
     }
 }
@@ -2720,7 +2756,7 @@ pub(super) async fn plugin_download(
         .map(|(key, _)| key.as_str());
     let (Some(key), Some(hooks)) = (known, known.and_then(backbone_core::screens::lookup_files))
     else {
-        return plugin_do_refusal(auth, false, StatusCode::NOT_FOUND).await;
+        return plugin_refusal(auth, Some(&hash), false, StatusCode::NOT_FOUND).await;
     };
     let opened = match plugins::route(&ctx, key).await {
         Ok(()) => (hooks.download)(&ctx, &item).await,
@@ -2762,12 +2798,23 @@ pub(super) async fn plugin_download(
             } else {
                 plugin_failure(error)
             };
-            plugin_do_refusal(auth, false, status).await
+            plugin_refusal(auth, Some(&hash), false, status).await
         }
     }
 }
 
 async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode) -> Response {
+    plugin_refusal(auth, None, wants_json, status).await
+}
+
+/// A refused plugin request. With the person's session the error page is the signed-in one,
+/// whose link goes back to the menu rather than to sign-in.
+async fn plugin_refusal(
+    auth: Arc<Auth>,
+    session: Option<&[u8; 32]>,
+    wants_json: bool,
+    status: StatusCode,
+) -> Response {
     if wants_json {
         return (status, [(header::CACHE_CONTROL, "no-store")]).into_response();
     }
@@ -2775,11 +2822,20 @@ async fn plugin_do_refusal(auth: Arc<Auth>, wants_json: bool, status: StatusCode
         StatusCode::NOT_FOUND => "page-missing",
         StatusCode::SERVICE_UNAVAILABLE => "settings-retry",
         StatusCode::UNAUTHORIZED => "session-expired",
-        StatusCode::BAD_REQUEST => "form-invalid",
-        StatusCode::CONFLICT => "form-conflict",
+        StatusCode::BAD_REQUEST => "request-invalid",
+        StatusCode::CONFLICT => "request-conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "upload-too-large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "upload-wrong-type",
+        StatusCode::UNPROCESSABLE_ENTITY => "upload-blocked",
+        StatusCode::TOO_MANY_REQUESTS => "upload-limited",
         _ => "access-denied",
     };
-    render(auth, Page::Error(key), status).await
+    match session {
+        Some(hash) if status != StatusCode::UNAUTHORIZED => {
+            signed_render(auth, hash, None, Page::Error(key), status).await
+        }
+        _ => render(auth, Page::Error(key), status).await,
+    }
 }
 
 async fn settings_response(
