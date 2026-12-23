@@ -381,12 +381,6 @@ pub fn act<'a>(
             "rule_edit" => {
                 let me = current_person(ctx).await?;
                 let input = edit_input(form, me)?;
-                // This form only knows task steps; saving over another kind would drop it.
-                if let Some(id) = input.id
-                    && !only_task_steps(&rule_draft(ctx, id).await?.0)
-                {
-                    return Err(ActionError::Invalid);
-                }
                 let id = run::<SaveRule>(ctx, input).await?;
                 Ok(id.to_string())
             }
@@ -411,6 +405,8 @@ pub fn act<'a>(
 /// Slots on the editor form. Empty slots are skipped; a half-filled one is refused.
 const CONDITION_SLOTS: usize = 3;
 const STEP_SLOTS: usize = 3;
+/// The `kind` value of a step that moves a lead's follow-up; empty means a task.
+const LEAD_STEP: &str = "lead_follow_up";
 
 fn trigger_label(kind: &str) -> &'static str {
     match kind {
@@ -472,23 +468,17 @@ fn slot(prefix: &str, n: usize, part: &str) -> &'static str {
     const S_PROJECT: [&str; 3] = ["s1_project", "s2_project", "s3_project"];
     const S_TITLE: [&str; 3] = ["s1_title", "s2_title", "s3_title"];
     const S_DAYS: [&str; 3] = ["s1_days", "s2_days", "s3_days"];
+    const S_KIND: [&str; 3] = ["s1_kind", "s2_kind", "s3_kind"];
     let names = match (prefix, part) {
         ("c", "field") => C_FIELD,
         ("c", "op") => C_OP,
         ("c", "value") => C_VALUE,
         ("s", "project") => S_PROJECT,
         ("s", "title") => S_TITLE,
+        ("s", "kind") => S_KIND,
         _ => S_DAYS,
     };
     names[n - 1]
-}
-
-/// The form builds task steps only.
-fn only_task_steps(draft: &Draft) -> bool {
-    draft
-        .steps
-        .iter()
-        .all(|s| matches!(s, Step::CreateTask { .. }))
 }
 
 async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> {
@@ -496,20 +486,6 @@ async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> 
         Some(id) => Some(rule_draft(ctx, id).await?),
         None => None,
     };
-    if let Some((draft, _)) = &existing
-        && !only_task_steps(draft)
-    {
-        return Ok(Screen {
-            title: "automation-build-title",
-            blocks: vec![
-                Block::Text("automation-edit-unsupported"),
-                Block::Link {
-                    label: "automation-title",
-                    to: String::new(),
-                },
-            ],
-        });
-    }
     let (draft, enabled) = match &existing {
         Some((d, e)) => (Some(d), *e),
         None => (None, false),
@@ -593,16 +569,41 @@ async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> 
     }
     for n in 1..=STEP_SLOTS {
         let step = draft.and_then(|d| d.steps.get(n - 1));
-        let (project, title, days) = match step {
+        let (kind, project, title, days) = match step {
             Some(Step::CreateTask {
                 project,
                 title,
                 due_in_days,
                 ..
-            }) => (project.to_string(), title.clone(), due_in_days.to_string()),
-            // The editor stops before it gets here for rules with other steps.
-            Some(Step::SetLeadFollowUp { .. }) | None => Default::default(),
+            }) => (
+                String::new(),
+                project.to_string(),
+                title.clone(),
+                due_in_days.to_string(),
+            ),
+            Some(Step::SetLeadFollowUp { in_days }) => (
+                LEAD_STEP.to_string(),
+                String::new(),
+                String::new(),
+                in_days.to_string(),
+            ),
+            None => Default::default(),
         };
+        fields.push(field(
+            slot("s", n, "kind"),
+            "automation-build-step-kind",
+            Some("automation-build-step-kind-help"),
+            FieldKind::Choice {
+                value: kind,
+                options: vec![
+                    (String::new(), Cell::Label("automation-step-create-task")),
+                    (
+                        LEAD_STEP.to_string(),
+                        Cell::Label("automation-step-set-lead-follow-up"),
+                    ),
+                ],
+            },
+        ));
         fields.push(field(
             slot("s", n, "project"),
             "automation-build-then",
@@ -700,6 +701,21 @@ fn parse_steps(form: &[(String, String)], me: Uuid) -> Result<Vec<Step>, ActionE
         let days = maybe(form, slot("s", n, "days"))?
             .unwrap_or_default()
             .trim();
+        let kind = maybe(form, slot("s", n, "kind"))?.unwrap_or_default();
+        match kind {
+            "" => {}
+            LEAD_STEP => {
+                // Acts on the event's lead: only the number of days is asked for.
+                if !project.is_empty() || !title.is_empty() {
+                    return Err(ActionError::Invalid);
+                }
+                out.push(Step::SetLeadFollowUp {
+                    in_days: days.parse().map_err(|_| ActionError::Invalid)?,
+                });
+                continue;
+            }
+            _ => return Err(ActionError::Invalid),
+        }
         if project.is_empty() && title.is_empty() && days.is_empty() {
             continue;
         }
@@ -730,6 +746,7 @@ pub fn edit_input(form: &[(String, String)], me: Uuid) -> Result<SaveInput, Acti
             slot("s", n, "project"),
             slot("s", n, "title"),
             slot("s", n, "days"),
+            slot("s", n, "kind"),
         ]);
     }
     only(form, &known)?;

@@ -59,10 +59,15 @@ fn form(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 async fn overdue_event(pool: &PgPool) {
-    sqlx::query("INSERT INTO event (id, created_by, company_id, kind, subject) VALUES ($1,$2::uuid,'00000000-0000-0000-0000-0000000000a1','task.overdue',$3)")
+    event(pool, "task.overdue", Uuid::now_v7()).await;
+}
+
+async fn event(pool: &PgPool, kind: &str, subject: Uuid) {
+    sqlx::query("INSERT INTO event (id, created_by, company_id, kind, subject) VALUES ($1,$2::uuid,'00000000-0000-0000-0000-0000000000a1',$3,$4)")
         .bind(Uuid::now_v7())
         .bind(OWNER)
-        .bind(Uuid::now_v7())
+        .bind(kind)
+        .bind(subject)
         .execute(pool)
         .await
         .unwrap();
@@ -323,4 +328,81 @@ async fn the_editor_builds_changes_and_refuses_half_filled_rows(pool: PgPool) {
             .unwrap(),
         1
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_editor_builds_a_lead_step_that_moves_the_real_leads_follow_up(pool: PgPool) {
+    setup(&pool).await;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','leads',true);
+        INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.edit','all');
+        INSERT INTO leads_pipeline (id,created_by,company_id,name)
+        VALUES ('00000000-0000-0000-0000-0000000000d1','00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-0000000000a1','P');
+        INSERT INTO leads_stage (id,created_by,pipeline_id,name,kind,position)
+        VALUES ('00000000-0000-0000-0000-0000000000d2','00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-0000000000d1','New','open',1);
+        INSERT INTO leads_lead (id,created_by,company_id,pipeline_id,stage_id,owner_id,name,email,email_norm,status,next_follow_up_on)
+        VALUES ('00000000-0000-0000-0000-0000000000e1','00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-0000000000a1',
+                '00000000-0000-0000-0000-0000000000d1','00000000-0000-0000-0000-0000000000d2','00000000-0000-0000-0000-000000000011','Ann','ann@example.invalid','ann@example.invalid','open',current_date);
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let c = ctx(&pool);
+    let base = [
+        ("name", "Follow up new leads"),
+        ("trigger", "event:lead.created"),
+        ("s1_kind", "lead_follow_up"),
+        ("s1_days", "3"),
+        ("enabled", "on"),
+    ];
+    // A lead step needs a lead event, takes only days, and the kind must be a known one.
+    for bad in [
+        vec![("trigger", "event:task.overdue")],
+        vec![("trigger", "schedule:daily")],
+        vec![("s1_title", "No title here")],
+        vec![("s1_project", PROJECT)],
+        vec![("s1_kind", "other")],
+        vec![("s1_days", "")],
+    ] {
+        let mut fields = base.to_vec();
+        for (k, v) in bad {
+            fields.retain(|(key, _)| *key != k);
+            fields.push((k, v));
+        }
+        assert!(
+            act(&c, "rule_edit", &form(&fields)).await.is_err(),
+            "{fields:?}"
+        );
+    }
+    let id = act(&c, "rule_edit", &form(&base)).await.unwrap();
+    event(
+        &pool,
+        "lead.created",
+        "00000000-0000-0000-0000-0000000000e1".parse().unwrap(),
+    )
+    .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM leads_lead WHERE next_follow_up_on = current_date + 3"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+    // The form opens again with the step as saved, so a save cannot lose it.
+    let again = screen(&c, &format!("edit/{id}")).await.unwrap();
+    let Some(Block::Form { fields, .. }) = again
+        .blocks
+        .iter()
+        .find(|b| matches!(b, Block::Form { .. }))
+    else {
+        panic!("form")
+    };
+    assert!(fields.iter().any(|f| f.name == "s1_kind"
+        && matches!(&f.kind, backbone_core::screens::FieldKind::Choice { value, .. } if value == "lead_follow_up")));
 }
