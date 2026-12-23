@@ -1,0 +1,84 @@
+# M10 hardening evidence (23 December 2026)
+
+Measured on `milestone/M8` plus PR 408, from a cloud container with 4 shared cores, with the
+restricted `app` database role. Nothing here replaces the independent assessment (#214), which
+needs the owner.
+
+## 1. SECURITY.md controls and what checks them (#208)
+
+Status: **Tested** (an executable check runs in the local gate), **CI only** (needs Docker or a
+VM, runs in GitHub Actions workflows that the billing block currently stops), **Gap** (the
+control as written is not met; it needs a decision, listed in section 5).
+
+| Control | Check | Status |
+| --- | --- | --- |
+| Transport: strict CSP, secure headers | `every_response_carries_the_baseline_headers` (web), `scripts/check-proxy.py` | Tested; HSTS and TLS: CI only |
+| Sign-in: Argon2id | `core/src/actions/sessions.rs` hashes with `Argon2::default()` (Argon2id in the `argon2` crate); the sign-in and reset tests exercise it | Tested |
+| Sign-in: rate limit | `Attempts` unit tests in `web/src/sessions.rs` (8 per account and 60 per address a minute), ADR 0017 | Tested |
+| Sign-in: **lockout** | ADR 0017 says limits are in memory and a restart clears them; persistent lockout is "to review during hardening" | **Gap** |
+| Sign-in: TOTP | Every sign-in joins `totp`; password reset needs a code | Tested (stricter than written: everyone, not only owner, admins and pay viewers) |
+| Sessions: HTTP-only, SameSite=Strict, expiry, revocable, ended on deactivation | `http_tests` (`sign_in` asserts the session cookie is `__Host-`, Secure, HttpOnly, SameSite=Strict with no Domain; expired and revoked sessions, `the_signed_in_frame_needs_a_live_session`), `deactivation_revokes_every_session_and_audits_once` | Tested |
+| CSRF origin checks | `every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_origin` (core and plugin form and upload routes) | Tested |
+| Authorization: capability and scope | `a_signed_in_person_without_the_capability_is_refused_on_every_protected_route`, per-plugin refusal tests, `scripts/check-role-grants.sh` (least-privilege grants, fresh and upgrade) | Tested |
+| Authorization: **PostgreSQL RLS on pay and personal tables** | No `ROW LEVEL SECURITY` or `POLICY` exists in any migration. Pay and personal tables are protected by column-level grants to the `app` role and by the action layer, not by RLS | **Gap** |
+| Data at rest: field encryption | `a_sealed_value_opens_only_for_its_purpose_and_id` (core `fields`), salary and bank tests in payroll (`salary_and_bank_details_are_entered_masked_and_never_shown_back`) | Tested |
+| Secrets (Meta, WhatsApp) | Meta app secret and web-form secrets are sealed (`intake` tests); WhatsApp is in M7 and not yet merged | Tested for what is merged |
+| Webhooks: signature before storing | `a_signed_post_files_a_lead_and_everything_else_is_refused`, flood and endpoint-limit tests in `app/src/intake/tests.rs`; Meta tests in `app/src/meta_leads` | Tested |
+| One-time links | `a_link_is_issued_stored_only_as_a_hash_and_used_once`, `two_people_racing_with_one_link_decide_exactly_once`, expired and foreign link tests (people) | Tested |
+| Password reset | `reset_is_single_use_and_revokes_sessions`, `a_reset_request_looks_the_same_for_known_and_unknown_addresses`, `reset_requests_are_throttled_per_address_without_changing_the_response`, reset cleanup tests | Tested |
+| Logs: redacted | New `logs_carry_only_fixed_labels` (app): the only output calls are fixed labels and the one-time install lines; adding any other print, `dbg!` or logging crate fails the test. `scripts/check-proxy.py` also checks a log canary at the proxy | Tested |
+| Event history append-only | `app_role_cannot_rewrite_event_history`, role-grants script | Tested |
+| Dependencies | `cargo deny check` (advisories, bans, licenses, sources) passes in the local gate; see section 2 | Tested; `cargo audit` itself not run (section 2) |
+| Exports: CSV formula escaping | `formula_prefixes_are_neutralised` (`core::csv`), payroll CSV test | Tested |
+| Server: SSH keys, firewall, updates, non-root containers | `scripts/check-vps.sh` drill on a disposable VM, `installer.yml` | CI only; a real VM is the owner's |
+| Backups: encrypted, offsite, restore-tested weekly | `scripts/check-backup.sh`, `deploy/backup.sh` | CI only; offsite target is the owner's |
+
+## 2. Dependencies (#212)
+
+`cargo deny 0.22.3 check` on `milestone/M8`: advisories ok, bans ok, licenses ok, sources ok
+(the advisory database is RustSec's, the same one `cargo audit` reads). No advisory is ignored
+by `deny.toml` beyond what it already records. SECURITY.md also names `cargo audit`; it adds
+nothing over `cargo deny check advisories`, so either the sentence should say so or CI should
+run both. This is a wording decision, not a finding.
+
+## 3. Accessibility and Lighthouse (#213)
+
+`scripts/check-axe.cjs` (axe-core 4.14.1, tags wcag2a, wcag2aa, wcag21a, wcag21aa,
+best-practice) over 16 screens (sign-in, menu, My Work, projects and tasks, leads, people and
+leave, payroll, invoices, a customer form, automation and its history, admin people and roles)
+at 390, 768 and 1280 px, as the owner: **48 page views, 0 violations** (33 rules passed on a
+sample page, none incomplete).
+
+Lighthouse 13.9.1 (headless Chromium, mobile profile, localhost, so no HTTPS) on `/menu`,
+`/app/my_work` and `/app/leads`: performance 100, accessibility 100, best practices 96. The 4
+points are: `/favicon.ico` answers 404 (a console error), and `/assets/app.css` (83 KB) is sent
+without a cache lifetime. Both are small follow-ups, not security findings.
+
+## 4. Load test (#208 acceptance: p95 under 300 ms)
+
+`scripts/load-test.cjs`, release build, same 4-core machine running the load generator, eight
+read pages, owner session, no think time:
+
+| Clients | Requests | req/s | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 16 | n/a | 14 ms | 56 ms | 56 ms |
+| 20 | 100 | n/a | 39 ms | 81 ms | 99 ms |
+| 50 | 1,000 | n/a | 46 to 132 ms by page | 74 to 148 ms by page (slowest: My Work) | n/a |
+| 200 | 4,000 | 634 | 288 ms | **496 ms** | 589 ms |
+
+All responses were 200. At 200 clients that never pause, the server is CPU-bound at about 630
+requests a second, so every client waits for the others; that is a worst case and it misses the
+300 ms target. Real staff pause between pages, so the useful number is the 20 to 50 client rows
+(p95 under 150 ms on every page). Whether 200 concurrent staff meet 300 ms must be measured on
+the real server with a generator on a different machine, which is the owner's VM. A debug build
+gave p95 653 ms at 200 clients, so the release build is what to deploy.
+
+## 5. What needs a decision or the owner
+
+- **RLS** (section 1): decide to implement it (an ADR and migrations) or reword SECURITY.md to
+  say that column grants and the action layer are the control.
+- **Lockout** (section 1): decide on a persistent per-account lockout, or accept the in-memory
+  limit in ADR 0017 and reword the control.
+- Real HTTPS, HSTS, firewall and backup checks run only on a VM or in the Actions workflows.
+- Independent assessment (#214), the server, production secrets and the offsite backup target
+  are the owner's.

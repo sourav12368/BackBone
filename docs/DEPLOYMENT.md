@@ -258,6 +258,9 @@ refused and nothing else changes.
   and keeping its signatures current is the operator's job and a precondition for turning
   uploads on.
 
-The app releases reservations that never received bytes after an hour. Files that were moved
-but never published are not swept yet (issue 361), and uploads have no per-session rate limit
-yet (issue 360).
+The app releases reservations that never received bytes after an hour, and every ten minutes
+removes objects older than an hour that no attachment row points to (an upload that was
+moved but never published). Each session may upload at most 8 files a minute; the ninth gets
+a "too many" refusal. `FILES_DIR` and `SCAN_SOCKET` are not yet in `deploy/compose.yml` or
+`deploy/production.yml`: the volume, the scanner container and the shared socket volume still
+have to be added and drilled on a real Docker host.
