@@ -71,7 +71,7 @@ async fn the_home_screen_lists_the_callers_tasks_and_marks_the_overdue_one(pool:
     );
     assert_eq!(
         screen.blocks.len(),
-        8,
+        9,
         "the same screen answers the tasks path"
     );
     assert_eq!(
@@ -399,4 +399,240 @@ async fn the_task_page_lists_only_readable_files_and_refuses_non_members(pool: P
         super::screen(&owner, &format!("task/{}", uuid::Uuid::from_u128(9))).await,
         Err(ActionError::NotFound)
     ));
+}
+
+fn posted(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+fn text(screen: &Screen) -> String {
+    format!("{screen:?}")
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn people_can_start_a_project_add_a_task_and_work_it_through_the_screens(pool: PgPool) {
+    fixture(&pool, "team").await;
+    for person in [OWNER, MATE] {
+        sqlx::query(
+            "INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+             VALUES (gen_random_uuid(),$1,$1,'projects.view','team')",
+        )
+        .bind(person)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let owner = ctx(&pool, &OWNER_HASH);
+    let mate = ctx(&pool, &MATE_HASH);
+    let (mate_id, owner_id) = (MATE.to_string(), OWNER.to_string());
+
+    // The empty project list offers a way to start one; the form names everyone else.
+    assert!(text(&screen(&owner, "projects").await.unwrap()).contains("projects-projects-empty"));
+    let form = text(&screen(&owner, "project/new").await.unwrap());
+    assert!(form.contains("Mate") && !form.contains("Owner"));
+    let project: Uuid = act(
+        &owner,
+        "project_save",
+        &posted(&[
+            ("name", "Spring launch"),
+            ("starts_on", "2027-01-01"),
+            ("ends_on", ""),
+            ("members", &mate_id),
+        ]),
+    )
+    .await
+    .unwrap()
+    .parse()
+    .unwrap();
+    let listed = text(&screen(&mate, "projects").await.unwrap());
+    assert!(listed.contains("Spring launch") && listed.contains(&format!("task/new/{project}")));
+    let edit = text(&screen(&owner, &format!("project/{project}")).await.unwrap());
+    assert!(edit.contains("2027-01-01") && edit.contains(&mate_id));
+
+    // A task through the form, assigned to a member; the page offers every section.
+    let new_task = text(&screen(&mate, &format!("task/new/{project}")).await.unwrap());
+    assert!(new_task.contains("Owner") && new_task.contains("Mate"));
+    let task: Uuid = act(
+        &mate,
+        "task_save",
+        &posted(&[
+            ("project", &project.to_string()),
+            ("title", "Book the venue"),
+            ("assignee", &mate_id),
+            ("due_on", "2027-01-15"),
+        ]),
+    )
+    .await
+    .unwrap()
+    .parse()
+    .unwrap();
+    let page = |who| {
+        let path = format!("task/{task}");
+        async move { text(&screen(who, &path).await.unwrap()) }
+    };
+    assert!(page(&owner).await.contains("Book the venue"));
+    assert!(
+        text(&screen(&owner, &format!("task/{task}/edit")).await.unwrap())
+            .contains("Book the venue")
+    );
+
+    // Checklist: add, tick, put back.
+    act(
+        &mate,
+        "checklist_add",
+        &posted(&[("task", &task.to_string()), ("title", "Call the hall")]),
+    )
+    .await
+    .unwrap();
+    let item: Uuid = sqlx::query_scalar("SELECT id FROM projects_checklist_item")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(page(&mate).await.contains("projects-checklist-tick"));
+    act(
+        &mate,
+        "checklist_complete",
+        &posted(&[("item", &item.to_string()), ("done", "true")]),
+    )
+    .await
+    .unwrap();
+    assert!(page(&mate).await.contains("projects-checklist-reopen"));
+    act(
+        &mate,
+        "checklist_complete",
+        &posted(&[("item", &item.to_string()), ("done", "false")]),
+    )
+    .await
+    .unwrap();
+    assert!(page(&mate).await.contains("projects-checklist-tick"));
+
+    // A comment keeps its line breaks and shows who wrote it; time shows who and how long.
+    act(
+        &mate,
+        "comment_add",
+        &posted(&[("task", &task.to_string()), ("body", "Booked\r\nfor 10 am")]),
+    )
+    .await
+    .unwrap();
+    let with_comment = page(&owner).await;
+    assert!(with_comment.contains("Mate") && with_comment.contains("Booked\\nfor 10 am"));
+    act(
+        &mate,
+        "time_log",
+        &posted(&[
+            ("task", &task.to_string()),
+            ("worked_on", "2020-01-02"),
+            ("minutes", "90"),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert!(page(&owner).await.contains("\"90\""));
+    // Only the assignee is offered the time form.
+    assert!(page(&owner).await.contains("projects-time-assignee-only"));
+    assert!(!page(&owner).await.contains("action: \"time_log\""));
+    assert!(page(&mate).await.contains("action: \"time_log\""));
+    // The page names who the task is assigned to, and the time form starts on today.
+    let text = page(&mate).await;
+    assert!(text.contains("projects-col-assignee"), "{text}");
+    assert!(
+        text.contains("worked_on") && text.contains("Date(\"20"),
+        "{text}"
+    );
+
+    // Refusals write nothing and say Invalid or NotFound, never half-apply.
+    let before: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM projects_task),(SELECT count(*) FROM projects_comment),
+                (SELECT count(*) FROM projects_time_log),(SELECT count(*) FROM projects_checklist_item)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (name, form) in [
+        (
+            "time_log",
+            posted(&[
+                ("task", &task.to_string()),
+                ("worked_on", "2020-01-02"),
+                ("minutes", "x"),
+            ]),
+        ),
+        (
+            "time_log",
+            posted(&[
+                ("task", &task.to_string()),
+                ("worked_on", "2020-01-02"),
+                ("minutes", "0"),
+            ]),
+        ),
+        (
+            "comment_add",
+            posted(&[("task", &task.to_string()), ("body", " ")]),
+        ),
+        (
+            "comment_add",
+            posted(&[("task", &task.to_string()), ("body", "x"), ("extra", "y")]),
+        ),
+        (
+            "checklist_complete",
+            posted(&[("item", &item.to_string()), ("done", "maybe")]),
+        ),
+        (
+            "task_save",
+            posted(&[
+                ("project", &project.to_string()),
+                ("title", "x"),
+                ("assignee", &owner_id),
+                ("due_on", "soon"),
+            ]),
+        ),
+        (
+            "project_save",
+            posted(&[("name", "x"), ("members", "not-a-uuid")]),
+        ),
+    ] {
+        assert_eq!(
+            act(&mate, name, &form).await,
+            Err(ActionError::Invalid),
+            "{name}"
+        );
+    }
+    assert!(matches!(
+        act(&mate, "nothing", &[]).await,
+        Err(ActionError::NotFound)
+    ));
+    let after: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM projects_task),(SELECT count(*) FROM projects_comment),
+                (SELECT count(*) FROM projects_time_log),(SELECT count(*) FROM projects_checklist_item)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(before, after);
+
+    // A person who is not on the project sees none of it.
+    sqlx::query(
+        "INSERT INTO person_grant (id,created_by,person_id,capability,scope)
+         SELECT gen_random_uuid(),id,id,c,'all' FROM person, (VALUES ('projects.view'),('projects.edit')) g(c)
+         WHERE id=$1",
+    )
+    .bind(OUTSIDER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let outsider = ctx(&pool, &OUTSIDER_HASH);
+    for path in [
+        format!("task/{task}"),
+        format!("task/{task}/edit"),
+        format!("task/new/{project}"),
+        format!("project/{project}"),
+    ] {
+        assert!(
+            matches!(screen(&outsider, &path).await, Err(ActionError::NotFound)),
+            "{path}"
+        );
+    }
 }

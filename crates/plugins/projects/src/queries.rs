@@ -96,13 +96,45 @@ pub struct TaskFile {
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ChecklistRow {
+    pub id: Uuid,
+    pub title: String,
+    pub done: bool,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CommentRow {
+    pub author: String,
+    pub body: String,
+    /// `YYYY-MM-DD`
+    pub on: String,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TimeRow {
+    pub person: String,
+    pub worked_on: String,
+    pub minutes: i32,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct TaskDetail {
     pub id: Uuid,
     pub title: String,
     pub due_on: String,
     pub status: String,
+    pub project: Uuid,
+    pub assignee: Uuid,
+    pub assignee_name: String,
+    /// Today's date in the company's timezone, `YYYY-MM-DD`.
+    pub today: String,
     /// Readable attachments only: reserved, quarantined, failed and unlinked ones are not shown.
     pub files: Vec<TaskFile>,
+    pub checklist: Vec<ChecklistRow>,
+    /// Oldest first, at most 100.
+    pub comments: Vec<CommentRow>,
+    /// Newest first, at most 100.
+    pub time: Vec<TimeRow>,
 }
 
 /// One task and its readable files, for a caller who is a current member of its project.
@@ -112,7 +144,14 @@ pub async fn task_detail(ctx: &Ctx<'_>, task: Uuid) -> Result<TaskDetail, Action
     let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
     crate::attachments::check_task(&access, task, &mut tx).await?;
     let row = sqlx::query!(
-        r#"SELECT title, due_on::text AS "due_on!", status FROM projects_task WHERE id=$1"#,
+        r#"SELECT t.title, t.due_on::text AS "due_on!", t.status, t.project_id, t.assignee_id,
+                  a.name AS assignee_name,
+                  (now() AT TIME ZONE c.timezone)::date::text AS "today!"
+           FROM projects_task t
+           JOIN projects_project p ON p.id = t.project_id
+           JOIN company c ON c.id = p.company_id
+           JOIN person a ON a.id = t.assignee_id
+           WHERE t.id=$1"#,
         task
     )
     .fetch_one(&mut *tx)
@@ -133,14 +172,158 @@ pub async fn task_detail(ctx: &Ctx<'_>, task: Uuid) -> Result<TaskDetail, Action
         size_bytes: r.size_bytes,
     })
     .collect();
+    let checklist = sqlx::query!(
+        r#"SELECT id, title, (done_at IS NOT NULL) AS "done!" FROM projects_checklist_item
+           WHERE task_id=$1 ORDER BY created_at, id LIMIT 100"#,
+        task
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| ChecklistRow {
+        id: r.id,
+        title: r.title,
+        done: r.done,
+    })
+    .collect();
+    let comments = sqlx::query!(
+        r#"SELECT p.name AS author, c.body, c.created_at::date::text AS "on!"
+           FROM projects_comment c JOIN person p ON p.id = c.created_by
+           WHERE c.task_id=$1 ORDER BY c.created_at, c.id LIMIT 100"#,
+        task
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| CommentRow {
+        author: r.author,
+        body: r.body,
+        on: r.on,
+    })
+    .collect();
+    let time = sqlx::query!(
+        r#"SELECT p.name AS person, l.worked_on::text AS "worked_on!", l.minutes
+           FROM projects_time_log l JOIN person p ON p.id = l.person_id
+           WHERE l.task_id=$1 ORDER BY l.worked_on DESC, l.created_at DESC, l.id LIMIT 100"#,
+        task
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| TimeRow {
+        person: r.person,
+        worked_on: r.worked_on,
+        minutes: r.minutes,
+    })
+    .collect();
     tx.commit().await?;
     Ok(TaskDetail {
         id: task,
         title: row.title,
         due_on: row.due_on,
         status: row.status,
+        project: row.project_id,
+        assignee: row.assignee_id,
+        assignee_name: row.assignee_name,
+        today: row.today,
         files,
+        checklist,
+        comments,
+        time,
     })
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ProjectDetail {
+    pub id: Uuid,
+    pub name: String,
+    pub owner: Uuid,
+    pub starts_on: Option<String>,
+    pub ends_on: Option<String>,
+    /// Members besides the owner.
+    pub members: Vec<Uuid>,
+}
+
+/// One project the caller works on, with its members. Anything else, including a project in
+/// another company or one the caller is not part of, is `NotFound`.
+pub async fn project_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<ProjectDetail, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
+    let row = sqlx::query!(
+        "SELECT p.name, p.owner_id, p.starts_on::text AS starts_on, p.ends_on::text AS ends_on
+         FROM projects_project p
+         JOIN person me ON me.id = $2 AND me.company_id = p.company_id
+         WHERE p.id = $1
+           AND EXISTS (SELECT 1 FROM projects_member m WHERE m.project_id = p.id AND m.person_id = $2)",
+        id,
+        access.actor
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?;
+    let members = sqlx::query_scalar!(
+        "SELECT person_id FROM projects_member WHERE project_id = $1 AND person_id <> $2
+         ORDER BY person_id",
+        id,
+        row.owner_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ProjectDetail {
+        id,
+        name: row.name,
+        owner: row.owner_id,
+        starts_on: row.starts_on,
+        ends_on: row.ends_on,
+        members,
+    })
+}
+
+/// Active people in the caller's company, by name, for member and assignee pickers. Needs
+/// `projects.edit`.
+pub async fn company_people(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.edit", &mut tx).await?;
+    let rows = sqlx::query!(
+        "SELECT p.id, p.name FROM person p
+         JOIN person me ON me.id = $1 AND me.company_id = p.company_id
+         WHERE p.status = 'active' AND p.anonymized_at IS NULL
+         ORDER BY p.name, p.id LIMIT 500",
+        access.actor
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+/// The people on a project, owner included, for choosing a task's assignee. The caller must be
+/// part of the project.
+pub async fn project_people(
+    ctx: &Ctx<'_>,
+    project: Uuid,
+) -> Result<Vec<(Uuid, String)>, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "projects", "projects.edit", &mut tx).await?;
+    let rows = sqlx::query!(
+        "SELECT x.id, x.name FROM projects_member m
+         JOIN person x ON x.id = m.person_id AND x.status = 'active' AND x.anonymized_at IS NULL
+         JOIN projects_project p ON p.id = m.project_id
+         JOIN person me ON me.id = $2 AND me.company_id = p.company_id
+         WHERE m.project_id = $1
+           AND EXISTS (SELECT 1 FROM projects_member s WHERE s.project_id = $1 AND s.person_id = $2)
+         ORDER BY x.name, x.id LIMIT 500",
+        project,
+        access.actor
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if rows.is_empty() {
+        return Err(ActionError::NotFound);
+    }
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
 fn scope_name(scope: Scope) -> &'static str {
