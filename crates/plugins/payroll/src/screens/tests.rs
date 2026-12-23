@@ -636,6 +636,13 @@ async fn the_run_page_offers_only_the_next_steps_for_its_state_and_the_callers_r
     assert_eq!(tables(&page)[0][0][0], Cell::Label("payroll-status-review"));
     assert_eq!(button_actions(&page), ["run_approve", "run_reopen"]);
     assert!(button_actions(&show(&pool, &OWNER_HASH, &path).await.unwrap()).is_empty());
+    // A preparer who also holds the approval right is not offered "Approve" for their own run,
+    // only the way back to draft, and is told why.
+    crate::testing::grant(&pool, OWNER, "payroll.approve", "all").await;
+    let page = show(&pool, &OWNER_HASH, &path).await.unwrap();
+    assert_eq!(button_actions(&page), ["run_reopen"]);
+    assert!(page.blocks.contains(&Block::Text("payroll-step-review-own")));
+    crate::testing::revoke(&pool, OWNER, "payroll.approve").await;
     post(&pool, &MATE_HASH, "run_approve", &[("run", &run_field(id))])
         .await
         .unwrap();

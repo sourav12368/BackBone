@@ -196,6 +196,8 @@ pub struct RunDetail {
     pub revision: i32,
     pub stale: bool,
     pub preparers: Vec<String>,
+    /// The reader prepared this run, so someone else has to approve it.
+    pub prepared_by_me: bool,
     pub approver: Option<String>,
     pub locker: Option<String>,
     pub totals: RunRow,
@@ -265,6 +267,7 @@ pub async fn run_detail(ctx: &Ctx<'_>, run: Uuid) -> Result<RunDetail, ActionErr
         revision: r.revision,
         stale: r.stale,
         preparers,
+        prepared_by_me: r.preparers.contains(&access.actor),
         approver: r.approver,
         locker: r.locker,
         totals: RunRow {
