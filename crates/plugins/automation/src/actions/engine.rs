@@ -217,7 +217,8 @@ pub async fn run_rules(
         // Past the cap the rule stops before it writes anything, and is listed as not finished.
         let busy = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM automation_run
-             WHERE company_id=$1 AND created_at > now() - interval '1 minute'",
+             WHERE company_id=$1 AND created_at > now() - interval '1 minute'
+               AND error_code IS DISTINCT FROM 'rate_limited'",
         )
         .bind(company)
         .fetch_one(&mut **tx)
