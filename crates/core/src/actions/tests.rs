@@ -2816,6 +2816,12 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         ),
     ),
     (
+        "sign_in_lock",
+        Disposition::Excluded(
+            "a failure counter and a lock time for the person's own account, cleared on the next good sign-in and deleted on erasure (decision 0047); security state, not personal content",
+        ),
+    ),
+    (
         "scheduler_delegation",
         Disposition::Excluded(
             "record identifiers and a revision number only; the person's choice to delegate is exported as activity through the audit entry of the saving action",
