@@ -115,9 +115,17 @@ Password reset email requires both `SMTP_RELAY` and `SMTP_FROM`. Without a relay
 
 1. As an administrator, open `/admin/people`, choose **Invite a staff member**, enter a name and work email and select **Send invite**.
 2. **Stop if the person is Invited.** This build records an invitation only. It has no invitation delivery, acceptance or activation flow. The following steps require an active account with sign-in already set up. Creating a staff profile does not create credentials.
-3. For an active account, check role assignments at `/admin/roles`. Keep access within the employee's duties. Check their visible menu in the read-only view at `/admin/view-as`.
-4. With People editing access, open **People → Staff → Add a staff profile** (`/app/people/staff/new`). Choose an active person in your scope who has no profile yet. Check job title, manager, country and first day, then choose **Save profile**. Have the responsible manager check the leave balance before the first request.
-5. The employee signs in with their own account. Open **My Work** for assigned tasks. Where enabled, use **Attendance** to check in and out and **Leave** to request time off. If an item is missing, ask the administrator to check the profile, role scope and plugin.
+3. At `/admin/roles` choose **Assign a role**, select the staff member and role, choose **Give role**, then **Apply role change**. Use **Start read-only preview** at `/admin/view-as` to check the person's menu.
+4. For self-service, check **Open My work** and **Open staff profiles** at Own scope. Add **Check in and out** and **Ask for leave** only when needed. Attendance and leave permissions alone do not make People appear in the menu.
+5. With People editing access, open **People → Staff → Add a staff profile** (`/app/people/staff/new`). Choose an active person in your scope who has no profile yet. Enter the job title, manager, country and first day. Use two uppercase letters for the country or leave it blank for the company default. Choose **Save profile**.
+6. On the profile, choose **Set a leave balance**. Select a leave type and year, enter the allowance in days and choose **Save balance**. If there are no leave types, an authorised administrator can configure them at `/app/people/leave/settings`.
+
+### First day as an employee
+
+- Open **My work** (`/app/my_work`) to see assigned tasks. Overdue tasks come first.
+- Open **People → Attendance** (`/app/people/attendance`). Choose **Check in** when you start and **Check out** when you finish. Times use the company's time zone.
+- Open **People → Leave** (`/app/people/leave`). Check your balance, then choose **Ask for leave**, select the type, first and last days and choose **Send request**. Track approval under **Your requests**.
+- If a page is missing, ask your administrator to check the enabled plugins and your role. If your leave balance is missing, ask your manager to check the allowance for the right year.
 
 ## Why Backbone
 
