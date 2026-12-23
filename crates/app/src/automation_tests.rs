@@ -412,3 +412,62 @@ async fn the_editor_builds_a_lead_step_that_moves_the_real_leads_follow_up(pool:
     assert!(fields.iter().any(|f| f.name == "s1_kind"
         && matches!(&f.kind, backbone_core::screens::FieldKind::Choice { value, .. } if value == "lead_follow_up")));
 }
+
+#[sqlx::test(migrations = false)]
+async fn the_editor_builds_an_invoice_reminder_rule_with_an_amount_condition(pool: PgPool) {
+    setup(&pool).await;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        VALUES (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','finance',true);
+        INSERT INTO person_grant (id,created_by,person_id,capability,scope) VALUES
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','finance.edit','all'),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','finance.view','all');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let c = ctx(&pool);
+    let base = [
+        ("name", "Chase late invoices"),
+        ("trigger", "event:invoice.overdue"),
+        ("c1_field", "invoice_owing"),
+        ("c1_op", "at_least"),
+        ("c1_value", "5000"),
+        ("s1_kind", "invoice_reminder"),
+        ("enabled", "on"),
+    ];
+    // It needs an invoice event, takes no title, project or days, and no negative amount.
+    for bad in [
+        vec![("trigger", "event:payment.received")],
+        vec![("trigger", "event:lead.created")],
+        vec![("trigger", "schedule:daily")],
+        vec![("s1_days", "3")],
+        vec![("s1_title", "No")],
+        vec![("c1_value", "-5")],
+    ] {
+        let mut fields = base.to_vec();
+        for (k, v) in bad {
+            fields.retain(|(key, _)| *key != k);
+            fields.push((k, v));
+        }
+        assert!(
+            act(&c, "rule_edit", &form(&fields)).await.is_err(),
+            "{fields:?}"
+        );
+    }
+    let id = act(&c, "rule_edit", &form(&base)).await.unwrap();
+    let again = screen(&c, &format!("edit/{id}")).await.unwrap();
+    let Some(Block::Form { fields, .. }) = again
+        .blocks
+        .iter()
+        .find(|b| matches!(b, Block::Form { .. }))
+    else {
+        panic!("form")
+    };
+    assert!(fields.iter().any(|f| f.name == "s1_kind"
+        && matches!(&f.kind, backbone_core::screens::FieldKind::Choice { value, .. } if value == "invoice_reminder")));
+    assert!(fields.iter().any(|f| f.name == "c1_field"
+        && matches!(&f.kind, backbone_core::screens::FieldKind::Choice { value, .. } if value == "invoice_owing")));
+}

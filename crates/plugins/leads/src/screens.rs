@@ -609,7 +609,7 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         "intake_purge",
         "setup",
         "leads-purge-submit",
-        Vec::new(),
+        vec![text("older_than_days", "leads-purge-days", "90")],
     ));
     for f in forms {
         blocks.push(Block::Section(Cell::Text(format!(
@@ -884,16 +884,35 @@ pub fn act<'a>(
                 .await?;
                 Ok(id.to_string())
             }
-            "stage_move" => run::<Move>(
-                ctx,
-                MoveInput {
-                    lead: f.id("lead")?,
-                    stage: f.id("stage")?,
-                    next_follow_up_on: f.some("next_follow_up_on")?.map(str::to_owned),
-                },
-            )
-            .await
-            .map(|status| status.to_string()),
+            "stage_move" => {
+                let date = f.some("next_follow_up_on")?.map(str::to_owned);
+                let moved = run::<Move>(
+                    ctx,
+                    MoveInput {
+                        lead: f.id("lead")?,
+                        stage: f.id("stage")?,
+                        next_follow_up_on: date.clone(),
+                    },
+                )
+                .await;
+                match moved {
+                    // The rule from BUILD.md: a lead that stays open needs a next follow-up,
+                    // and a closed one must not have one. Say which, in plain words.
+                    Err(ActionError::Invalid) => {
+                        let closes = queries::stage_is_closed(ctx, f.id("stage")?).await?;
+                        Err(match (closes, date.is_some()) {
+                            (Some(false), false) => {
+                                ActionError::Refused("leads-refuse-follow-up-required")
+                            }
+                            (Some(true), true) => {
+                                ActionError::Refused("leads-refuse-follow-up-on-closed")
+                            }
+                            _ => ActionError::Invalid,
+                        })
+                    }
+                    other => other.map(|status| status.to_string()),
+                }
+            }
             "followup_set" => {
                 run::<FollowUpSet>(
                     ctx,
@@ -1110,7 +1129,11 @@ pub fn act<'a>(
                 Ok(id.to_string())
             }
             "intake_purge" => {
-                intake::purge_deliveries(ctx).await?;
+                let days: i32 = f
+                    .one("older_than_days")?
+                    .parse()
+                    .map_err(|_| ActionError::Invalid)?;
+                intake::purge_deliveries(ctx, days).await?;
                 Ok(String::new())
             }
             "intake_revoke" => {

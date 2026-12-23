@@ -676,3 +676,132 @@ async fn a_lead_condition_needs_a_lead_event_a_known_stage_and_the_grant(pool: P
         Err(ActionError::Denied)
     );
 }
+
+fn reminder_rule(kind: &str, owing_at_least: Option<i64>) -> Draft {
+    Draft {
+        name: "Chase payment".into(),
+        trigger: on(kind),
+        conditions: owing_at_least
+            .map(|value| {
+                vec![Condition {
+                    field: Field::InvoiceOwing,
+                    op: Op::AtLeast,
+                    value,
+                }]
+            })
+            .unwrap_or_default(),
+        steps: vec![Step::QueueInvoiceReminder],
+    }
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn an_overdue_invoice_gets_a_reminder_once_and_only_over_the_amount(pool: PgPool) {
+    let app = fixture(&pool).await;
+    save(&app, reminder_rule("invoice.overdue", Some(5000)), true)
+        .await
+        .unwrap();
+    // 0x0a owes 1,000 so it is under the limit and skipped; 0x3c owes 6,000 and is reminded;
+    // 0xee is refused by Finance (as a paid invoice would be) and is listed; 0xff may not be read.
+    let small = deliver(&pool, &app, "invoice.overdue", Uuid::from_u128(0xf00a)).await;
+    assert_eq!((small[0].ran, small[0].skipped), (0, 1));
+    let big = deliver(&pool, &app, "invoice.overdue", Uuid::from_u128(0xf03c)).await;
+    assert_eq!((big[0].ran, big[0].failed), (1, 0));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_reminder").await, 1);
+    let paid = deliver(&pool, &app, "invoice.overdue", Uuid::from_u128(0xf0ee)).await;
+    assert_eq!((paid[0].ran, paid[0].failed), (0, 1));
+    let hidden = deliver(&pool, &app, "invoice.overdue", Uuid::from_u128(0xf0ff)).await;
+    assert_eq!((hidden[0].ran, hidden[0].failed), (0, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_reminder").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_dead_letter").await,
+        2
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn invoice_steps_and_conditions_need_an_invoice_event_and_finance_grants(pool: PgPool) {
+    let app = fixture(&pool).await;
+    for trigger in [
+        on("payment.received"),
+        on("lead.created"),
+        on("task.overdue"),
+        Trigger::Schedule(Interval::Daily),
+    ] {
+        let mut d = reminder_rule("invoice.overdue", None);
+        d.trigger = trigger;
+        assert_eq!(save(&app, d, true).await, Err(ActionError::Invalid));
+    }
+    // An amount condition alone needs an invoice event too, and must be a sane number.
+    let mut d = lead_rule(1);
+    d.conditions = vec![Condition {
+        field: Field::InvoiceOwing,
+        op: Op::AtLeast,
+        value: 1,
+    }];
+    assert_eq!(save(&app, d, true).await, Err(ActionError::Invalid));
+    assert_eq!(
+        save(&app, reminder_rule("invoice.issued", Some(-1)), true).await,
+        Err(ActionError::Invalid)
+    );
+    // The saver needs finance.edit for the step and finance.view for the condition.
+    sqlx::query("DELETE FROM person_grant WHERE capability='finance.view'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        save(&app, reminder_rule("invoice.issued", Some(1)), true).await,
+        Err(ActionError::Denied)
+    );
+    assert!(
+        save(&app, reminder_rule("invoice.issued", None), true)
+            .await
+            .is_ok()
+    );
+    sqlx::query("DELETE FROM person_grant WHERE capability='finance.edit'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        save(&app, reminder_rule("invoice.overdue", None), true).await,
+        Err(ActionError::Denied)
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_flood_past_the_cap_writes_one_stopped_run_a_minute_not_one_per_event(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let rule = save(&app, draft(on("task.overdue"), &["Chase"]), true)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key, status)
+         SELECT gen_random_uuid(), $1, $2, $3, 'burst:' || n, 'succeeded'
+         FROM generate_series(1, $4) AS n",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(rule)
+    .bind(crate::guard::RUNS_PER_MINUTE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let first = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((first[0].ran, first[0].failed, first[0].skipped), (0, 1, 0));
+    for _ in 0..3 {
+        let more = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+        assert_eq!((more[0].ran, more[0].failed, more[0].skipped), (0, 0, 1));
+    }
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM automation_run WHERE error_code='rate_limited'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_dead_letter").await,
+        1
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 0);
+}

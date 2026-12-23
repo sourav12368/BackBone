@@ -78,9 +78,9 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `core::scheduler::delegate` / `revoke` | session, called inside an authorised plugin action | Records or withdraws one explicit go-ahead (`scheduler_delegation`) that lets a subject such as a duty act as the delegating person for one revision, project and assignee. A new go-ahead revokes the old one; the assignee must be an active person in the same company | with the calling action |
 | `run_scheduled` (`AuthorityKind::Scheduled`) | scheduler worker with a live delegation | Runs only `my_work.duty_occurrence` and `projects.task_create_scheduled` as the delegator, using their grants and scope at that moment. Refuses a revoked, changed or stale delegation, an inactive delegator, a revoked grant, another company or a switched-off plugin, writing nothing. No session or HTTP path reaches it | one audit entry naming the delegator |
 | `core.intake_connect` | `admin.settings` (company-wide) | Connect a web form or Meta lead-ads source for a plugin. Generates a secret, shown once and stored only sealed with `FIELD_KEY`. Names are unique per company | `intake_source.connected` |
-| `core.intake_delivery_purge` | `admin.settings` (company-wide) | Remove intake delivery records older than the `intake_deliveries` retention period; refuses while that rule is not in force | `intake_delivery.purged` |
+| `core.intake_delivery_purge` | `admin.settings` (company-wide) | Remove, by hand, intake delivery records older than the number of days given (at least 7). Nothing is removed automatically | `intake_delivery.purged` |
 | `core.intake_revoke` | `admin.settings` (company-wide) | Revoke a source. Requests signed with its secret are refused from then on | `intake_source.revoked` |
-| `run_signed` (`AuthorityKind::SignedSource`) | a request whose HMAC signature matches a live source | Runs only the actions in `SIGNED_ACTIONS` (`leads.intake`, and `whatsapp.webhook_receive` once WhatsApp lands), as the person who connected the source, with their grants and scope at that moment. Refuses a bad signature, a revoked source, an inactive person, a lost grant or a switched-off plugin, writing nothing. Every refusal looks the same to the sender | one audit entry naming the connecting person |
+| `run_signed` (`AuthorityKind::SignedSource`) | a request whose HMAC signature matches a live source | Runs only the actions in `SIGNED_ACTIONS` (`leads.intake` and `whatsapp.webhook_receive`), as the person who connected the source, with their grants and scope at that moment. Refuses a bad signature, a revoked source, an inactive person, a lost grant or a switched-off plugin, writing nothing. Every refusal looks the same to the sender | one audit entry naming the connecting person |
 | `core::files::reserve` | session, called inside an authorised plugin action | Holds quota for one file of 1 byte to 10 MiB under a lock on the caller's company row, so concurrent reservations cannot both pass; refuses with `Conflict` over the company's `file_quota_bytes` (default 1 GiB) | with the calling action |
 | `core::files::quarantine` / `mark_ready` | same | `quarantine` records the detected type and random final key of staged bytes whose size matches the reservation; `mark_ready` accepts only the key the bytes were moved to, only from `quarantined`. Both are idempotent; another company's file is `NotFound` | with the calling action |
 | `core::files::fail` / `expire_reserved` / `info` | same | `fail` gives up a file that is not `ready` and releases its quota; `expire_reserved` fails reservations older than a limit (at least 60 seconds); `info` returns size and state only | with the calling action |
@@ -196,17 +196,28 @@ Every payroll action acts for the whole company, so each needs its capability at
 
 ## whatsapp
 
+Decision [0046](decisions/0046-whatsapp-and-reports.md). Nothing here reaches Meta: sends go to a stand-in until the owner supplies credentials and a Meta sender exists. The inbox is shared by the company, so scope does not narrow it. Numbers are stored as a keyed hash and a sealed copy; the inbox shows the last four digits.
+
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `whatsapp.webhook_receive` | system (signature verified) | Inbound message or status | `whatsapp.message_received` |
-| `whatsapp.send_template` | `whatsapp.send` | Approved template to an opted-in number | `whatsapp.message_sent` |
-| `whatsapp.reply` | `whatsapp.send` | Free-form reply inside the 24-hour window | `whatsapp.message_sent` |
-| `whatsapp.optin_record` | `whatsapp.send` or system | Records consent with source and time | `whatsapp.optin` |
+| `whatsapp.settings_save` | `whatsapp.manage` (All) | Number id, business account, sealed access token, hashed verify token, webhook source, mode `stand_in` or `live` (live needs a token) | `whatsapp.settings_saved` |
+| `whatsapp.template_save` | `whatsapp.manage` (All) | Records a template and Meta's approval state; placeholders must run `{{1}}`, `{{2}}`... | `whatsapp.template_saved` |
+| `whatsapp.optin_record` | `whatsapp.send` | Finds or makes the contact and records consent with source and notice version in the core marketing tables. Refused (`Conflict`) for a suppressed number | `whatsapp.optin` |
+| `whatsapp.optout_record` | `whatsapp.send` | Withdraws consent and suppresses the number for good | `whatsapp.optout` |
+| `whatsapp.send_template` | `whatsapp.send` | Queues an approved template with the right number of values. `Denied` without a live opt-in or for a suppressed number; `Conflict` if WhatsApp is not connected | `whatsapp.message_queued` |
+| `whatsapp.reply` | `whatsapp.send` | Queues a free-form reply, only within 24 hours of the contact's last message to us (`Conflict` after), never to a suppressed number | `whatsapp.message_queued` |
+| `whatsapp.webhook_receive` | signed source (`AuthorityKind::SignedSource`), acts as the person who connected it | One inbound message or status from Meta, once per Meta id. Stores the message, asks Leads for the lead through `leads.lead_find_by_phone`, and treats STOP (English words only: stop, unsubscribe, opt out) as an opt-out. A status never moves a message backwards | `whatsapp.message_received`, `whatsapp.message_status`, `whatsapp.optout` |
+| `whatsapp.outbound_claim` | system | Takes the oldest queued message and leases it for two minutes | none |
+| `whatsapp.outbound_finish` | system | Records sent, retry (up to three attempts, then failed) or failed with a plain reason code | `whatsapp.message_sent` |
+| `whatsapp.digest_send` (call, caller `reports` only) | the contact's opt-in | Queues the approved `owner_digest` template, with the digest text as its one value, to the number saved for a member of staff | `whatsapp.message_queued` |
+
+Reads: the conversation list and one conversation need `whatsapp.view`. `inbound::receive` verifies the signature before anything is stored; `inbound::verify_challenge` answers Meta's address check. The worker hands queued messages to a `Sender` (`outbound::deliver_once`); the only one is `StandIn`, and a company set to `live` gets the failure `live_not_available`.
 
 ## finance
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
+| `finance.customer_erase` | `finance.edit` (Own/Team/All) | Erases a customer's personal data on request: name, email, address and VAT number are cleared, recurring templates paused, waiting emails failed and the addresses on its invoice emails replaced. Issued invoices and credit records are kept with their bill-to copy (tax law). The caller types the customer's current name to confirm; repeating it changes nothing; an erased customer cannot be edited or billed | `customer.erased` |
 | `finance.customer_save` | `finance.edit` | Add or edit a customer (scoped to its owner) | `customer.saved` |
 | `finance.estimate_save` | `finance.edit` | Create or replace a draft estimate; VAT per line | `estimate.saved` |
 | `finance.estimate_convert` | `finance.edit` | Turn an estimate into a draft invoice, once | `estimate.converted` |
@@ -232,7 +243,15 @@ Every payroll action acts for the whole company, so each needs its capability at
 
 ## reports
 
+Counts come from the core `event` table by kind, for a company-local day, week or month ([decision 0046](decisions/0046-whatsapp-and-reports.md)). Own counts events the person created, team counts people who share an active team with them, all counts the company. The company always comes from the caller. The counted kinds are the `KINDS` list in `crates/plugins/reports/src/queries.rs`; a kind with no plain-words label is not shown.
+
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `reports.digest_schedule` | `reports.edit` | Daily, weekly, monthly owner summary by email or WhatsApp | — |
-| `reports.dashboard` | `reports.view` | Role dashboard | — |
+| `reports.digest_schedule` | `reports.edit` | Create, change or switch off one summary schedule: person, daily, weekly or monthly, email or WhatsApp, local time of day. One per person, frequency and channel. Own schedules need only the capability; setting one for someone else needs All scope and a person in the same company. A schedule's person never changes | `digest.scheduled` |
+| `reports.digest_build` | `reports.edit` (own schedule, or All scope for another person's) | Builds the latest finished period of one schedule exactly once and queues it; returns the digest id, or nothing when it was already built, is not due yet (before the send time, switched off, or the period ended before the schedule existed). Counts follow the schedule person's own `reports.view` scope; a person who lost it gets a `skipped` row. The manual path, under a session; unattended building is `reports.digest_build_due` | `digest.built` |
+| `reports.digest_build_due` | system authority (`reports.view` is a label only; no person can run it) | Builds every due digest across the enabled schedules of all companies, once per schedule and period, by the same code as `reports.digest_build`; returns how many it made. The company comes from each schedule row, never from the caller, and counts follow the schedule person's own current `reports.view` scope (a `skipped` row if they lost it). Input is empty. Audited as the system; the worker runs it every minute | `digest.built` |
+| `reports.digest_mark` | system authority (`reports.view` is a label only) | Records how delivering one `queued` digest went: `{digest, outcome: sent or failed}`. Only a queued digest changes (otherwise `NotFound`), so a racing worker changes nothing; a failed digest is not retried. The only writer of digest status besides the WhatsApp send below | `digest.sent` (on sent) |
+| `reports.digest_whatsapp_send` | system authority (`reports.view` is a label only) | Hands one queued WhatsApp digest to the call `whatsapp.digest_send`, passing the company read from the digest's schedule row; the call sends to a number that has opted in and refuses any other, which leaves the digest queued. Marks it sent in the same transaction. No person can run it | `digest.sent` |
+| `reports.dashboard` (read) | `reports.view` (own, team, all) | Counts of the listed event kinds for today, this week and this month. Role dashboards are this one screen at `/app/reports`, which also lists the caller's schedules | none |
+
+Delivery lives in `deliver.rs`: `render_email` (plain words from the brand kit's labels and name, counts only), `due_digests`, `send_email`/`deliver_emails` (any `lettre` transport, so tests use the stub), `deliver_whatsapp`, `deliver_queued`, and `mark` (runs `reports.digest_mark`). The three system actions are on the closed `SYSTEM_ACTIONS` list in core ([decision 0046](decisions/0046-whatsapp-and-reports.md) point 11), so the app's one loop (`start_digest_delivery`) runs every minute with no session: it builds due digests, sends queued email through the same SMTP relay settings as password reset (when configured), and sends queued WhatsApp digests. Failures print a short code only. Known gap: screens have no form block yet, so schedules are shown but set through the action.

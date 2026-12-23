@@ -4666,6 +4666,7 @@ fn board_action<'a>(
                     ("card-1", "doing" | "done" | "to:other/page" | "to:../x") => {
                         Ok(column.clone())
                     }
+                    ("card-1", "needs-reason") => Err(ActionError::Refused("page-missing")),
                     ("card-1", _) => Err(ActionError::Invalid),
                     ("locked", _) => Err(ActionError::Denied),
                     ("twin", _) => Err(ActionError::Conflict),
@@ -4801,6 +4802,21 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
         assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
         assert_eq!(headers[header::LOCATION], location, "{to}");
     }
+    // A plugin can give its own plain reason; the refusal page shows it (still a 400).
+    let (status, _, bytes) = send_bytes(
+        &router,
+        post(
+            uri,
+            Some(&cookie),
+            vec![ORIGIN],
+            "task=card-1&to=needs-reason&back=board",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let page = String::from_utf8(bytes).unwrap();
+    assert!(page.contains("We can’t find that page."), "{page}");
+    assert!(!page.contains("did not go through"), "{page}");
     // Refusals: the plugin's own answers pass through, nothing else is run.
     for (body, wanted) in [
         ("task=card-1&to=nowhere", StatusCode::BAD_REQUEST),

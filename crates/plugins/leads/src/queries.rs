@@ -39,6 +39,22 @@ async fn read(ctx: &Ctx<'_>) -> Result<(Tx<'static>, Access, Uuid), ActionError>
     Ok((tx, access, company))
 }
 
+/// Whether a stage of the caller's company closes a lead (won or lost); `None` for a stage
+/// that is not there. Used to say plainly why a move was refused.
+pub async fn stage_is_closed(ctx: &Ctx<'_>, stage: Uuid) -> Result<Option<bool>, ActionError> {
+    let (mut tx, _, company) = read(ctx).await?;
+    let kind = sqlx::query_scalar!(
+        "SELECT s.kind FROM leads_stage s JOIN leads_pipeline p ON p.id=s.pipeline_id
+         WHERE s.id=$1 AND p.company_id=$2",
+        stage,
+        company
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(kind.map(|k| k != "open"))
+}
+
 /// Open leads the caller may see, soonest follow-up first.
 pub async fn open_leads(ctx: &Ctx<'_>) -> Result<Vec<LeadRow>, ActionError> {
     let (mut tx, access, company) = read(ctx).await?;

@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id, m.company_id, m.contact_id, m.body, m.template_params, c.phone_sealed,\n                      t.name AS \"template_name?\", t.language AS \"template_language?\",\n                      s.mode AS \"mode?\"\n               FROM whatsapp_message m\n               JOIN whatsapp_contact c ON c.id = m.contact_id\n               LEFT JOIN whatsapp_template t ON t.id = m.template_id\n               LEFT JOIN whatsapp_setting s ON s.company_id = m.company_id\n               WHERE m.direction='out'\n                 AND ((m.status='queued' AND m.next_attempt <= now())\n                   OR (m.status='sending' AND m.lease_until < now()))\n               ORDER BY m.next_attempt NULLS FIRST, m.id\n               LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_message",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "company_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_message",
+            "name": "company_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "contact_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_message",
+            "name": "contact_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "body",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_message",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "template_params",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_message",
+            "name": "template_params"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "phone_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "phone_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "template_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_template",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "template_language?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_template",
+            "name": "language"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "mode?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_setting",
+            "name": "mode"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "89ce4bc5c6b67e74ac982b90a2b4b718d4cdc5529add94201f0a316b941d911e"
+}

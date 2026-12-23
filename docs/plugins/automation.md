@@ -40,8 +40,9 @@ A rule may not start on an event its own steps write (`task.created` for `create
 | --- | --- | --- |
 | `create_task` | `projects.task_create_automated` | `projects.edit` for the owner, who must work on the project and cover the assignee |
 | `set_lead_follow_up` | `leads.followup_set_automated` | `leads.edit` for the owner, an open lead their scope covers; only on a rule that starts on `lead.created`, `lead.stage_changed`, `followup.due` or `followup.missed`, because it acts on the lead the event is about |
+| `queue_invoice_reminder` | `finance.reminder_queue` | `finance.edit` for the owner; only on a rule that starts on `invoice.issued` or `invoice.overdue`, because it acts on the invoice the event is about. Finance decides whether a reminder is due: not overdue, too soon (7 days) and past the cap (3) are normal answers that finish the step without sending |
 
-In the rule form each step row has a kind: create a task (project, title, days) or set the lead's follow-up (days only). Templates build task steps only.
+In the rule form each step row has a kind: create a task (project, title, days), set the lead's follow-up (days only) or email a payment reminder (nothing else). Templates build task steps only.
 
 ## Templates
 
@@ -49,8 +50,8 @@ In the rule form each step row has a kind: create a task (project, title, days) 
 
 ## What waits on other milestones
 
-- More Leads steps (stage move, reassign), WhatsApp (send an approved template to an opted-in number), Finance (remind about an invoice) and People (notify a manager): each needs the owning plugin to publish a call in `core::calls` and a catalogue entry.
-- Conditions on other record fields (invoice total, task priority) need a read call from the owning plugin. Conditions see the weekday and hour in company time, and, on rules that start on a lead event, the kind of stage the lead is in (open, won or lost, read through `leads.lead_stage_kind` as the rule's creator when the rule runs, with is / is not only). A rule that cannot read it fails and is listed under rules that did not finish; it is not skipped. Reading kinds only, not stage names, is a choice that is easy to extend.
+- More Leads steps (stage move, reassign), WhatsApp (send an approved template to an opted-in number) and People (notify a manager): each needs the owning plugin to publish a call in `core::calls` and a catalogue entry.
+- Conditions on other record fields (task priority) need a read call from the owning plugin. On rules that start on `invoice.issued` or `invoice.overdue` a condition may look at the amount the invoice still owes, in the smallest currency unit, read through `finance.invoice_summary` as the creator (same failure rule as the lead stage). Conditions see the weekday and hour in company time, and, on rules that start on a lead event, the kind of stage the lead is in (open, won or lost, read through `leads.lead_stage_kind` as the rule's creator when the rule runs, with is / is not only). A rule that cannot read it fails and is listed under rules that did not finish; it is not skipped. Reading kinds only, not stage names, is a choice that is easy to extend.
 - Triggers on `invoice.*`, `employee.joined` and the like are accepted and delivered, but nothing publishes them yet.
 - `rule.run_finished` is declared but not written: a worker-authority event has no company, so it cannot be delivered. It needs a company-bound payload variant in core.
 - Steps other than "create a task", and conditions on anything but weekday and hour (see above). The editor has three condition rows and three step rows; a repeating-rows field kind in `core::screens` is not needed.

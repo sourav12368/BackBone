@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, retention_days, in_force FROM retention_rule\n             WHERE data_type='intake_deliveries'",
+  "query": "SELECT id, company_id, person_id FROM reports_digest_schedule\n             WHERE enabled ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -9,30 +9,30 @@
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "retention_rule",
+            "table": "reports_digest_schedule",
             "name": "id"
           }
         }
       },
       {
         "ordinal": 1,
-        "name": "retention_days",
-        "type_info": "Int4",
+        "name": "company_id",
+        "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "retention_rule",
-            "name": "retention_days"
+            "table": "reports_digest_schedule",
+            "name": "company_id"
           }
         }
       },
       {
         "ordinal": 2,
-        "name": "in_force",
-        "type_info": "Bool",
+        "name": "person_id",
+        "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "retention_rule",
-            "name": "in_force"
+            "table": "reports_digest_schedule",
+            "name": "person_id"
           }
         }
       }
@@ -46,5 +46,5 @@
       false
     ]
   },
-  "hash": "eec408121fdd90b8cb388c6b63b48671bcd0d5c8358a261594e8fd20036e9fb3"
+  "hash": "67fc94af0a0085e58d46398627dc6b62a6c35dcef3796ad7762e4867b750ac22"
 }
