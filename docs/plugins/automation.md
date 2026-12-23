@@ -41,7 +41,7 @@ A rule may not start on an event its own steps write (`task.created` for `create
 | `create_task` | `projects.task_create_automated` | `projects.edit` for the owner, who must work on the project and cover the assignee |
 | `set_lead_follow_up` | `leads.followup_set_automated` | `leads.edit` for the owner, an open lead their scope covers; only on a rule that starts on `lead.created`, `lead.stage_changed`, `followup.due` or `followup.missed`, because it acts on the lead the event is about |
 
-A rule with a lead step cannot be changed in the rule form yet (the form builds task steps only); it can be switched on or off. New ones come from the saved-rule action, not from the form or a template.
+In the rule form each step row has a kind: create a task (project, title, days) or set the lead's follow-up (days only). Templates build task steps only.
 
 ## Templates
 
