@@ -766,3 +766,42 @@ async fn invoice_steps_and_conditions_need_an_invoice_event_and_finance_grants(p
         Err(ActionError::Denied)
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_flood_past_the_cap_writes_one_stopped_run_a_minute_not_one_per_event(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let rule = save(&app, draft(on("task.overdue"), &["Chase"]), true)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO automation_run (id, created_by, company_id, rule_id, trigger_key, status)
+         SELECT gen_random_uuid(), $1, $2, $3, 'burst:' || n, 'succeeded'
+         FROM generate_series(1, $4) AS n",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(rule)
+    .bind(crate::guard::RUNS_PER_MINUTE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let first = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!((first[0].ran, first[0].failed, first[0].skipped), (0, 1, 0));
+    for _ in 0..3 {
+        let more = deliver(&pool, &app, "task.overdue", Uuid::now_v7()).await;
+        assert_eq!((more[0].ran, more[0].failed, more[0].skipped), (0, 0, 1));
+    }
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM automation_run WHERE error_code='rate_limited'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM automation_dead_letter").await,
+        1
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 0);
+}

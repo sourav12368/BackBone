@@ -159,9 +159,19 @@ impl Step {
     }
 }
 
-/// A key that is the same every time for one run and step, and differs between steps.
+/// A key that is the same every time for one run and step, and differs between steps and runs.
+/// It is the start of a hash of both, so two different (run, step) pairs cannot give the same
+/// key by the way their numbers combine.
 pub fn step_key(run: Uuid, index: usize) -> Uuid {
-    Uuid::from_u128(run.as_u128() ^ (index as u128 + 1))
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"backbone.automation.step\0");
+    hash.update(run.as_bytes());
+    hash.update((index as u64).to_be_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
 }
 
 #[cfg(test)]
@@ -187,5 +197,9 @@ mod tests {
         assert_eq!(step_key(run, 0), step_key(run, 0));
         assert_ne!(step_key(run, 0), step_key(run, 1));
         assert_ne!(step_key(run, 0), step_key(Uuid::now_v7(), 0));
+        // The old XOR key collided when a run id differed from another only in its low bits.
+        let near = Uuid::from_u128(run.as_u128() ^ 1 ^ 2);
+        assert_ne!(step_key(run, 1), step_key(near, 0));
+        assert_ne!(step_key(run, 0), run);
     }
 }
