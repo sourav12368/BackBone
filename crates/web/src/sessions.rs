@@ -27,11 +27,14 @@ use zeroize::Zeroizing;
 
 const COOKIE: &str = "__Host-session";
 const THEME_COOKIE: &str = "__Host-theme";
+const SIMPLE_COOKIE: &str = "__Host-simple";
 mod screens;
 pub mod shell;
 
 struct Auth {
     kit: Arc<backbone_core::brand::Kit>,
+    /// The same kit in the short, plain words of the simple view.
+    simple_kit: Arc<backbone_core::brand::Kit>,
     pool: PgPool,
     origin: String,
     key: Zeroizing<[u8; 32]>,
@@ -194,6 +197,7 @@ pub(crate) fn build(
         .route("/assets/logo.png", get(logo_png))
         .route("/favicon.ico", get(favicon))
         .route("/theme", post(switch_theme))
+        .route("/simple", post(switch_simple))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192));
     // A posted screen form can carry a pasted file (a CSV import is up to 1 MiB, and form
@@ -213,12 +217,16 @@ pub(crate) fn build(
         .layer(DefaultBodyLimit::max(
             backbone_core::upload::MAX_UPLOAD_BYTES as usize + 64 * 1024,
         ));
+    let simple_kit = kit
+        .reworded(include_str!("../locales/simple.toml"))
+        .map_err(io::Error::other)?;
     Ok(regular
         .merge(screen_form_routes)
         .merge(brand_routes)
         .merge(upload_routes)
         .with_state(Arc::new(Auth {
             kit,
+            simple_kit: Arc::new(simple_kit),
             pool,
             origin,
             key,
@@ -435,6 +443,7 @@ async fn sign_in(
         .await
         .map_err(failure)?;
     let destination = match sessions::digest(&token) {
+        _ if look_cookies(&headers).simple => "/menu",
         Ok(hash) if sessions::has_all_settings(&auth.pool, &hash).await => "/settings/region",
         _ => "/menu",
     };
@@ -464,11 +473,15 @@ fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
     cookie_value(headers, COOKIE)?.ok_or(StatusCode::UNAUTHORIZED)
 }
 
-pub(super) fn theme_cookie(headers: &HeaderMap) -> Option<shell::Theme> {
-    cookie_value(headers, THEME_COOKIE)
-        .ok()
-        .flatten()
-        .and_then(shell::Theme::from_value)
+/// How this browser asked to see the pages. Whether the person may use the simple view is
+/// decided when a page is drawn.
+pub(super) fn look_cookies(headers: &HeaderMap) -> shell::Look {
+    let value = |name| cookie_value(headers, name).ok().flatten();
+    shell::Look {
+        theme: value(THEME_COOKIE).and_then(shell::Theme::from_value),
+        simple: value(SIMPLE_COOKIE) == Some("on"),
+        owner: false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -522,6 +535,45 @@ async fn switch_theme(
         [
             (header::SET_COOKIE, cookie),
             (header::LOCATION, location),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleForm {
+    simple: String,
+}
+
+/// Turn the owner's simple view on or off for this browser, then show the menu it changes.
+async fn switch_simple(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<SimpleForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let hash = session_hash(&headers)?;
+    if !sessions::is_owner(&auth.pool, &hash).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let seconds = match input.simple.as_str() {
+        "on" => 31_536_000,
+        "off" => 0,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let cookie = HeaderValue::from_str(&format!(
+        "{SIMPLE_COOKIE}={}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={seconds}",
+        input.simple
+    ))
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::LOCATION, HeaderValue::from_static("/menu")),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
     )

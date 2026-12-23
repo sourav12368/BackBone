@@ -35,6 +35,15 @@ impl Theme {
     }
 }
 
+/// How to draw the pages for one person.
+#[derive(Clone, Copy, Default)]
+pub struct Look {
+    pub theme: Option<Theme>,
+    /// Icon cards and short, plain words. Only the owner can have it.
+    pub simple: bool,
+    pub owner: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Section {
     Account,
@@ -263,13 +272,171 @@ pub(super) fn menu_list(menu: &Menu, active: &str, kit: &Kit) -> impl IntoView +
     }
 }
 
+/// One card of the simple view: icon, page, label key and the plugin it needs, if any.
+type Card = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+);
+
+/// Every setting as a card, grouped by what the owner wants to do. The text under each title is
+/// the same key with `-text` added.
+const SIMPLE: &[(&str, &[Card])] = &[
+    (
+        "simple-company",
+        &[
+            ("🏢", "/admin/brand", "simple-brand", None),
+            ("🌍", "/settings/region", "simple-region", None),
+            ("🧩", "/admin/plugins", "simple-plugins", None),
+        ],
+    ),
+    (
+        "simple-people",
+        &[
+            ("👤", "/admin/people", "simple-staff", None),
+            ("🔑", "/admin/roles", "simple-roles", None),
+            ("👥", "/admin/groups", "simple-groups", None),
+            ("👀", "/admin/view-as", "simple-view-as", None),
+            ("📇", "/app/people/staff", "simple-jobs", Some("people")),
+            (
+                "🌴",
+                "/app/people/leave/settings",
+                "simple-leave",
+                Some("people"),
+            ),
+        ],
+    ),
+    (
+        "simple-work",
+        &[
+            (
+                "📁",
+                "/app/projects/projects",
+                "simple-projects",
+                Some("projects"),
+            ),
+            (
+                "🔁",
+                "/app/my_work/duties",
+                "simple-duties",
+                Some("my_work"),
+            ),
+            ("🤝", "/app/leads/setup", "simple-leads", Some("leads")),
+            (
+                "🤖",
+                "/app/automation",
+                "simple-automation",
+                Some("automation"),
+            ),
+            (
+                "💬",
+                "/app/whatsapp/setup",
+                "simple-whatsapp",
+                Some("whatsapp"),
+            ),
+            ("📊", "/app/reports", "simple-reports", Some("reports")),
+        ],
+    ),
+    (
+        "simple-money",
+        &[
+            (
+                "🧾",
+                "/app/finance/customers",
+                "simple-customers",
+                Some("finance"),
+            ),
+            (
+                "📅",
+                "/app/finance/recurring",
+                "simple-recurring",
+                Some("finance"),
+            ),
+            (
+                "🧮",
+                "/app/payroll/items",
+                "simple-pay-items",
+                Some("payroll"),
+            ),
+            ("💰", "/app/payroll/pay", "simple-pay", Some("payroll")),
+        ],
+    ),
+    (
+        "simple-safety",
+        &[
+            ("📜", "/admin/activity", "simple-activity", None),
+            ("🔒", "/admin/gdpr", "simple-gdpr", None),
+            ("⏳", "/admin/gdpr/retention", "simple-retention", None),
+            (
+                "🗂️",
+                "/app/finance/retention",
+                "simple-finance-retention",
+                Some("finance"),
+            ),
+            (
+                "🗄️",
+                "/app/payroll/retention",
+                "simple-payroll-retention",
+                Some("payroll"),
+            ),
+            ("✅", "/gdpr/consent", "simple-consent", None),
+        ],
+    ),
+];
+
+/// The owner's whole set of settings as large icon cards.
+pub(super) fn simple_home(enabled: &[&'static str], kit: &Kit) -> impl IntoView + use<> {
+    SIMPLE
+        .iter()
+        .filter_map(|(heading, cards)| {
+            let cards: Vec<_> = cards
+                .iter()
+                .filter(|(.., plugin)| plugin.is_none_or(|id| enabled.contains(&id)))
+                .map(|(icon, href, key, _)| {
+                    view! {
+                        <li class="card-motion rounded-box border border-base-300 bg-base-100">
+                            <a class="flex h-full items-start gap-4 rounded-box p-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href=*href>
+                                <span class="text-4xl leading-none" aria-hidden="true">{*icon}</span>
+                                <span class="grid min-w-0 gap-1">
+                                    <span class="text-lg font-semibold wrap-anywhere">{label(kit, key)}</span>
+                                    <span class="text-base-content/80">{label(kit, &format!("{key}-text"))}</span>
+                                </span>
+                            </a>
+                        </li>
+                    }
+                })
+                .collect();
+            (!cards.is_empty()).then(|| view! {
+                <section class="grid gap-3" data-wide="">
+                    <h2 class="text-xl font-semibold">{label(kit, heading)}</h2>
+                    <ul class="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))]">{cards}</ul>
+                </section>
+            })
+        })
+        .collect_view()
+}
+
+/// The owner's switch between the simple view and the full one.
+pub(super) fn simple_switch(kit: &Kit, on: bool) -> impl IntoView + use<> {
+    view! {
+        <form method="post" action="/simple">
+            <input type="hidden" name="simple" value=if on {"off"} else {"on"}/>
+            <button class="btn btn-sm border-base-300 bg-base-100" type="submit" role="switch" aria-checked=if on {"true"} else {"false"}>
+                <span class="toggle toggle-sm toggle-primary pointer-events-none" aria-checked=if on {"true"} else {"false"} aria-hidden="true"></span>
+                {label(kit, "simple-view")}
+            </button>
+        </form>
+    }
+}
+
 /// Wrap one signed-in screen: sidebar from tablet width up, bottom bar on phones.
 pub(super) fn frame(
     kit: &Kit,
     (brand_name, has_logo): (&str, bool),
     menu: &Menu,
     active: &str,
-    theme: Option<Theme>,
+    look: Look,
     title: String,
     content: AnyView,
 ) -> impl IntoView + use<> {
@@ -301,7 +468,7 @@ pub(super) fn frame(
         })
         .collect_view();
     let more = current(active, "/menu");
-    let is_dark = theme == Some(Theme::Dark);
+    let is_dark = look.theme == Some(Theme::Dark);
     let (next_theme, theme_label, theme_aria) = if is_dark {
         (
             "light",
@@ -323,7 +490,7 @@ pub(super) fn frame(
     view! {
         <a href="#main" class="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:bg-base-100 focus:px-3 focus:py-2 focus:text-base-content focus:outline-2 focus:outline-primary">{label(kit, "skip-to-content")}</a>
         <aside class="hidden md:flex fixed inset-y-0 left-0 w-56 lg:w-64 flex-col gap-4 overflow-y-auto border-r border-base-300 bg-base-100 p-4">
-            {mark("max-h-12 max-w-full self-start")}
+            <a class="self-start focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href="/menu">{mark("max-h-12 max-w-full")}</a>
             <nav aria-label=label(kit, "nav-main")>
                 <ul class="menu w-full p-0">
                     {group(label(kit, "nav-apps"), &menu.apps, active, "")}
@@ -336,6 +503,7 @@ pub(super) fn frame(
         <header class="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-base-300 bg-base-100 px-3 py-2 sm:px-4 md:ml-56 md:justify-end lg:ml-64">
             <a class="min-w-0 md:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href="/menu">{mark("max-h-9 max-w-32")}</a>
             <div class="flex shrink-0 items-center gap-1">
+                {look.owner.then(|| view! {<div class="hidden md:block">{simple_switch(kit, look.simple)}</div>})}
                 <form method="post" action="/theme">
                     <input type="hidden" name="theme" value=next_theme/>
                     <input type="hidden" name="next" value=return_to/>

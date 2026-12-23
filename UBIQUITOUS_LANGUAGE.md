@@ -10,6 +10,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Company` | Company | The client organisation running an install |
 | `SuperAdmin` | Owner | Full control of an install: plugins, brand, all permissions |
 | `Admin` | Admin | Manages people, roles and settings for the company |
+| `simple` | Simple view | Owner-only way to see the settings: icon cards and very short words. In it, a role is a "job type" and staff are "workers" |
 | `Person` | Staff member | Anyone who signs in. Has one or more roles |
 | `Role` | Role | A named bundle of permissions, shown as a card in plain words |
 | `Group` | Group | An exception on top of roles, for a few people |

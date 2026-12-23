@@ -1,9 +1,9 @@
 use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, fs, io::Cursor, path::Path};
+use std::{collections::BTreeMap, fs, io::Cursor, path::Path, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vendor {
     pub name: String,
@@ -40,6 +40,7 @@ pub struct PrintPalette {
     pub rule_light: [u8; 3],
 }
 
+#[derive(Clone)]
 pub struct Kit {
     pub name: String,
     pub vendor: Vendor,
@@ -48,7 +49,7 @@ pub struct Kit {
     font: String,
     tokens: BTreeMap<String, String>,
     labels: BTreeMap<String, String>,
-    messages: FluentBundle<FluentResource>,
+    messages: Arc<FluentBundle<FluentResource>>,
 }
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -445,10 +446,25 @@ impl Kit {
             font: identity.font,
             tokens,
             labels: voice.labels,
-            messages,
+            messages: Arc::new(messages),
         };
         for p in registry.values() {
             label(&kit.text(&p.name)?)?;
+        }
+        Ok(kit)
+    }
+
+    /// The same kit with other wording for some labels, given as TOML `key = "text"` lines. A
+    /// name the brand chose for itself stays, and a key that names no label is an error.
+    pub fn reworded(&self, wording: &str) -> Result<Self> {
+        let wording: BTreeMap<String, String> =
+            toml::from_str(wording).map_err(|_| "brand-label")?;
+        let mut kit = self.clone();
+        for (key, value) in wording {
+            if self.messages.get_message(&key).is_none() {
+                return Err("brand-label");
+            }
+            kit.labels.entry(key).or_insert(value);
         }
         Ok(kit)
     }

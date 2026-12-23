@@ -1965,6 +1965,67 @@ async fn theme_switch_and_dark_mode_css_persist_safely(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn simple_view_rewords_settings_for_the_owner_only(pool: PgPool) {
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+    let simple = format!("{cookie}; __Host-simple=on");
+
+    // Off: the full menu in normal words, with the switch.
+    let (_, full) = body_text(&router, "/menu", Some(&cookie)).await;
+    assert!(full.contains(r#"aria-checked="false""#) && full.contains("Roles and permissions"));
+    assert!(!full.contains("Your people"));
+
+    // The switch sets and clears its cookie; another value or another site changes nothing.
+    let form = |body: &'static str| post("/simple", Some(&cookie), vec![ORIGIN], body);
+    let (status, headers) = send(&router, form("simple=on")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::LOCATION], "/menu");
+    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.starts_with("__Host-simple=on; Secure; HttpOnly; SameSite=Strict;"));
+    let (_, headers) = send(&router, form("simple=off")).await;
+    assert!(
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let (status, headers) = send(&router, form("simple=maybe")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    let foreign = post(
+        "/simple",
+        Some(&cookie),
+        vec!["https://evil.invalid"],
+        "simple=on",
+    );
+    assert_eq!(send(&router, foreign).await.0, StatusCode::FORBIDDEN);
+
+    // On: icon cards without the switched-off tools, and settings pages in short words. The
+    // warning that erasure is final stays.
+    let (_, home) = body_text(&router, "/menu", Some(&simple)).await;
+    assert!(home.contains(r#"aria-checked="true""#) && home.contains("Your people"));
+    assert!(home.contains(r#"href="/admin/gdpr/retention""#));
+    assert!(!home.contains("/app/payroll/pay"));
+    let (_, roles) = body_text(&router, "/admin/roles", Some(&simple)).await;
+    assert!(roles.contains("Make a job type") && !roles.contains("Permission grid"));
+    let (_, privacy) = body_text(&router, "/admin/gdpr", Some(&simple)).await;
+    assert!(privacy.contains("You cannot undo this."));
+
+    // Someone who is not the owner cannot switch it on, and the cookie alone does nothing.
+    sqlx::query("DELETE FROM person_role")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, headers) = send(&router, form("simple=on")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    let (status, menu) = body_text(&router, "/menu", Some(&simple)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!menu.contains("Your people") && !menu.contains("/simple"));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn activity_route_renders_m2_sentences_paginates_and_enforces_owner_and_company_scope(
     pool: PgPool,
 ) {

@@ -25,6 +25,25 @@ pub fn digest(token: &str) -> Result<[u8; 32], ActionError> {
     Ok(Sha256::digest(bytes.as_slice()).into())
 }
 
+/// Whether the session identified by `token_hash` belongs to the company owner. Used only to
+/// choose what to show; every action checks permission itself.
+pub async fn is_owner(pool: &PgPool, token_hash: &[u8; 32]) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM session s
+             JOIN person p ON p.id = s.person_id
+             JOIN person_role pr ON pr.person_id = p.id
+             JOIN role r ON r.id = pr.role_id
+             WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp()
+               AND p.status = 'active' AND p.anonymized_at IS NULL AND r.superadmin
+         )",
+    )
+    .bind(token_hash.as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
 /// Whether the session identified by `token_hash` holds `admin.settings` at `all` scope
 /// (or is a superadmin). Used only to choose the post-sign-in landing page; every screen
 /// and action enforces permissions independently.

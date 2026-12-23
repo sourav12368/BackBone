@@ -475,7 +475,7 @@ fn activity_time(value: &str) -> String {
 fn document(
     kit: &Kit,
     overrides: &BrandOverride,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
 ) -> impl IntoView + use<> {
     // A missing label renders blank in production, so it fails loudly in debug and test
@@ -2198,7 +2198,10 @@ fn document(
         },
         Page::Menu=>{
             let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
-            shell::menu_list(&menu,&active,kit).into_any()
+            view!{
+                {theme.owner.then(||view!{<div class="md:hidden">{shell::simple_switch(kit,theme.simple)}</div>})}
+                {if theme.simple{shell::simple_home(enabled.as_deref().unwrap_or_default(),kit).into_any()}else{shell::menu_list(&menu,&active,kit).into_any()}}
+            }.into_any()
         },
         Page::Error(key) => {
             let (back_href, back_label) = if enabled.is_some() {
@@ -2254,7 +2257,7 @@ fn document(
     };
     view! {
         <!DOCTYPE html>
-        <html lang="en-GB" data-theme=theme.map(shell::Theme::as_str)>
+        <html lang="en-GB" data-theme=theme.theme.map(shell::Theme::as_str)>
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
@@ -2270,7 +2273,7 @@ fn document(
 async fn render_document(
     kit: Arc<Kit>,
     overrides: BrandOverride,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
 ) -> Response {
     // Direct handlers bypass the executor setup in Leptos route registration.
@@ -2309,11 +2312,21 @@ async fn without_inline_scripts(response: Response) -> Response {
 async fn render_themed(
     auth: Arc<Auth>,
     session_hash: Option<&[u8; 32]>,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
     status: StatusCode,
 ) -> Response {
     let is_error_page = matches!(&page, Page::Error(_));
+    let mut theme = theme;
+    if let (Page::Signed(..), Some(hash)) = (&page, session_hash) {
+        theme.owner = sessions::is_owner(&auth.pool, hash).await;
+    }
+    theme.simple &= theme.owner;
+    let kit = if theme.simple {
+        auth.simple_kit.clone()
+    } else {
+        auth.kit.clone()
+    };
     // Only a page with a board loads the one script (served from this origin) that adds drag
     // and drop; every other page keeps the strict policy.
     let has_board = matches!(&page, Page::Signed(_, inner) if matches!(&**inner,
@@ -2329,7 +2342,7 @@ async fn render_themed(
             BrandOverride::default(),
         ),
     };
-    let mut response = render_document(auth.kit.clone(), overrides, theme, page).await;
+    let mut response = render_document(kit, overrides, theme, page).await;
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2347,7 +2360,7 @@ async fn render_with_session(
     page: Page,
     status: StatusCode,
 ) -> Response {
-    render_themed(auth, session_hash, None, page, status).await
+    render_themed(auth, session_hash, shell::Look::default(), page, status).await
 }
 
 async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
@@ -2417,7 +2430,7 @@ async fn session_menu(auth: &Arc<Auth>, hash: &[u8; 32]) -> Result<Vec<&'static 
 async fn signed_render(
     auth: Arc<Auth>,
     hash: &[u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
     status: StatusCode,
 ) -> Response {
@@ -2449,7 +2462,7 @@ pub(super) async fn menu(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> R
     signed_render(
         auth,
         &hash,
-        theme_cookie(&headers),
+        look_cookies(&headers),
         Page::Menu,
         StatusCode::OK,
     )
@@ -2484,7 +2497,7 @@ async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &s
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     // Check the session first, so an ended one never learns which plugins exist.
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
@@ -2950,7 +2963,7 @@ async fn plugin_refusal_with(
     });
     match session {
         Some(hash) if status != StatusCode::UNAUTHORIZED => {
-            signed_render(auth, hash, None, Page::Error(key), status).await
+            signed_render(auth, hash, shell::Look::default(), Page::Error(key), status).await
         }
         _ => render(auth, Page::Error(key), status).await,
     }
@@ -2969,7 +2982,7 @@ async fn settings_response(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &hash,
@@ -3025,7 +3038,7 @@ pub(super) async fn brand(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> 
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -3225,7 +3238,7 @@ pub(super) async fn save_brand(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -3406,7 +3419,7 @@ pub(super) struct EraseForm {
 
 struct PeopleContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     actor: Uuid,
     rows: Vec<PersonRow>,
@@ -3421,7 +3434,7 @@ async fn people_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<PeopleC
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -3921,7 +3934,7 @@ pub(super) async fn activity(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -4039,7 +4052,7 @@ pub(super) async fn gdpr_tools(State(auth): State<Arc<Auth>>, headers: HeaderMap
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -4274,7 +4287,7 @@ pub(super) async fn gdpr_retention(State(auth): State<Arc<Auth>>, headers: Heade
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -4355,7 +4368,7 @@ fn parse_plugins_query(query: Option<&str>) -> Result<Option<Uuid>, ()> {
 
 struct PluginsContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     roles: Vec<RoleChoice>,
 }
@@ -4404,7 +4417,7 @@ async fn plugins_context(
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -4841,7 +4854,7 @@ pub(super) async fn switch_role_plugin(
 
 struct RolesContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     board: RolesBoard,
 }
@@ -4859,7 +4872,7 @@ async fn roles_board_context(
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -5395,7 +5408,7 @@ pub(super) async fn assign_role(
 
 struct GroupsContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     board: GroupsBoard,
 }
@@ -5409,7 +5422,7 @@ async fn groups_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<GroupsC
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -6023,7 +6036,7 @@ async fn consent_response(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &hash,
@@ -6308,7 +6321,7 @@ async fn consent_document_lists_records_and_offers_both_forms() {
     let response = render_document(
         Arc::new(kit),
         BrandOverride::default(),
-        None,
+        shell::Look::default(),
         Page::Consent(vec![record], None),
     )
     .await;
@@ -6336,7 +6349,7 @@ async fn login_document_renders() {
     let response = render_document(
         Arc::new(kit),
         BrandOverride::default(),
-        None,
+        shell::Look::default(),
         Page::Login(None),
     )
     .await;
@@ -6350,7 +6363,7 @@ async fn login_document_renders() {
 async fn body_of_with_override_and_theme(
     page: Page,
     overrides: BrandOverride,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
 ) -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
     let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
@@ -6363,7 +6376,7 @@ async fn body_of_with_override_and_theme(
 
 #[cfg(test)]
 async fn body_of_with_override(page: Page, overrides: BrandOverride) -> String {
-    body_of_with_override_and_theme(page, overrides, None).await
+    body_of_with_override_and_theme(page, overrides, shell::Look::default()).await
 }
 
 #[cfg(test)]
@@ -7080,12 +7093,18 @@ async fn every_screen_renders_with_every_label_present() {
     }
     for (theme, attr, next_label) in [
         (
-            Some(shell::Theme::Light),
+            shell::Look {
+                theme: Some(shell::Theme::Light),
+                ..Default::default()
+            },
             r#"data-theme="light""#,
             "Dark theme",
         ),
         (
-            Some(shell::Theme::Dark),
+            shell::Look {
+                theme: Some(shell::Theme::Dark),
+                ..Default::default()
+            },
             r#"data-theme="dark""#,
             "Light theme",
         ),
