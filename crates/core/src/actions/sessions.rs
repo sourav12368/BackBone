@@ -329,3 +329,84 @@ pub(super) async fn consume_step(
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn delayed_sign_in_obeys_a_new_lock_and_erased_accounts_stay_clear(pool: PgPool) {
+    let person = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+        VALUES ($1,$1,'Sample','UTC','GBP',1,'GB')",
+    )
+    .bind(person)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,created_by,company_id,name,email,status)
+        VALUES ($1,$1,$1,'Sample','sample@example.invalid','active')",
+    )
+    .bind(person)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO credential (id,created_by,person_id,password_hash)
+        VALUES (gen_random_uuid(),$1,$1,'fixture')",
+    )
+    .bind(person)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
+        VALUES (gen_random_uuid(),$1,$1,$2,0)",
+    )
+    .bind(person)
+    .bind(vec![1u8; 60])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Model a credential proof prepared before a concurrent tenth failure commits.
+    for _ in 0..LOCK_AFTER_FAILURES {
+        record_failure(&pool, person).await.unwrap();
+    }
+    let step = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())/30)::bigint")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let proof = Proof {
+        hash: Zeroizing::new("fixture".to_owned()),
+        seed: vec![1; 60],
+        step,
+        digest: [42; 32],
+    };
+    assert_eq!(
+        dispatch::<SignIn>(&pool, Authority::Credentials(person), proof).await,
+        Err(ActionError::Denied)
+    );
+    record_failure(&pool, person).await.unwrap();
+    let state: (i32, i64, i64, i64) = sqlx::query_as(
+        "SELECT failures,(SELECT count(*) FROM session),
+         (SELECT last_totp_step FROM totp),(SELECT count(*) FROM audit_entry) FROM sign_in_lock",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (LOCK_AFTER_FAILURES, 0, 0, 0));
+
+    sqlx::raw_sql(
+        "UPDATE person SET status='inactive', anonymized_at=now(); DELETE FROM sign_in_lock",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    record_failure(&pool, person).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sign_in_lock")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
