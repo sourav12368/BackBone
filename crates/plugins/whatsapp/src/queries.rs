@@ -15,6 +15,8 @@ pub struct Conversation {
     pub last_text: Option<String>,
     /// Whether a free-form reply is allowed right now.
     pub window_open: bool,
+    /// Whether the number has asked to stop messages, so nothing may be sent to it.
+    pub opted_out: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,9 @@ pub async fn conversations(ctx: &Ctx<'_>) -> Result<Vec<Conversation>, ActionErr
     let rows = sqlx::query!(
         r#"SELECT c.id, c.display_name, c.phone_tail, c.lead_id,
                   COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS "open!",
+                  EXISTS(SELECT 1 FROM marketing_suppression s
+                         WHERE s.company_id=c.company_id AND s.channel='whatsapp'
+                           AND s.identifier_hash=c.phone_hash) AS "stopped!",
                   to_char(m.created_at AT TIME ZONE co.timezone, 'YYYY-MM-DD HH24:MI') AS last_at,
                   m.body AS "last_text?"
            FROM whatsapp_contact c
@@ -56,6 +61,7 @@ pub async fn conversations(ctx: &Ctx<'_>) -> Result<Vec<Conversation>, ActionErr
             last_at: r.last_at,
             last_text: r.last_text,
             window_open: r.open,
+            opted_out: r.stopped,
         })
         .collect())
 }
@@ -147,7 +153,10 @@ pub async fn contact(ctx: &Ctx<'_>, id: Uuid) -> Result<Conversation, ActionErro
     let company = access.company_id(&mut tx).await?;
     let r = sqlx::query!(
         r#"SELECT c.id, c.display_name, c.phone_tail, c.lead_id,
-                  COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS "open!"
+                  COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS "open!",
+                  EXISTS(SELECT 1 FROM marketing_suppression s
+                         WHERE s.company_id=c.company_id AND s.channel='whatsapp'
+                           AND s.identifier_hash=c.phone_hash) AS "stopped!"
            FROM whatsapp_contact c WHERE c.id=$1 AND c.company_id=$2"#,
         id,
         company
@@ -164,5 +173,6 @@ pub async fn contact(ctx: &Ctx<'_>, id: Uuid) -> Result<Conversation, ActionErro
         last_at: None,
         last_text: None,
         window_open: r.open,
+        opted_out: r.stopped,
     })
 }

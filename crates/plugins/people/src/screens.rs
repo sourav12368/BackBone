@@ -1053,16 +1053,29 @@ pub fn act<'a>(
             }
             "leave_request" => {
                 post.only(&["leave_type", "starts_on", "ends_on"])?;
-                let id = run::<Request>(
+                let leave_type = post.id("leave_type")?;
+                let starts_on = post.one("starts_on")?.to_owned();
+                let ends_on = post.one("ends_on")?.to_owned();
+                let asked = run::<Request>(
                     ctx,
                     RequestInput {
-                        leave_type: post.id("leave_type")?,
-                        starts_on: post.one("starts_on")?.to_owned(),
-                        ends_on: post.one("ends_on")?.to_owned(),
+                        leave_type,
+                        starts_on: starts_on.clone(),
+                        ends_on: ends_on.clone(),
                     },
                 )
-                .await?;
-                Ok(id.to_string())
+                .await;
+                match asked {
+                    // Say which rule stopped it: no allowance set for that year, not enough
+                    // days left, or dates that overlap a request already made.
+                    Err(ActionError::Conflict) => {
+                        match queries::leave_refusal(ctx, leave_type, &starts_on, &ends_on).await {
+                            Ok(Some(reason)) => Err(ActionError::Refused(reason)),
+                            _ => Err(ActionError::Conflict),
+                        }
+                    }
+                    other => other.map(|id| id.to_string()),
+                }
             }
             "leave_decide" => {
                 post.only(&["request", "approve"])?;

@@ -956,3 +956,61 @@ async fn each_company_sends_with_its_own_token_only(pool: PgPool) {
         ("token-two".to_owned(), "100000000002")
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_stopped_number_shows_no_send_forms_and_a_refusal_with_its_own_reason(pool: PgPool) {
+    use backbone_core::screens::Block;
+    let s = setup(&pool).await;
+    let key = key();
+    let contact = run::<OptIn>(
+        &ctx(&pool, &AGENT_HASH),
+        opt_in_input(Number::new(&key, "+44 7700 900123").unwrap()),
+    )
+    .await
+    .unwrap();
+    let ask = ctx(&pool, &AGENT_HASH);
+    let page = format!("c/{contact}");
+    let forms = |screen: &backbone_core::screens::Screen| {
+        screen
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Form { .. }))
+            .count()
+    };
+    let before = crate::screens::screen(&ask, &page).await.unwrap();
+    assert!(forms(&before) >= 2, "template send and opt-out are offered");
+    run::<OptOut>(
+        &ask,
+        OptOutInput {
+            contact,
+            source: "in_person".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let after = crate::screens::screen(&ask, &page).await.unwrap();
+    assert_eq!(forms(&after), 0, "nothing can be sent to a stopped number");
+    assert!(
+        after
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Text("whatsapp-opted-out")))
+    );
+    let posted = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let id = contact.to_string();
+    let template = s.template.to_string();
+    assert_eq!(
+        crate::screens::act(
+            &ask,
+            "send_template",
+            &posted(&[("contact", &id), ("template", &template), ("values", "Ann"),])
+        )
+        .await,
+        Err(ActionError::Refused("whatsapp-refuse-opted-out"))
+    );
+}

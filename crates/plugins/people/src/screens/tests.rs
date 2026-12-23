@@ -1493,3 +1493,45 @@ async fn using_the_link_decides_once_and_a_refusal_writes_nothing(pool: PgPool) 
     );
     assert_eq!(event_audit_counts(&pool).await, after);
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_refused_leave_request_says_which_rule_stopped_it(pool: PgPool) {
+    setup(&pool, "all").await;
+    let kind = leave_type(&pool, "Annual").await;
+    let y = year(&pool).await;
+    balance(&pool, MATE, kind, y, 3).await;
+    let ask = |from: String, to: String| {
+        let pool = pool.clone();
+        async move {
+            post(
+                &pool,
+                &MATE_HASH,
+                "leave_request",
+                &[
+                    ("leave_type", &kind.to_string()),
+                    ("starts_on", &from),
+                    ("ends_on", &to),
+                ],
+            )
+            .await
+        }
+    };
+    // A year with no allowance set.
+    assert_eq!(
+        ask(format!("{}-03-02", y + 1), format!("{}-03-02", y + 1)).await,
+        Err(ActionError::Refused("people-refuse-no-balance"))
+    );
+    // More working days than are left (seven working days against three).
+    assert_eq!(
+        ask(format!("{y}-03-02"), format!("{y}-03-10")).await,
+        Err(ActionError::Refused("people-refuse-over-allowance"))
+    );
+    // Dates that overlap a request already made.
+    ask(format!("{y}-03-02"), format!("{y}-03-02"))
+        .await
+        .unwrap();
+    assert_eq!(
+        ask(format!("{y}-03-02"), format!("{y}-03-03")).await,
+        Err(ActionError::Refused("people-refuse-overlap"))
+    );
+}

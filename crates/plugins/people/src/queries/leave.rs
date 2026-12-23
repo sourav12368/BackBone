@@ -295,3 +295,47 @@ pub async fn holiday(ctx: &Ctx<'_>, id: Uuid) -> Result<HolidayRow, ActionError>
         name: row.name,
     })
 }
+
+/// Why a leave request would be turned down, as a label key for the refusal page, or `None`
+/// when no plain reason fits. Only the caller's own balance and requests are read, and nothing
+/// is changed. Needs `people.leave`.
+pub async fn leave_refusal(
+    ctx: &Ctx<'_>,
+    leave_type: Uuid,
+    starts_on: &str,
+    ends_on: &str,
+) -> Result<Option<&'static str>, ActionError> {
+    let year: i32 = starts_on
+        .get(..4)
+        .and_then(|y| y.parse().ok())
+        .ok_or(ActionError::Invalid)?;
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "people", "people.leave", &mut tx).await?;
+    let has_balance = sqlx::query_scalar!(
+        r#"SELECT EXISTS(SELECT 1 FROM people_leave_balance
+           WHERE person_id=$1 AND leave_type_id=$2 AND year=$3) AS "e!""#,
+        access.actor,
+        leave_type,
+        year
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let overlap = sqlx::query_scalar!(
+        r#"SELECT EXISTS(SELECT 1 FROM people_leave_request
+           WHERE person_id=$1 AND status IN ('pending','approved')
+             AND starts_on <= $3::text::date AND ends_on >= $2::text::date) AS "e!""#,
+        access.actor,
+        starts_on,
+        ends_on
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(if !has_balance {
+        "people-refuse-no-balance"
+    } else if overlap {
+        "people-refuse-overlap"
+    } else {
+        "people-refuse-over-allowance"
+    }))
+}
