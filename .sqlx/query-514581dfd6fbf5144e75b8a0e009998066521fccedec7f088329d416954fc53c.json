@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT storage_key AS \"storage_key!\" FROM file_object\n           WHERE storage_key = ANY($1) AND state IN ('quarantined', 'ready')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "storage_key!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "file_object",
+            "name": "storage_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "514581dfd6fbf5144e75b8a0e009998066521fccedec7f088329d416954fc53c"
+}

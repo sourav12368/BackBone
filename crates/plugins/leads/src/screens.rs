@@ -4,7 +4,7 @@
 use crate::contact_log::{ContactKind, FollowUpInput, FollowUpSet, Log, LogInput};
 use crate::duplicates::duplicates_of;
 use crate::erase::{Erase, EraseInput};
-use crate::import::{Import, ImportInput};
+use crate::import::{Import, ImportInput, ImportReport};
 use crate::intake::{TargetInput, TargetSave};
 use crate::lead::{Capture, CaptureInput, SourceInput, SourceSave};
 use crate::merge::{Merge, MergeInput, history};
@@ -19,6 +19,53 @@ use backbone_core::screens::{
     Block, Cell, FieldKind, FormField, Screen, ScreenActionFuture, ScreenFuture,
 };
 use uuid::Uuid;
+
+/// The most stages one pipeline can have is [`crate::pipeline`]'s limit; the form names each
+/// stage's fields by position.
+const STAGE_IDS: [&str; 20] = [
+    "stage_0_id",
+    "stage_1_id",
+    "stage_2_id",
+    "stage_3_id",
+    "stage_4_id",
+    "stage_5_id",
+    "stage_6_id",
+    "stage_7_id",
+    "stage_8_id",
+    "stage_9_id",
+    "stage_10_id",
+    "stage_11_id",
+    "stage_12_id",
+    "stage_13_id",
+    "stage_14_id",
+    "stage_15_id",
+    "stage_16_id",
+    "stage_17_id",
+    "stage_18_id",
+    "stage_19_id",
+];
+const STAGE_NAMES: [&str; 20] = [
+    "stage_0_name",
+    "stage_1_name",
+    "stage_2_name",
+    "stage_3_name",
+    "stage_4_name",
+    "stage_5_name",
+    "stage_6_name",
+    "stage_7_name",
+    "stage_8_name",
+    "stage_9_name",
+    "stage_10_name",
+    "stage_11_name",
+    "stage_12_name",
+    "stage_13_name",
+    "stage_14_name",
+    "stage_15_name",
+    "stage_16_name",
+    "stage_17_name",
+    "stage_18_name",
+    "stage_19_name",
+];
 
 fn text(name: &'static str, label: &'static str, value: &str) -> FormField {
     FormField {
@@ -454,7 +501,7 @@ async fn import(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
                         name: "csv",
                         label: "leads-import-csv",
                         help: Some("leads-import-csv-help"),
-                        kind: FieldKind::Area(String::new()),
+                        kind: FieldKind::Paste(String::new()),
                     },
                     text("name_column", "leads-import-name-column", "name"),
                     text("email_column", "leads-import-email-column", "email"),
@@ -496,6 +543,35 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
             .collect(),
         empty: "leads-empty",
     });
+    for p in &pipelines {
+        blocks.push(Block::Section(Cell::Text(p.name.clone())));
+        let mut fields = vec![
+            hidden("id", p.id),
+            text("name", "leads-col-pipeline", &p.name),
+        ];
+        for (i, st) in p.stages.iter().enumerate() {
+            fields.push(hidden(STAGE_IDS[i], st.id));
+            fields.push(text(
+                STAGE_NAMES[i],
+                match st.kind.as_str() {
+                    "won" => "leads-stage-won",
+                    "lost" => "leads-stage-lost",
+                    _ => "leads-stage-open",
+                },
+                &st.name,
+            ));
+        }
+        fields.push(with_help(
+            text("new_open_stage", "leads-stage-new", ""),
+            "leads-stage-edit-help",
+        ));
+        blocks.push(form(
+            "pipeline_edit",
+            "setup",
+            "leads-pipeline-save",
+            fields,
+        ));
+    }
     blocks.push(form(
         "pipeline_new",
         "setup",
@@ -527,6 +603,14 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
     ));
     blocks.push(Block::Heading("leads-forms"));
     blocks.push(link("leads-connect", "connect"));
+    blocks.push(link("leads-connect-meta", "connect-meta"));
+    blocks.push(Block::Text("leads-purge-help"));
+    blocks.push(form(
+        "intake_purge",
+        "setup",
+        "leads-purge-submit",
+        Vec::new(),
+    ));
     for f in forms {
         blocks.push(Block::Section(Cell::Text(format!(
             "{} ({}{})",
@@ -534,6 +618,12 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
             f.kind,
             if f.revoked { ", revoked" } else { "" }
         ))));
+        if !f.revoked && f.kind == "meta_lead_ads" {
+            blocks.push(Block::Value {
+                label: "leads-connect-url",
+                value: format!("/intake/meta/{}", f.id),
+            });
+        }
         if !f.revoked {
             blocks.push(form(
                 "intake_revoke",
@@ -554,7 +644,9 @@ async fn connect(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
     let sources = queries::sources(ctx).await?;
     // The secret is made here and sealed when the form is posted; this page is the only
     // place it is shown.
-    let (id, secret) = intake::new_secret()?;
+    let key = intake::installed_field_key().ok_or(ActionError::Storage)?;
+    let offer = intake::new_secret(key)?;
+    let (id, secret) = (offer.id, offer.secret);
     Ok(Screen {
         title: "leads-connect",
         blocks: vec![
@@ -580,6 +672,7 @@ async fn connect(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
                 vec![
                     hidden("id", id),
                     hidden("secret", secret.as_str()),
+                    hidden("tag", &offer.tag),
                     text("name", "leads-connect-name", ""),
                     choice(
                         "pipeline",
@@ -599,6 +692,107 @@ async fn connect(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
     })
 }
 
+/// Connect Meta lead ads. Meta makes the app secret; the page access token and verify token
+/// are deployment settings, so the owner adds them where the server is configured.
+async fn connect_meta(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
+    let pipelines = queries::pipelines(ctx).await?;
+    let sources = queries::sources(ctx).await?;
+    Ok(Screen {
+        title: "leads-connect-meta",
+        blocks: vec![
+            link("leads-back", "setup"),
+            Block::Text("leads-meta-help"),
+            Block::Text("leads-meta-env"),
+            form(
+                "connect_meta_form",
+                "setup",
+                "leads-connect-submit",
+                vec![
+                    text("name", "leads-connect-name", ""),
+                    text("app_secret", "leads-meta-app-secret", ""),
+                    choice(
+                        "pipeline",
+                        "leads-col-pipeline",
+                        "",
+                        pipeline_options(&pipelines),
+                    ),
+                    choice(
+                        "source",
+                        "leads-col-source",
+                        "",
+                        source_options(&sources, true),
+                    ),
+                ],
+            ),
+        ],
+    })
+}
+
+/// The reasons a row can be skipped, with the one letter each takes in the address of the
+/// result page and the label that explains it.
+const REASONS: [(&str, char, &str); 5] = [
+    ("missing_name", 'n', "leads-import-reason-missing_name"),
+    ("bad_email", 'e', "leads-import-reason-bad_email"),
+    ("bad_phone", 'p', "leads-import-reason-bad_phone"),
+    ("no_contact", 'c', "leads-import-reason-no_contact"),
+    (
+        "wrong_column_count",
+        'w',
+        "leads-import-reason-wrong_column_count",
+    ),
+];
+/// Skipped rows listed on the result page; the address stays short.
+const SKIPPED_SHOWN: usize = 100;
+
+/// Where the person lands after an import that skipped rows: `import/done/<created>/<rows>`,
+/// each row `<line><reason letter>` joined by `-`. Nothing is stored; the page only reads the
+/// address, so it can show numbers and fixed reasons and nothing a person typed.
+fn import_done_path(report: &ImportReport) -> String {
+    let rows: Vec<String> = report
+        .rejected
+        .iter()
+        .take(SKIPPED_SHOWN)
+        .filter_map(|r| {
+            let letter = REASONS.iter().find(|(code, _, _)| *code == r.reason)?.1;
+            Some(format!("{}{letter}", r.line))
+        })
+        .collect();
+    format!("to:import/done/{}/{}", report.created, rows.join("-"))
+}
+
+fn import_done(rest: &str) -> Result<Screen, ActionError> {
+    let (created, rows) = rest.split_once('/').ok_or(ActionError::NotFound)?;
+    let created: u32 = created.parse().map_err(|_| ActionError::NotFound)?;
+    let mut table = Vec::new();
+    for entry in rows.split('-').filter(|e| !e.is_empty()) {
+        let (line, letter) = entry.split_at(entry.len() - 1);
+        let letter = letter.chars().next().ok_or(ActionError::NotFound)?;
+        let label = REASONS
+            .iter()
+            .find(|(_, l, _)| *l == letter)
+            .ok_or(ActionError::NotFound)?
+            .2;
+        line.parse::<u32>().map_err(|_| ActionError::NotFound)?;
+        table.push(vec![Cell::Text(line.to_owned()), Cell::Label(label)]);
+    }
+    Ok(Screen {
+        title: "leads-import-done",
+        blocks: vec![
+            link("leads-back", ""),
+            Block::Value {
+                label: "leads-import-created",
+                value: created.to_string(),
+            },
+            Block::Text("leads-import-skipped-help"),
+            Block::Table {
+                head: vec!["leads-import-line", "leads-import-reason"],
+                rows: table,
+                empty: "leads-empty",
+            },
+        ],
+    })
+}
+
 /// `/app/leads` and the pages under it.
 pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
     Box::pin(async move {
@@ -608,10 +802,16 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
             "import" => import(ctx).await,
             "setup" => setup(ctx).await,
             "connect" => connect(ctx).await,
-            other => match other.strip_prefix("lead/") {
-                Some(id) => detail(ctx, id.parse().map_err(|_| ActionError::NotFound)?).await,
-                None => Err(ActionError::NotFound),
-            },
+            "connect-meta" => connect_meta(ctx).await,
+            other => {
+                if let Some(rest) = other.strip_prefix("import/done/") {
+                    return import_done(rest);
+                }
+                match other.strip_prefix("lead/") {
+                    Some(id) => detail(ctx, id.parse().map_err(|_| ActionError::NotFound)?).await,
+                    None => Err(ActionError::NotFound),
+                }
+            }
         }
     })
 }
@@ -778,7 +978,11 @@ pub fn act<'a>(
                 if report.created == 0 && !report.rejected.is_empty() {
                     return Err(ActionError::Invalid);
                 }
-                Ok(report.created.to_string())
+                if report.rejected.is_empty() {
+                    Ok(report.created.to_string())
+                } else {
+                    Ok(import_done_path(&report))
+                }
             }
             "pipeline_new" => {
                 let mut stages: Vec<StageInput> = f
@@ -794,6 +998,52 @@ pub fn act<'a>(
                     ctx,
                     PipelineInput {
                         id: None,
+                        name: f.one("name")?.to_owned(),
+                        stages,
+                    },
+                )
+                .await
+                .map(|id| id.to_string())
+            }
+            "pipeline_edit" => {
+                let id = f.id("id")?;
+                // The kind of each stage is read from the pipeline, never from the form.
+                let current = queries::pipelines(ctx)
+                    .await?
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .ok_or(ActionError::NotFound)?;
+                let mut stages = Vec::new();
+                for (i, st) in current.stages.iter().enumerate().take(STAGE_IDS.len()) {
+                    // The id posted must be the stage at that position.
+                    if f.id(STAGE_IDS[i])? != st.id {
+                        return Err(ActionError::Invalid);
+                    }
+                    let kind = match st.kind.as_str() {
+                        "won" => StageKind::Won,
+                        "lost" => StageKind::Lost,
+                        _ => StageKind::Open,
+                    };
+                    // An empty name removes the stage (the action refuses if leads are in it).
+                    if let Some(name) = f.some(STAGE_NAMES[i])? {
+                        stages.push(StageInput {
+                            id: Some(st.id),
+                            name: name.to_owned(),
+                            kind,
+                        });
+                    }
+                }
+                if let Some(extra) = f.some("new_open_stage")? {
+                    let at = stages
+                        .iter()
+                        .rposition(|s| s.kind == StageKind::Open)
+                        .map_or(0, |i| i + 1);
+                    stages.insert(at, stage(extra, StageKind::Open));
+                }
+                run::<Save>(
+                    ctx,
+                    PipelineInput {
+                        id: Some(id),
                         name: f.one("name")?.to_owned(),
                         stages,
                     },
@@ -819,8 +1069,11 @@ pub fn act<'a>(
                     "leads",
                     "web_form",
                     f.one("name")?,
-                    id,
-                    f.one("secret")?,
+                    intake::Posted {
+                        id,
+                        secret_hex: f.one("secret")?,
+                        tag: f.one("tag")?,
+                    },
                 )
                 .await?;
                 run::<TargetSave>(
@@ -833,6 +1086,32 @@ pub fn act<'a>(
                 )
                 .await?;
                 Ok(id.to_string())
+            }
+            "connect_meta_form" => {
+                let key = intake::installed_field_key().ok_or(ActionError::Storage)?;
+                let id = intake::connect_given(
+                    ctx,
+                    key,
+                    "leads",
+                    "meta_lead_ads",
+                    f.one("name")?,
+                    f.one("app_secret")?,
+                )
+                .await?;
+                run::<TargetSave>(
+                    ctx,
+                    TargetInput {
+                        intake_source: id,
+                        pipeline: f.id("pipeline")?,
+                        lead_source: f.opt_id("source")?,
+                    },
+                )
+                .await?;
+                Ok(id.to_string())
+            }
+            "intake_purge" => {
+                intake::purge_deliveries(ctx).await?;
+                Ok(String::new())
             }
             "intake_revoke" => {
                 run::<intake::Revoke>(ctx, RevokeInput { id: f.id("id")? }).await?;

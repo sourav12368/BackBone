@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name FROM person\n         WHERE company_id=$1 AND status='active' AND anonymized_at IS NULL\n         ORDER BY lower(name), id",
+  "query": "SELECT p.id, p.name FROM person p\n         JOIN person me ON me.id = $1 AND me.company_id = p.company_id\n         WHERE p.status = 'active' AND p.anonymized_at IS NULL\n         ORDER BY p.name, p.id LIMIT 500",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "58703be2d803eb65dcde298ec33771c8a38639d263cc2facc50fe08c6697fa4d"
+  "hash": "7621529d019680ef60cae775cfeaedb782059d7b3dc7328700bbc1c38b0e759d"
 }

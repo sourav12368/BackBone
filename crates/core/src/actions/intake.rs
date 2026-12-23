@@ -79,6 +79,15 @@ impl FieldKey {
             .map_err(|_| ActionError::Denied)
     }
 
+    /// Whether `tag` is [`FieldKey::hmac`] of `purpose` and `bytes`, compared in constant time.
+    pub fn hmac_matches(&self, purpose: &str, bytes: &[u8], tag: &[u8]) -> bool {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*self.0).expect("any key length");
+        mac.update(purpose.as_bytes());
+        mac.update(&[0]);
+        mac.update(bytes);
+        mac.verify_slice(tag).is_ok()
+    }
+
     /// A keyed hash of `bytes` for one purpose (for example matching an identifier without
     /// storing it). The same purpose and bytes always give the same digest; another purpose
     /// gives an unrelated one.
@@ -130,20 +139,31 @@ pub async fn verify(
     body: &[u8],
     signature: &str,
 ) -> Result<Verified, ActionError> {
+    // A signature that cannot be a SHA-256 digest is refused before the database is touched.
+    let given = decode_signature(signature)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or(ActionError::Denied)?;
     let row = sqlx::query!(
         "SELECT company_id, plugin, kind, created_by, secret_sealed
          FROM intake_source WHERE id=$1 AND revoked_at IS NULL",
         source
     )
     .fetch_optional(pool)
-    .await?
-    .ok_or(ActionError::Denied)?;
-    let secret = key.open("intake.secret", source, &row.secret_sealed)?;
-    let given = decode_signature(signature).ok_or(ActionError::Denied)?;
+    .await?;
+    // An unknown or revoked source does the same work as a known one, so the time taken does
+    // not say which sources exist.
+    let (secret, row) = match row {
+        Some(row) => (
+            key.open("intake.secret", source, &row.secret_sealed)?,
+            Some(row),
+        ),
+        None => (Zeroizing::new(vec![0u8; SECRET_BYTES]), None),
+    };
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(&secret).map_err(|_| ActionError::Denied)?;
     mac.update(body);
     mac.verify_slice(&given).map_err(|_| ActionError::Denied)?;
+    let row = row.ok_or(ActionError::Denied)?;
     Ok(Verified {
         source,
         company_id: row.company_id,
@@ -371,24 +391,55 @@ pub fn installed_field_key() -> Option<&'static FieldKey> {
     INSTALLED.get()
 }
 
-/// A fresh source id and secret (as hex) for a form that shows the secret before it is saved
-/// with [`connect_with`]. The secret is not stored anywhere until then.
-pub fn new_secret() -> Result<(Uuid, Zeroizing<String>), ActionError> {
-    let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
-    getrandom::fill(secret.as_mut()).map_err(|_| ActionError::Storage)?;
-    Ok((Uuid::now_v7(), Zeroizing::new(hex::encode(secret.as_ref()))))
+/// What a connect form offers back: a fresh source id, a secret (as hex), and a tag that
+/// proves the server made them. The secret is not stored anywhere until [`connect_with`].
+pub struct Offer {
+    pub id: Uuid,
+    pub secret: Zeroizing<String>,
+    pub tag: String,
 }
 
-/// Connect a source with an id and secret made by [`new_secret`].
+fn offer_bytes(id: Uuid, secret_hex: &str) -> Vec<u8> {
+    [id.as_bytes().as_slice(), secret_hex.as_bytes()].concat()
+}
+
+/// Make an [`Offer`] for a form that shows the secret before it is saved. Only a secret the
+/// server made can be saved, so a person cannot choose a guessable one.
+pub fn new_secret(key: &FieldKey) -> Result<Offer, ActionError> {
+    let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
+    getrandom::fill(secret.as_mut()).map_err(|_| ActionError::Storage)?;
+    let id = Uuid::now_v7();
+    let secret = Zeroizing::new(hex::encode(secret.as_ref()));
+    let tag = hex::encode(key.hmac("intake.offer", &offer_bytes(id, &secret)));
+    Ok(Offer { id, secret, tag })
+}
+
+/// An [`Offer`] as it came back from the form.
+pub struct Posted<'a> {
+    pub id: Uuid,
+    pub secret_hex: &'a str,
+    pub tag: &'a str,
+}
+
+/// Connect a source with an id and secret made by [`new_secret`]; the tag must be the one
+/// that came with them.
 pub async fn connect_with(
     ctx: &Ctx<'_>,
     key: &FieldKey,
     plugin: &str,
     kind: &str,
     name: &str,
-    id: Uuid,
-    secret_hex: &str,
+    posted: Posted<'_>,
 ) -> Result<(), ActionError> {
+    let Posted {
+        id,
+        secret_hex,
+        tag,
+    } = posted;
+    let given = hex::decode(tag.trim()).map_err(|_| ActionError::Invalid)?;
+    if !key.hmac_matches("intake.offer", &offer_bytes(id, secret_hex.trim()), &given) {
+        return Err(ActionError::Invalid);
+    }
     let mut secret = Zeroizing::new(vec![0u8; SECRET_BYTES]);
     hex::decode_to_slice(secret_hex.trim().as_bytes(), secret.as_mut())
         .map_err(|_| ActionError::Invalid)?;
@@ -405,6 +456,35 @@ pub async fn connect_with(
     )
     .await?;
     Ok(())
+}
+
+/// Connect a source whose secret someone else made, such as the app secret Meta shows for a
+/// Meta app. The secret is sealed under the field key and never shown again.
+pub async fn connect_given(
+    ctx: &Ctx<'_>,
+    key: &FieldKey,
+    plugin: &str,
+    kind: &str,
+    name: &str,
+    secret: &str,
+) -> Result<Uuid, ActionError> {
+    let secret = Zeroizing::new(secret.trim().to_owned());
+    if !(16..=200).contains(&secret.len()) || secret.chars().any(char::is_control) {
+        return Err(ActionError::Invalid);
+    }
+    let id = Uuid::now_v7();
+    let sealed = key.seal("intake.secret", id, secret.as_bytes())?;
+    run::<Connect>(
+        ctx,
+        ConnectInput {
+            id,
+            plugin: plugin.into(),
+            kind: kind.into(),
+            name: name.into(),
+            sealed,
+        },
+    )
+    .await
 }
 
 /// Connect a new source. Returns its id and its secret as hex, shown once to the person
@@ -499,6 +579,82 @@ impl Action for Revoke {
             }],
         ))
     }
+}
+
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeInput {}
+
+impl Validate for PurgeInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
+/// Remove the records of deliveries older than the retention period (decision 0043,
+/// amendment). Nothing is removed until the owner has set a period for `intake_deliveries`
+/// and put the rule in force; until then this refuses. A delivery repeated after its record
+/// is gone would be filed again, so the period should be longer than any sender retries.
+pub struct Purge;
+
+impl Action for Purge {
+    const NAME: &'static str = "core.intake_delivery_purge";
+    const CAPABILITY: &'static str = "admin.settings";
+    const AUTHORITY: AuthorityKind = AuthorityKind::Session;
+    const CHANGES_ACCESS: bool = false;
+    type Input = PurgeInput;
+    type Output = u64;
+
+    async fn authorize(
+        access: &Access,
+        _: &PurgeInput,
+        _: &mut Tx<'_>,
+    ) -> Result<Scope, ActionError> {
+        if access.scope != Scope::All {
+            return Err(ActionError::Denied);
+        }
+        Ok(access.scope)
+    }
+
+    async fn execute(
+        access: &Access,
+        _: PurgeInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(u64, Vec<Event>), ActionError> {
+        let rule = sqlx::query!(
+            "SELECT id, retention_days, in_force FROM retention_rule
+             WHERE data_type='intake_deliveries'"
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::NotFound)?;
+        if !rule.in_force {
+            return Err(ActionError::Conflict);
+        }
+        let company = access.company_id(tx).await?;
+        let removed = sqlx::query!(
+            "DELETE FROM intake_delivery d USING intake_source s
+             WHERE d.source_id=s.id AND s.company_id=$1
+               AND d.created_at < now() - make_interval(days => $2)",
+            company,
+            rule.retention_days
+        )
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        Ok((
+            removed,
+            vec![Event {
+                kind: "intake_delivery.purged",
+                subject: rule.id,
+            }],
+        ))
+    }
+}
+
+/// Run [`Purge`]; returns how many delivery records were removed.
+pub async fn purge_deliveries(ctx: &Ctx<'_>) -> Result<u64, ActionError> {
+    run::<Purge>(ctx, PurgeInput {}).await
 }
 
 #[cfg(test)]

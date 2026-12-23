@@ -226,13 +226,31 @@ async fn csv_import_and_erase_work_from_the_screens_and_refuse_bad_input(pool: P
     .unwrap();
     assert_eq!(made, "2");
     assert_eq!(lead_count(&pool).await, 3);
+    // Some rows bad: the good ones are filed and the result page lists the skipped lines.
+    let partly = act(
+        &c,
+        "import_csv",
+        &import("Name,Email\nDan Three,dan@example.invalid\n,nobody\nEve Four,not-an-email\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(partly, "to:import/done/1/3n-4e");
+    let page = screen(&c, partly.strip_prefix("to:").unwrap())
+        .await
+        .unwrap();
+    let text = blocks_text(&page);
+    assert!(text.contains("leads-import-reason-missing_name"), "{text}");
+    assert!(text.contains("leads-import-reason-bad_email"), "{text}");
+    assert!(screen(&c, "import/done/1/3x").await.is_err());
+    assert!(screen(&c, "import/done/x/3n").await.is_err());
+    assert_eq!(lead_count(&pool).await, 4);
     // Every row bad: refused, nothing is filed.
     assert!(
         act(&c, "import_csv", &import("Name,Email\n,nobody\n"))
             .await
             .is_err()
     );
-    assert_eq!(lead_count(&pool).await, 3);
+    assert_eq!(lead_count(&pool).await, 4);
     // Erase needs the box ticked.
     let id = lead.to_string();
     assert!(matches!(
@@ -272,7 +290,7 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
     let text = blocks_text(&shown);
     assert!(text.contains("/intake/leads/"));
     // Take the id and secret the page offered and post them back.
-    let (id, secret) = {
+    let (id, secret, tag) = {
         let Some(Block::Form { fields, .. }) = shown.blocks.last() else {
             panic!("no form");
         };
@@ -280,7 +298,7 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
             Some(FieldKind::Hidden(v)) => v.clone(),
             _ => panic!("no {name}"),
         };
-        (value("id"), value("secret"))
+        (value("id"), value("secret"), value("tag"))
     };
     let pipeline = pipeline.to_string();
     act(
@@ -289,6 +307,7 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
         &post(&[
             ("id", &id),
             ("secret", &secret),
+            ("tag", &tag),
             ("name", "Website"),
             ("pipeline", &pipeline),
             ("source", ""),
@@ -305,6 +324,22 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
     act(&c, "intake_revoke", &post(&[("id", &id)]))
         .await
         .unwrap();
+    // A secret the person chose, even with a real tag, is refused: only server-made ones count.
+    let guessable = "00".repeat(32);
+    let forged = act(
+        &c,
+        "connect_form",
+        &post(&[
+            ("id", &id),
+            ("secret", &guessable),
+            ("tag", &tag),
+            ("name", "Forged"),
+            ("pipeline", &pipeline),
+            ("source", ""),
+        ]),
+    )
+    .await;
+    assert!(matches!(forged, Err(ActionError::Invalid)));
     // A bad secret is refused and nothing is connected.
     let refused = act(
         &c,
@@ -324,4 +359,202 @@ async fn a_web_form_is_connected_once_and_its_secret_is_sealed(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(n, 1);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_pipelines_stages_can_be_renamed_added_and_removed_from_the_setup_page(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    open_lead(&pool, "Ann Example", MATE, 3).await;
+    let before = queries::pipelines(&c).await.unwrap();
+    let p = &before[0];
+    assert_eq!(p.stages.len(), 3);
+    let page = blocks_text(&screen(&c, "setup").await.unwrap());
+    assert!(page.contains("stage_0_name") && page.contains("pipeline_edit"));
+    let ids: Vec<String> = p.stages.iter().map(|s| s.id.to_string()).collect();
+    let pid = p.id.to_string();
+    // Rename the first stage, keep the others, add one open stage.
+    act(
+        &c,
+        "pipeline_edit",
+        &post(&[
+            ("id", &pid),
+            ("name", "Weddings"),
+            ("stage_0_id", &ids[0]),
+            ("stage_0_name", "Enquiry"),
+            ("stage_1_id", &ids[1]),
+            ("stage_1_name", "Booked"),
+            ("stage_2_id", &ids[2]),
+            ("stage_2_name", "Not now"),
+            ("new_open_stage", "Quote sent"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let after = queries::pipelines(&c).await.unwrap();
+    let names: Vec<&str> = after[0].stages.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Enquiry", "Quote sent", "Booked", "Not now"]);
+    assert_eq!(after[0].stages[0].id, p.stages[0].id);
+    // Emptying the stage that holds a lead is refused and nothing changes.
+    let ids: Vec<String> = after[0].stages.iter().map(|s| s.id.to_string()).collect();
+    let refused = act(
+        &c,
+        "pipeline_edit",
+        &post(&[
+            ("id", &pid),
+            ("name", "Weddings"),
+            ("stage_0_id", &ids[0]),
+            ("stage_0_name", ""),
+            ("stage_1_id", &ids[1]),
+            ("stage_1_name", "Quote sent"),
+            ("stage_2_id", &ids[2]),
+            ("stage_2_name", "Booked"),
+            ("stage_3_id", &ids[3]),
+            ("stage_3_name", "Not now"),
+        ]),
+    )
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(queries::pipelines(&c).await.unwrap()[0].stages.len(), 4);
+    // A stage id in the wrong place, or a person without company-wide scope, is refused.
+    let swapped = act(
+        &c,
+        "pipeline_edit",
+        &post(&[
+            ("id", &pid),
+            ("name", "Weddings"),
+            ("stage_0_id", &ids[1]),
+            ("stage_0_name", "x"),
+        ]),
+    )
+    .await;
+    assert!(matches!(swapped, Err(ActionError::Invalid)));
+    sqlx::query("UPDATE person_grant SET scope='own' WHERE capability='leads.edit'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let c = ctx(&pool, &MATE_HASH);
+    let denied = act(&c, "pipeline_edit", &post(&[("id", &pid), ("name", "X")])).await;
+    assert!(denied.is_err());
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_people_offered_are_only_those_the_callers_scope_covers(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let all = queries::people(&ctx(&pool, &OWNER_HASH)).await.unwrap();
+    assert!(all.iter().any(|(id, _)| *id == MATE));
+    sqlx::query("UPDATE person_grant SET scope='own' WHERE capability='leads.view'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let own = queries::people(&ctx(&pool, &MATE_HASH)).await.unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].0, MATE);
+    sqlx::query("UPDATE person_grant SET scope='team' WHERE capability='leads.view'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let team = queries::people(&ctx(&pool, &MATE_HASH)).await.unwrap();
+    let ids: Vec<Uuid> = team.iter().map(|(id, _)| *id).collect();
+    assert!(ids.contains(&MATE) && ids.contains(&OWNER) && !ids.contains(&OUTSIDER));
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_meta_source_is_connected_with_the_app_secret_and_shows_its_address(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let c = ctx(&pool, &OWNER_HASH);
+    open_lead(&pool, "Ann Example", MATE, 1).await;
+    let pipeline: Uuid = sqlx::query_scalar("SELECT id FROM leads_pipeline")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let pipeline = pipeline.to_string();
+    intake::install_field_key(intake::FieldKey::from_hex(&"07".repeat(32)).unwrap());
+    let done = act(
+        &c,
+        "connect_meta_form",
+        &post(&[
+            ("name", "Facebook ads"),
+            ("app_secret", "0123456789abcdef0123456789abcdef"),
+            ("pipeline", &pipeline),
+            ("source", ""),
+        ]),
+    )
+    .await
+    .unwrap();
+    let setup = screen(&c, "setup").await.unwrap();
+    assert!(blocks_text(&setup).contains(&format!("/intake/meta/{done}")));
+    // A short secret is refused.
+    let short = act(
+        &c,
+        "connect_meta_form",
+        &post(&[
+            ("name", "Bad"),
+            ("app_secret", "short"),
+            ("pipeline", &pipeline),
+            ("source", ""),
+        ]),
+    )
+    .await;
+    assert!(matches!(short, Err(ActionError::Invalid)));
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn old_delivery_records_are_removed_only_once_a_retention_period_is_in_force(pool: PgPool) {
+    fixture(&pool, "all").await;
+    intake::install_field_key(intake::FieldKey::from_hex(&"07".repeat(32)).unwrap());
+    let c = ctx(&pool, &OWNER_HASH);
+    let source = intake::connect_given(
+        &c,
+        intake::installed_field_key().unwrap(),
+        "leads",
+        "meta_lead_ads",
+        "Ads",
+        "0123456789abcdef0123456789abcdef",
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO intake_delivery (source_id, delivery_id, created_at) VALUES
+         ($1,'old',now()-interval '100 days'), ($1,'new',now()-interval '1 day')",
+    )
+    .bind(source)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // No rule yet, then a rule that is not in force: nothing is removed.
+    assert!(act(&c, "intake_purge", &post(&[])).await.is_err());
+    sqlx::query(
+        "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
+         VALUES (gen_random_uuid(),$1,'intake_deliveries',30,false)",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        act(&c, "intake_purge", &post(&[])).await,
+        Err(ActionError::Conflict)
+    ));
+    let count = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM intake_delivery")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count(pool.clone()).await, 2);
+    // In force at 30 days: the 100-day-old record goes and the recent one stays.
+    sqlx::query(
+        "UPDATE retention_rule SET in_force=true, enabled=true WHERE data_type='intake_deliveries'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    act(&c, "intake_purge", &post(&[])).await.unwrap();
+    assert_eq!(count(pool.clone()).await, 1);
+    let left: String = sqlx::query_scalar("SELECT delivery_id FROM intake_delivery")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, "new");
 }

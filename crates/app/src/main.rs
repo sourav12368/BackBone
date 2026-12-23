@@ -1,7 +1,9 @@
 use backbone_core::db;
+mod graph;
 mod intake;
 #[cfg(test)]
 mod lead_follow_up_tests;
+mod meta_leads;
 #[cfg(test)]
 mod overdue_flow_tests;
 mod plugins;
@@ -57,7 +59,14 @@ async fn start() -> std::io::Result<()> {
     if let Ok(copy) = backbone_core::actions::intake::FieldKey::from_hex(&field_key_hex) {
         backbone_core::actions::intake::install_field_key(copy);
     }
-    let routes = backbone_web::router(pool.clone())?.merge(intake::routes(pool.clone(), field_key));
+    let meta_key = backbone_core::actions::intake::FieldKey::from_hex(&field_key_hex)
+        .map_err(|_| std::io::Error::other("auth.config"))?;
+    let meta = meta_leads::routes_from_env(pool.clone(), meta_key)?;
+    let mut routes =
+        backbone_web::router(pool.clone())?.merge(intake::routes(pool.clone(), field_key));
+    if let Some(meta) = meta {
+        routes = routes.merge(meta);
+    }
     backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
     plugins::start_files(pool.clone()).map_err(|_| std::io::Error::other("files.stores"))?;
     plugins::start_scheduler(pool);

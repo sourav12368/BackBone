@@ -230,7 +230,7 @@ verify_intake_grants() {
     expect_app_denied "source INSERT revoked" \
         "INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', 'leads', 'web_form', 'x', '\\x00', now());"
     expect_app_denied "delivery UPDATE" "UPDATE intake_delivery SET delivery_id = 'x';"
-    expect_app_denied "delivery DELETE" "DELETE FROM intake_delivery;"
+    run_app_sql "DELETE FROM intake_delivery WHERE source_id = '$source_id';" >/dev/null
     expect_app_denied "delivery TRUNCATE" "TRUNCATE intake_delivery;"
     "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
 DO $$

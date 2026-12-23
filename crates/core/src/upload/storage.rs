@@ -128,6 +128,39 @@ impl PrivateObjectDir {
         Ok(std::fs::File::from(fd))
     }
 
+    /// Every regular file here whose name is an object key, with its last change time. Other
+    /// names, symlinks and directories are ignored, never followed.
+    pub fn list(&self) -> Result<Vec<(ObjectKey, std::time::SystemTime)>, UploadError> {
+        self.dir.verify()?;
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(self.dir.root_path())? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(key) = ObjectKey::parse(&name) else {
+                continue;
+            };
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if meta.file_type().is_file() {
+                found.push((key, meta.modified()?));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Deletes one regular object file. Refuses symlinks and directories; a missing file is fine.
+    pub fn remove(&self, key: &ObjectKey) -> Result<(), UploadError> {
+        self.dir.verify()?;
+        match self.dir.stat_entry_nofollow(key.as_str())? {
+            None => Ok(()),
+            Some(entry) if entry.kind == super::sys::EntryKind::Regular => {
+                self.dir.unlink_entry(key.as_str())
+            }
+            Some(_) => Err(UploadError::UntrustedDirectory),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn with_simulated_dev(&self, dev: u64) -> Self {
         Self {

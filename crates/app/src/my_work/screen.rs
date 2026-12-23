@@ -62,9 +62,16 @@ fn table(
     let rows = tasks
         .iter()
         .map(|task| {
-            let mut row = vec![Cell::Text(
-                titles.get(&task.id).cloned().unwrap_or_default(),
-            )];
+            let title = titles.get(&task.id).cloned().unwrap_or_default();
+            let mut row = vec![if title.is_empty() {
+                Cell::Text(title)
+            } else {
+                Cell::LinkTo {
+                    text: title,
+                    plugin: "projects",
+                    to: format!("task/{}", task.id),
+                }
+            }];
             if let Some(names) = names {
                 row.push(Cell::Text(
                     names.get(&task.assignee).cloned().unwrap_or_default(),
@@ -113,7 +120,16 @@ async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
             head: vec!["my-work-col-lead", "my-work-col-due"],
             rows: rows
                 .into_iter()
-                .map(|r| vec![Cell::Text(r.name), Cell::Text(r.due_on)])
+                .map(|r| {
+                    vec![
+                        Cell::LinkTo {
+                            text: r.name,
+                            plugin: "leads",
+                            to: format!("lead/{}", r.lead),
+                        },
+                        Cell::Text(r.due_on),
+                    ]
+                })
                 .collect(),
             empty: "my-work-empty",
         },
@@ -255,9 +271,16 @@ pub async fn team(
     })
 }
 
-/// `/app/my_work`, `/app/my_work/page/<n>`, `/app/my_work/team` and `/app/my_work/team/page/<n>`.
+/// `/app/my_work`, `/app/my_work/page/<n>`, `/app/my_work/team`, `/app/my_work/team/page/<n>`
+/// and `/app/my_work/duties` with its `new` and `<id>` pages.
 pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
     Box::pin(async move {
+        if path == "duties" {
+            return super::duties::screen(ctx, "").await;
+        }
+        if let Some(rest) = path.strip_prefix("duties/") {
+            return super::duties::screen(ctx, rest).await;
+        }
         if path == "team" {
             return team(ctx, 0, None).await;
         }
