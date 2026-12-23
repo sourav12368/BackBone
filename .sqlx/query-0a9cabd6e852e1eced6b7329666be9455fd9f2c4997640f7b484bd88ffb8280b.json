@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT c.id, c.display_name, c.phone_tail, c.lead_id,\n                  COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS \"open!\"\n           FROM whatsapp_contact c WHERE c.id=$1 AND c.company_id=$2",
+  "query": "SELECT c.id, c.display_name, c.phone_tail, c.lead_id,\n                  COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS \"open!\",\n                  EXISTS(SELECT 1 FROM marketing_suppression s\n                         WHERE s.company_id=c.company_id AND s.channel='whatsapp'\n                           AND s.identifier_hash=c.phone_hash) AS \"stopped!\"\n           FROM whatsapp_contact c WHERE c.id=$1 AND c.company_id=$2",
   "describe": {
     "columns": [
       {
@@ -52,6 +52,12 @@
         "name": "open!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "stopped!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -65,8 +71,9 @@
       true,
       false,
       true,
+      null,
       null
     ]
   },
-  "hash": "4bf01173de0dc4d3b110d4d1597a694cf81a71593c2b5ab0a06c0528366a88cd"
+  "hash": "0a9cabd6e852e1eced6b7329666be9455fd9f2c4997640f7b484bd88ffb8280b"
 }

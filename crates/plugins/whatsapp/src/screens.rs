@@ -186,6 +186,13 @@ async fn conversation(ctx: &Ctx<'_>, id: Uuid) -> Result<Screen, ActionError> {
         },
     ];
     let back = format!("c/{id}");
+    if head.opted_out {
+        blocks.push(Block::Text("whatsapp-opted-out"));
+        return Ok(Screen {
+            title: "whatsapp-conversation-title",
+            blocks,
+        });
+    }
     if head.window_open {
         blocks.push(Block::Heading("whatsapp-reply-title"));
         blocks.push(form(
@@ -240,6 +247,22 @@ async fn conversation(ctx: &Ctx<'_>, id: Uuid) -> Result<Screen, ActionError> {
         title: "whatsapp-conversation-title",
         blocks,
     })
+}
+
+/// A send that was turned down for a number that has asked to stop messages gets its own plain
+/// reason on the refusal page, instead of the generic "no access" one.
+async fn refused_if_stopped(
+    ctx: &Ctx<'_>,
+    contact_id: Uuid,
+    sent: Result<String, ActionError>,
+) -> Result<String, ActionError> {
+    match sent {
+        Err(ActionError::Denied) => match contact(ctx, contact_id).await {
+            Ok(head) if head.opted_out => Err(ActionError::Refused("whatsapp-refuse-opted-out")),
+            _ => Err(ActionError::Denied),
+        },
+        other => other,
+    }
 }
 
 fn template_rows(rows: Vec<TemplateRow>) -> Vec<Vec<Cell>> {
@@ -563,31 +586,37 @@ pub fn act<'a>(
                 .await?;
                 Ok(String::new())
             }
-            "reply" => run::<Reply>(
-                ctx,
-                ReplyInput {
-                    contact: f.id("contact")?,
-                    text: f.one("text")?.to_owned(),
-                },
-            )
-            .await
-            .map(|id| id.to_string()),
-            "send_template" => run::<SendTemplate>(
-                ctx,
-                TemplateInput {
-                    contact: f.id("contact")?,
-                    template: f.id("template")?,
-                    params: f
-                        .one("values")?
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                },
-            )
-            .await
-            .map(|id| id.to_string()),
+            "reply" => {
+                let contact_id = f.id("contact")?;
+                let sent = run::<Reply>(
+                    ctx,
+                    ReplyInput {
+                        contact: contact_id,
+                        text: f.one("text")?.to_owned(),
+                    },
+                )
+                .await;
+                refused_if_stopped(ctx, contact_id, sent.map(|id| id.to_string())).await
+            }
+            "send_template" => {
+                let contact_id = f.id("contact")?;
+                let sent = run::<SendTemplate>(
+                    ctx,
+                    TemplateInput {
+                        contact: contact_id,
+                        template: f.id("template")?,
+                        params: f
+                            .one("values")?
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    },
+                )
+                .await;
+                refused_if_stopped(ctx, contact_id, sent.map(|id| id.to_string())).await
+            }
             _ => Err(ActionError::NotFound),
         }
     })
