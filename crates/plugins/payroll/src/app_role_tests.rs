@@ -126,3 +126,63 @@ async fn the_whole_flow_runs_with_the_apps_least_privilege_grants(pool: PgPool) 
         .unwrap();
     crate::queries::payslip(&boss, id, OWNER).await.unwrap();
 }
+
+/// Decision 0048: even a query that forgets its company filter sees only the acting company's
+/// pay rows, and a statement run with nothing bound sees none.
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn row_security_hides_pay_rows_from_other_companies_and_unbound_sessions(pool: PgPool) {
+    fixture(&pool).await;
+    let app = as_app(&pool).await;
+    let boss = ctx(&app, &OWNER_HASH);
+    run::<salary::Set>(
+        &boss,
+        SalaryInput {
+            person: OWNER,
+            salary: 300_000,
+            bank_account: None,
+            bank_sort_code: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let count = |setting: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut tx = app.begin().await.unwrap();
+            if let Some(value) = setting {
+                sqlx::query("SELECT set_config('app.company', $1, true)")
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payroll_salary")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count(None).await, 0, "nothing bound shows no rows");
+    assert_eq!(count(Some("")).await, 0);
+    assert_eq!(
+        count(Some("00000000-0000-0000-0000-0000000000b2")).await,
+        0,
+        "another company's setting shows no rows"
+    );
+    assert_eq!(count(Some("00000000-0000-0000-0000-0000000000a1")).await, 1);
+
+    let mut tx = app.begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.company', '00000000-0000-0000-0000-0000000000b2', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let write = sqlx::query(
+        "INSERT INTO payroll_pay_item (id, created_by, company_id, name, label, kind, formula, position) \
+         VALUES (gen_random_uuid(), $1, '00000000-0000-0000-0000-0000000000a1', 'x', 'x', 'earning', '1', 99)",
+    )
+    .bind(OWNER)
+    .execute(&mut *tx)
+    .await;
+    assert!(write.is_err(), "a write into another company is refused");
+}
