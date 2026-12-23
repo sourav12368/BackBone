@@ -51,5 +51,6 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0045](0045-approval-link-delivery.md) | Deliver approval links and show one-time results | Proposed |
 | [0043](0043-signed-intake-sources.md) | Signed intake sources | Proposed |
 | [0048](0048-row-level-security-on-pay-and-personal-tables.md) | Row-level security on pay and personal tables | Proposed |
+| [0047](0047-persistent-sign-in-lockout.md) | Lock an account after repeated failed sign-ins, in the database | Proposed |
 
 The working name, Backbone, was chosen by the owner on 2026-12-14. Whether it is kept for the UK and EU market is open (trademark conflict found); the code keeps the vendor name configurable.

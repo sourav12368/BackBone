@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(locked_until > clock_timestamp(), false) AS \"locked!\"\n           FROM sign_in_lock WHERE person_id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "404cb0d395420e2628ceda419c686ac2115bc170983e9a5082d8aff3a4fc7ece"
+}

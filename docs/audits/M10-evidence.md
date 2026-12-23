@@ -15,7 +15,7 @@ control as written is not met; it needs a decision, listed in section 5).
 | Transport: strict CSP, secure headers | `every_response_carries_the_baseline_headers` (web), `scripts/check-proxy.py` | Tested; HSTS and TLS: CI only |
 | Sign-in: Argon2id | `core/src/actions/sessions.rs` hashes with `Argon2::default()` (Argon2id in the `argon2` crate); the sign-in and reset tests exercise it | Tested |
 | Sign-in: rate limit | `Attempts` unit tests in `web/src/sessions.rs` (8 per account and 60 per address a minute), ADR 0017 | Tested |
-| Sign-in: **lockout** | ADR 0017 says limits are in memory and a restart clears them; persistent lockout is "to review during hardening" | **Gap** |
+| Sign-in: lockout | `ten_failed_sign_ins_lock_the_account_until_the_lock_expires` (core), `verify_sign_in_lock_grants` in `scripts/check-role-grants.sh`; decision 0047 (Proposed) | Tested |
 | Sign-in: TOTP | Every sign-in joins `totp`; password reset needs a code | Tested (stricter than written: everyone, not only owner, admins and pay viewers) |
 | Sessions: HTTP-only, SameSite=Strict, expiry, revocable, ended on deactivation | `http_tests` (`sign_in` asserts the session cookie is `__Host-`, Secure, HttpOnly, SameSite=Strict with no Domain; expired and revoked sessions, `the_signed_in_frame_needs_a_live_session`), `deactivation_revokes_every_session_and_audits_once` | Tested |
 | CSRF origin checks | `every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_origin` (core and plugin form and upload routes) | Tested |
@@ -77,8 +77,8 @@ gave p95 653 ms at 200 clients, so the release build is what to deploy.
 
 - **RLS** (section 1): decide to implement it (an ADR and migrations) or reword SECURITY.md to
   say that column grants and the action layer are the control.
-- **Lockout** (section 1): decide on a persistent per-account lockout, or accept the in-memory
-  limit in ADR 0017 and reword the control.
+- **Lockout** (section 1): built as decision 0047 (Proposed): ten failures in 15 minutes lock a
+  known account for 15 minutes, kept in the database. The owner accepts or changes the numbers.
 - Real HTTPS, HSTS, firewall and backup checks run only on a VM or in the Actions workflows.
 - Independent assessment (#214), the server, production secrets and the offsite backup target
   are the owner's.

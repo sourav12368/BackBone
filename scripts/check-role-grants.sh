@@ -178,6 +178,17 @@ verify_file_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM file_object;" >/dev/null
 }
 
+verify_sign_in_lock_grants() {
+    run_app_sql "INSERT INTO sign_in_lock (id, created_by, person_id, failures)
+                 VALUES (gen_random_uuid(), '$person_id', '$person_id', 1);" >/dev/null
+    run_app_sql "UPDATE sign_in_lock SET failures = 10, locked_until = now() + interval '15 minutes', updated_at = now() WHERE person_id = '$person_id';" >/dev/null
+    test "$(run_app_sql "SELECT failures FROM sign_in_lock WHERE person_id = '$person_id';")" = "10"
+    expect_app_denied "lock UPDATE person" "UPDATE sign_in_lock SET person_id = person_id;"
+    expect_app_denied "lock UPDATE created_by" "UPDATE sign_in_lock SET created_by = created_by;"
+    expect_app_denied "lock TRUNCATE" "TRUNCATE sign_in_lock;"
+    run_app_sql "DELETE FROM sign_in_lock WHERE person_id = '$person_id';" >/dev/null
+}
+
 verify_role_deny_grants() {
     test "$(run_app_sql "SELECT inet_server_addr() IS NULL AND inet_server_port() IS NULL;")" = "t"
 
@@ -708,6 +719,7 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_sign_in_lock_grants
 verify_intake_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
@@ -764,6 +776,7 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_sign_in_lock_grants
 verify_intake_grants
 verify_duty_grants
 verify_occurrence_grants
