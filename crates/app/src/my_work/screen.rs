@@ -10,6 +10,8 @@ use backbone_plugin_projects::queries::{TaskFilter, list_tasks};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+const LEAD_WINDOW_DAYS: i32 = 7;
+
 const GROUPS: [&str; 4] = [
     "my-work-overdue",
     "my-work-today",
@@ -104,6 +106,36 @@ fn blocks(
     out
 }
 
+/// Lead follow-ups due in the next week that the caller owns. The section is left out for
+/// someone who cannot see Leads or when Leads is switched off; any other failure is real.
+async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
+    let rows = match backbone_plugin_leads::followups::due(ctx, LEAD_WINDOW_DAYS).await {
+        Ok(rows) => rows,
+        Err(ActionError::Denied | ActionError::PluginDisabled) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(vec![
+        Block::Heading("my-work-leads"),
+        Block::Table {
+            head: vec!["my-work-col-lead", "my-work-col-due"],
+            rows: rows
+                .into_iter()
+                .map(|r| {
+                    vec![
+                        Cell::LinkTo {
+                            text: r.name,
+                            plugin: "leads",
+                            to: format!("lead/{}", r.lead),
+                        },
+                        Cell::Text(r.due_on),
+                    ]
+                })
+                .collect(),
+            empty: "my-work-empty",
+        },
+    ])
+}
+
 /// Candidate pages are walked from the start because the cursors are opaque: page `n` costs
 /// `n + 1` bounded queries, so `n` is capped.
 const MAX_PAGE: usize = 50;
@@ -189,6 +221,7 @@ pub async fn personal(
         None,
     ));
     out.extend(pager("", page_index, page.next_after.is_some()));
+    out.extend(lead_follow_ups(ctx).await?);
     Ok(Screen {
         title: "my-work-title",
         blocks: out,

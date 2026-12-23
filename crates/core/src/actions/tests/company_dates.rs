@@ -333,6 +333,7 @@ async fn access_company_dates_refuses_unavailable_authority_and_revoked_access(p
             scope: Scope::Own,
             session_id: None,
             consumer: None,
+            signed_source: None,
         };
         assert_eq!(
             bad_access.company_dates(&mut tx).await,

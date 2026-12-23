@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id AS \"id!\" FROM person p\n           WHERE p.company_id=$1 AND p.status='active' AND p.anonymized_at IS NULL\n             AND EXISTS (SELECT 1 FROM person_capability c\n                         WHERE c.person_id=p.id AND c.capability='leads.edit' AND c.scope <> 'off')\n             AND NOT EXISTS (SELECT 1 FROM person_capability c\n                             WHERE c.person_id=p.id AND c.scope='off'\n                               AND c.capability IN ('leads.edit','leads.view'))\n           ORDER BY (p.id > COALESCE($2, '00000000-0000-0000-0000-000000000000'::uuid)) DESC, p.id\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "14703ca3bdf44d4f602fa01718508c8e8c6e0b10267c4213ddac764da693fd89"
+}
