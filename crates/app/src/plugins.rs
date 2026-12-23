@@ -113,9 +113,9 @@ pub fn start_whatsapp_outbound(pool: PgPool) -> std::io::Result<()> {
                 .map_err(|_| std::io::Error::other("auth.config"))
         })?;
     tokio::spawn(async move {
-        let sender = backbone_plugin_whatsapp::outbound::StandIn::new();
+        let stand_in = backbone_plugin_whatsapp::outbound::StandIn::new();
         loop {
-            match backbone_plugin_whatsapp::outbound::deliver_once(&pool, &key, &sender).await {
+            match whatsapp_pass(&pool, &key, &stand_in).await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(_) => eprintln!("whatsapp.pass_failed"),
@@ -124,6 +124,26 @@ pub fn start_whatsapp_outbound(pool: PgPool) -> std::io::Result<()> {
         }
     });
     Ok(())
+}
+
+/// One send. A company switched to `live` with a token is sent through Meta's Graph API
+/// (`META_GRAPH_BASE` may point at a stand-in for Meta); every other company is handed to the
+/// stand-in, which sends nothing.
+async fn whatsapp_pass(
+    pool: &PgPool,
+    key: &backbone_core::actions::intake::FieldKey,
+    stand_in: &backbone_plugin_whatsapp::outbound::StandIn,
+) -> Result<bool, backbone_core::actions::ActionError> {
+    use backbone_plugin_whatsapp::outbound::{GraphSender, deliver_once, live_target};
+    if let Some(target) = live_target(pool, key).await? {
+        let base = std::env::var("META_GRAPH_BASE")
+            .unwrap_or_else(|_| crate::graph::DEFAULT_BASE.to_owned());
+        let base = format!("{}/{}", base.trim_end_matches('/'), target.phone_number_id);
+        if let Ok(graph) = crate::graph::GraphClient::new(&base, &target.token) {
+            return deliver_once(pool, key, &GraphSender::new(&graph)).await;
+        }
+    }
+    deliver_once(pool, key, stand_in).await
 }
 
 /// Open the file stores named by `FILES_DIR` (uploads are off when it is unset) and, every ten

@@ -2,16 +2,18 @@
 //! [`Sender`], and records the outcome. Both steps are system actions (decision 0046); the
 //! network sits between them, never inside a database transaction.
 //!
-//! The only sender today is [`StandIn`], which records what would have been sent. A real Meta
-//! sender arrives with the credentials; until then a company switched to `live` gets a plain
-//! `live_not_available` failure instead of a message.
+//! Two senders: [`StandIn`] records what would have been sent, and [`GraphSender`] posts to
+//! Meta through the shared Graph seam. The app builds the second only for a company switched
+//! to `live` that has a token; otherwise a `live` company gets a plain `live_not_available`.
 use crate::phone;
 use backbone_core::actions::{
     Access, Action, ActionError, AuthorityKind, Event, Scope, Tx, Validate, intake::FieldKey,
     run_system,
 };
 use backbone_core::db::PgPool;
+use backbone_core::graph::{Graph, GraphError, Method};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -101,6 +103,96 @@ impl Sender for StandIn {
             }
         }
     }
+}
+
+/// Sends through Meta's Graph API over the shared [`Graph`] seam (decision 0046). The graph
+/// transport is built for one phone number (its base address ends with the phone number id),
+/// so the path here is just `messages`. Nothing builds this until a token is configured.
+pub struct GraphSender<'g> {
+    graph: &'g dyn Graph,
+}
+
+impl<'g> GraphSender<'g> {
+    pub fn new(graph: &'g dyn Graph) -> Self {
+        Self { graph }
+    }
+}
+
+fn payload(message: &Outgoing<'_>) -> Value {
+    match &message.template {
+        Some(t) => {
+            let parameters: Vec<Value> = t
+                .params
+                .iter()
+                .map(|p| json!({"type": "text", "text": p}))
+                .collect();
+            let mut template = json!({"name": t.name, "language": {"code": t.language}});
+            if !parameters.is_empty() {
+                template["components"] = json!([{"type": "body", "parameters": parameters}]);
+            }
+            json!({"messaging_product": "whatsapp", "to": message.to,
+                   "type": "template", "template": template})
+        }
+        None => json!({"messaging_product": "whatsapp", "to": message.to,
+                       "type": "text", "text": {"body": message.body}}),
+    }
+}
+
+impl Sender for GraphSender<'_> {
+    fn handles_live(&self) -> bool {
+        true
+    }
+
+    async fn send(&self, message: &Outgoing<'_>) -> Result<String, Failure> {
+        let body = payload(message);
+        match self
+            .graph
+            .call(Method::Post, "messages", &[], Some(&body))
+            .await
+        {
+            Ok(answer) => answer["messages"][0]["id"]
+                .as_str()
+                .map(str::to_owned)
+                // Meta took the request but gave no id: do not send it twice.
+                .ok_or(Failure::Final("no_message_id")),
+            Err(GraphError::Network) => Err(Failure::Retry("network")),
+            Err(GraphError::Status(429)) => Err(Failure::Retry("rate_limited")),
+            Err(GraphError::Status(s)) if s >= 500 => Err(Failure::Retry("meta_unavailable")),
+            Err(GraphError::Status(_)) => Err(Failure::Final("rejected")),
+            Err(GraphError::Config) => Err(Failure::Final("not_configured")),
+            Err(GraphError::Body) => Err(Failure::Final("bad_answer")),
+        }
+    }
+}
+
+/// What the worker needs to send for a company switched to `live`.
+pub struct LiveTarget {
+    pub phone_number_id: String,
+    pub token: zeroize::Zeroizing<String>,
+}
+
+/// The live target, if a company is switched to `live` and has a token. The token is opened
+/// here, in the worker, and nowhere else.
+pub async fn live_target(pool: &PgPool, key: &FieldKey) -> Result<Option<LiveTarget>, ActionError> {
+    let row = sqlx::query!(
+        r#"SELECT company_id, phone_number_id, token_sealed AS "token_sealed!"
+           FROM whatsapp_setting WHERE mode='live' AND token_sealed IS NOT NULL LIMIT 1"#
+    )
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let clear = key
+        .open(
+            crate::settings::TOKEN_PURPOSE,
+            row.company_id,
+            &row.token_sealed,
+        )
+        .map_err(|_| ActionError::Storage)?;
+    let token = String::from_utf8(clear.to_vec()).map_err(|_| ActionError::Storage)?;
+    Ok(Some(LiveTarget {
+        phone_number_id: row.phone_number_id,
+        token: zeroize::Zeroizing::new(token),
+    }))
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]

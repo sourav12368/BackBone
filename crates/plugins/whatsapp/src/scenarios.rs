@@ -737,3 +737,106 @@ async fn the_inbox_and_a_send_work_as_the_app_role(pool: PgPool) {
         .unwrap();
     assert_eq!(screen.title, "whatsapp-title");
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_live_company_with_a_token_sends_through_the_graph_seam(pool: PgPool) {
+    use crate::outbound::{GraphSender, live_target};
+    use backbone_core::graph::{GraphError, StandIn as Meta};
+    let s = setup(&pool).await;
+    let key = key();
+    // No token yet: nothing to send through.
+    assert!(live_target(&pool, &key).await.unwrap().is_none());
+    let company = settings::company(&ctx(&pool, &ADMIN_HASH)).await.unwrap();
+    settings::save(
+        &ctx(&pool, &ADMIN_HASH),
+        &key,
+        company,
+        SaveInput {
+            phone_number_id: NUMBER_ID.into(),
+            business_account_id: "200000000001".into(),
+            token_sealed: None,
+            verify_token_hash: None,
+            intake_source: Some(s.source),
+            mode: "live".into(),
+        },
+        Some("page-token-123"),
+        None,
+    )
+    .await
+    .unwrap();
+    let target = live_target(&pool, &key).await.unwrap().unwrap();
+    assert_eq!(target.phone_number_id, NUMBER_ID);
+    assert_eq!(&*target.token, "page-token-123");
+
+    let contact = run::<OptIn>(
+        &ctx(&pool, &AGENT_HASH),
+        opt_in_input(Number::new(&key, "+44 7700 900123").unwrap()),
+    )
+    .await
+    .unwrap();
+    let send = || async {
+        run::<SendTemplate>(
+            &ctx(&pool, &AGENT_HASH),
+            TemplateInput {
+                contact,
+                template: s.template,
+                params: vec!["Ann".into()],
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let first = send().await;
+    let meta = Meta::new();
+    meta.reply(Ok(json!({"messages": [{"id": "wamid.ABC"}]})));
+    assert!(
+        deliver_once(&pool, &key, &GraphSender::new(&meta))
+            .await
+            .unwrap()
+    );
+    let calls = meta.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, "messages");
+    let body = calls[0].body.clone().unwrap();
+    assert_eq!(body["to"], "447700900123");
+    assert_eq!(body["type"], "template");
+    assert_eq!(
+        body["template"]["components"][0]["parameters"][0]["text"],
+        "Ann"
+    );
+    let (status, provider): (String, Option<String>) =
+        sqlx::query_as("SELECT status, provider_id FROM whatsapp_message WHERE id=$1")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), provider.as_deref()),
+        ("sent", Some("wamid.ABC"))
+    );
+
+    // Meta refusing the message is final; an outage is retried.
+    let second = send().await;
+    meta.reply(Err(GraphError::Status(400)));
+    deliver_once(&pool, &key, &GraphSender::new(&meta))
+        .await
+        .unwrap();
+    let failure: Option<String> =
+        sqlx::query_scalar("SELECT failure FROM whatsapp_message WHERE id=$1")
+            .bind(second)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(failure.as_deref(), Some("rejected"));
+    let third = send().await;
+    meta.reply(Err(GraphError::Status(503)));
+    deliver_once(&pool, &key, &GraphSender::new(&meta))
+        .await
+        .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM whatsapp_message WHERE id=$1")
+        .bind(third)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "queued");
+}

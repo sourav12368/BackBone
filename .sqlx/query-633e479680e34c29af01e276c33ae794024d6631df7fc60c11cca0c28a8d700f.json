@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT company_id, phone_number_id, token_sealed AS \"token_sealed!\"\n           FROM whatsapp_setting WHERE mode='live' AND token_sealed IS NOT NULL LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "company_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_setting",
+            "name": "company_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "phone_number_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_setting",
+            "name": "phone_number_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "token_sealed!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_setting",
+            "name": "token_sealed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "633e479680e34c29af01e276c33ae794024d6631df7fc60c11cca0c28a8d700f"
+}
