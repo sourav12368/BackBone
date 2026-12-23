@@ -145,7 +145,7 @@ pub async fn run_history(ctx: &Ctx<'_>) -> Result<Vec<RunLine>, ActionError> {
                 to_char(r.created_at AT TIME ZONE c.timezone, 'YYYY-MM-DD HH24:MI'),
                 r.status, r.outcome, r.error_code
          FROM automation_run r
-         JOIN automation_rule u ON u.id = r.rule_id
+         JOIN automation_rule u ON u.id = r.rule_id AND u.company_id = r.company_id
          JOIN company c ON c.id = r.company_id
          WHERE r.company_id=$1
            AND ($4='all' OR u.created_by=$3
@@ -202,7 +202,8 @@ pub async fn dead_letters(ctx: &Ctx<'_>) -> Result<Vec<DeadLetterLine>, ActionEr
                 to_char(d.created_at AT TIME ZONE c.timezone, 'YYYY-MM-DD HH24:MI'),
                 d.error_code
          FROM automation_dead_letter d
-         JOIN automation_rule u ON u.id = d.rule_id
+         JOIN automation_rule u ON u.id = d.rule_id AND u.company_id = d.company_id
+         JOIN automation_run a ON a.id = d.run_id AND a.company_id = d.company_id AND a.rule_id = d.rule_id
          JOIN company c ON c.id = d.company_id
          WHERE d.company_id=$1 AND d.dismissed_at IS NULL
            AND ($4='all' OR u.created_by=$3
@@ -234,7 +235,10 @@ pub async fn dead_letters(ctx: &Ctx<'_>) -> Result<Vec<DeadLetterLine>, ActionEr
 /// For the screen and the tests: rules and dead letters need no session.
 pub async fn open_dead_letter_count(pool: &PgPool, company: Uuid) -> Result<i64, ActionError> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM automation_dead_letter WHERE company_id=$1 AND dismissed_at IS NULL",
+        "SELECT count(*) FROM automation_dead_letter d
+         JOIN automation_rule u ON u.id = d.rule_id AND u.company_id = d.company_id
+         JOIN automation_run a ON a.id = d.run_id AND a.company_id = d.company_id AND a.rule_id = d.rule_id
+         WHERE d.company_id=$1 AND d.dismissed_at IS NULL",
     )
     .bind(company)
     .fetch_one(pool)

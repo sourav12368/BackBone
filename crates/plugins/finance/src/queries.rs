@@ -533,17 +533,6 @@ pub async fn customer_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<CustomerDetail, 
     })
 }
 
-/// One invoice row of the export: id, kind, status, number, currency, total, bill-to.
-type ExportInvoice = (
-    Uuid,
-    String,
-    String,
-    Option<String>,
-    String,
-    i64,
-    Option<String>,
-);
-
 /// Maximum rows returned per section of a customer export before refusing with `TooLarge`.
 const EXPORT_ROW_LIMIT: i64 = 10_000;
 
@@ -552,92 +541,69 @@ const EXPORT_ROW_LIMIT: i64 = 10_000;
 /// All reads happen inside one authorized, company-scoped transaction.
 /// One the caller may not see, or from another company, is `NotFound`.
 pub async fn customer_export(ctx: &Ctx<'_>, id: Uuid) -> Result<serde_json::Value, ActionError> {
-    use serde_json::json;
     let mut tx = ctx.pool.begin().await?;
     let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
     let company = access.company_id(&mut tx).await?;
-    let r = sqlx::query(
-        "SELECT i.id, i.name, i.email, i.address, i.country, i.vat_number, i.reverse_charge,
-                i.erased_at IS NOT NULL AS erased
-         FROM finance_customer i
-         WHERE i.id = $3 AND i.company_id = $4 AND ($2 = 'all' OR i.owner_id = $1
-           OR ($2 = 'team' AND EXISTS (
-                SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
-                WHERE a.person_id = $1 AND b.person_id = i.owner_id)))",
+    // READ COMMITTED gives each statement a new snapshot. Authorize the complete
+    // set of owners and build all three sections in one statement, so a newly
+    // added invoice cannot bypass the check via its bill-to copy or email.
+    // No customer row means NotFound. A NULL payload means a size limit was hit.
+    let payload = sqlx::query_scalar::<_, Option<String>>(
+        "WITH customer AS (
+             SELECT c.id, c.name, c.email, c.address, c.country, c.vat_number, c.reverse_charge,
+                    c.erased_at IS NOT NULL AS erased
+             FROM finance_customer c
+             WHERE c.id = $3 AND c.company_id = $4
+               AND ($2 = 'all' OR NOT EXISTS (
+                   SELECT 1 FROM (
+                       SELECT c.owner_id
+                       UNION ALL
+                       SELECT owner_id FROM finance_estimate WHERE customer_id = $3 AND company_id = $4
+                       UNION ALL
+                       SELECT owner_id FROM finance_invoice WHERE customer_id = $3 AND company_id = $4
+                   ) owners
+                   WHERE owners.owner_id <> $1 AND NOT ($2 = 'team' AND EXISTS (
+                       SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                       WHERE a.person_id = $1 AND b.person_id = owners.owner_id
+                   ))
+               ))
+         ), estimates AS (
+             SELECT id, created_at, status, currency, gross_minor AS total_minor, valid_until::text, note
+             FROM finance_estimate WHERE company_id = $4 AND customer_id = $3
+             ORDER BY created_at, id LIMIT $5
+         ), invoices AS (
+             SELECT id, created_at, kind, status, number, currency, gross_minor AS total_minor, bill_to
+             FROM finance_invoice WHERE company_id = $4 AND customer_id = $3
+             ORDER BY created_at, id LIMIT $5
+         ), emails AS (
+             SELECT e.id, e.created_at, e.invoice_id AS invoice, e.to_address AS recipient, e.status
+             FROM finance_invoice_email e JOIN invoices i ON i.id = e.invoice_id
+             ORDER BY e.created_at, e.id LIMIT $5
+         )
+         SELECT CASE WHEN (SELECT count(*) FROM estimates) = $5
+                       OR (SELECT count(*) FROM invoices) = $5
+                       OR (SELECT count(*) FROM emails) = $5 THEN NULL
+             ELSE json_build_object(
+                 'customer', customer,
+                 'estimates', (SELECT coalesce(json_agg(to_jsonb(e) - 'created_at' ORDER BY e.created_at, e.id), '[]') FROM estimates e),
+                 'invoices', (SELECT coalesce(json_agg(to_jsonb(i) - 'created_at' ORDER BY i.created_at, i.id), '[]') FROM invoices i),
+                 'emails', (SELECT coalesce(json_agg(json_build_object(
+                     'id', e.id, 'invoice', e.invoice, 'to', e.recipient, 'status', e.status
+                 ) ORDER BY e.created_at, e.id), '[]') FROM emails e)
+             )::text END
+         FROM customer",
     )
     .bind(access.actor)
     .bind(scope_name(access.scope))
     .bind(id)
     .bind(company)
+    .bind(EXPORT_ROW_LIMIT + 1)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or(ActionError::NotFound)?;
-    let customer = CustomerDetail {
-        id: r.try_get("id")?,
-        name: r.try_get("name")?,
-        email: r.try_get("email")?,
-        address: r.try_get("address")?,
-        country: r.try_get("country")?,
-        vat_number: r.try_get("vat_number")?,
-        reverse_charge: r.try_get("reverse_charge")?,
-        erased: r.try_get("erased")?,
-    };
-    let fetch_cap = EXPORT_ROW_LIMIT + 1;
-    let estimates: Vec<(Uuid, String, String, i64, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, status, currency, gross_minor, valid_until::text, note
-         FROM finance_estimate WHERE company_id = $1 AND customer_id = $2
-         ORDER BY created_at, id LIMIT $3",
-    )
-    .bind(company)
-    .bind(id)
-    .bind(fetch_cap)
-    .fetch_all(&mut *tx)
-    .await?;
-    if estimates.len() as i64 > EXPORT_ROW_LIMIT {
-        return Err(ActionError::TooLarge);
-    }
-    let invoices: Vec<ExportInvoice> = sqlx::query_as(
-        "SELECT id, kind, status, number, currency, gross_minor, bill_to
-         FROM finance_invoice WHERE company_id = $1 AND customer_id = $2
-         ORDER BY created_at, id LIMIT $3",
-    )
-    .bind(company)
-    .bind(id)
-    .bind(fetch_cap)
-    .fetch_all(&mut *tx)
-    .await?;
-    if invoices.len() as i64 > EXPORT_ROW_LIMIT {
-        return Err(ActionError::TooLarge);
-    }
-    let emails: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT e.id, e.invoice_id::text, e.to_address, e.status
-         FROM finance_invoice_email e JOIN finance_invoice i ON i.id = e.invoice_id
-         WHERE i.company_id = $1 AND i.customer_id = $2
-         ORDER BY e.created_at, e.id LIMIT $3",
-    )
-    .bind(company)
-    .bind(id)
-    .bind(fetch_cap)
-    .fetch_all(&mut *tx)
-    .await?;
-    if emails.len() as i64 > EXPORT_ROW_LIMIT {
-        return Err(ActionError::TooLarge);
-    }
+    .ok_or(ActionError::NotFound)?
+    .ok_or(ActionError::TooLarge)?;
     tx.commit().await?;
-    Ok(json!({
-        "customer": customer,
-        "estimates": estimates.iter().map(|e| json!({
-            "id": e.0, "status": e.1, "currency": e.2, "total_minor": e.3,
-            "valid_until": e.4, "note": e.5,
-        })).collect::<Vec<_>>(),
-        "invoices": invoices.iter().map(|i| json!({
-            "id": i.0, "kind": i.1, "status": i.2, "number": i.3, "currency": i.4,
-            "total_minor": i.5, "bill_to": i.6,
-        })).collect::<Vec<_>>(),
-        "emails": emails.iter().map(|e| json!({
-            "id": e.0, "invoice": e.1, "to": e.2, "status": e.3,
-        })).collect::<Vec<_>>(),
-    }))
+    serde_json::from_str(&payload).map_err(|_| ActionError::Storage)
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]

@@ -20,7 +20,7 @@ use crate::totals::Currency;
 use backbone_core::actions::{ActionError, Ctx, run};
 use backbone_core::screens::{
     Block, Cell, DownloadFile, DownloadFuture, FieldKind, FileHooks, FormField, PendingUpload,
-    Screen, ScreenActionFuture, ScreenFuture, UploadFuture,
+    Screen, ScreenActionFuture, ScreenFuture, UploadFuture, write_private,
 };
 use uuid::Uuid;
 
@@ -1134,7 +1134,6 @@ fn upload<'a>(
 /// immediately after opening, so nothing stays on disk even if writing fails.
 fn download<'a>(ctx: &'a Ctx<'a>, id: &'a str) -> DownloadFuture<'a> {
     Box::pin(async move {
-        use std::io::{Seek, Write};
         let invoice: Uuid = id.parse().map_err(|_| ActionError::NotFound)?;
         let kit = crate::kit().ok_or(ActionError::Storage)?;
         let (number, pdf) = crate::queries::invoice_pdf_with_number(ctx, invoice, kit).await?;
@@ -1143,10 +1142,8 @@ fn download<'a>(ctx: &'a Ctx<'a>, id: &'a str) -> DownloadFuture<'a> {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&path).map_err(|_| ActionError::Storage)?;
-        let _ = std::fs::remove_file(&path);
-        file.write_all(&pdf).map_err(|_| ActionError::Storage)?;
-        file.rewind().map_err(|_| ActionError::Storage)?;
+        let file = options.open(&path).map_err(|_| ActionError::Storage)?;
+        let file = write_private(file, &path, &pdf)?;
         Ok(DownloadFile {
             name: number,
             content_type: "application/pdf",

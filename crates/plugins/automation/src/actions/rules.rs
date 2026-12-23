@@ -277,7 +277,8 @@ impl Action for DismissDeadLetter {
         let company = access.company_id(tx).await?;
         let owner: Uuid = sqlx::query_scalar(
             "SELECT r.created_by FROM automation_dead_letter d
-             JOIN automation_rule r ON r.id = d.rule_id
+             JOIN automation_rule r ON r.id = d.rule_id AND r.company_id = d.company_id
+             JOIN automation_run a ON a.id = d.run_id AND a.company_id = d.company_id AND a.rule_id = d.rule_id
              WHERE d.id=$1 AND d.company_id=$2 AND d.dismissed_at IS NULL FOR UPDATE OF d",
         )
         .bind(input.id)

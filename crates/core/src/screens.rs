@@ -251,6 +251,36 @@ pub struct PendingUpload {
     pub size_bytes: i64,
 }
 
+/// Write a generated download only after its newly created, private file has
+/// been unlinked. Even an error while writing must leave no named copy.
+pub fn write_private(
+    mut file: std::fs::File,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<std::fs::File, ActionError> {
+    use std::io::{Seek, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(unix)]
+    {
+        let opened = file.metadata().map_err(|_| ActionError::Storage)?;
+        let named = path.symlink_metadata().map_err(|_| ActionError::Storage)?;
+        if !opened.is_file() || opened.dev() != named.dev() || opened.ino() != named.ino() {
+            return Err(ActionError::Storage);
+        }
+    }
+    std::fs::remove_file(path).map_err(|_| ActionError::Storage)?;
+    // Refuse a second hard link or a path replacement during unlink.
+    #[cfg(unix)]
+    if file.metadata().map_err(|_| ActionError::Storage)?.nlink() != 0 {
+        return Err(ActionError::Storage);
+    }
+    file.write_all(bytes).map_err(|_| ActionError::Storage)?;
+    file.rewind().map_err(|_| ActionError::Storage)?;
+    Ok(file)
+}
+
 /// A ready file opened for reading.
 #[derive(Debug)]
 pub struct DownloadFile {
