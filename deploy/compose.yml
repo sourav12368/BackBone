@@ -35,13 +35,28 @@ services:
       PGHOST: db
       PGPASSWORD: ${POSTGRES_PASSWORD}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Generate the app database password}
+  # UNTESTED on a real Docker host (as is everything below that mentions files or clamd).
+  files-init:
+    image: busybox:1.37
+    command: ["sh", "-c", "chown 65532:65532 /srv/files && chmod 0700 /srv/files"]
+    volumes:
+      - files:/srv/files
+  clamd:
+    image: clamav/clamav:1.4
+    volumes:
+      - clamd_socket:/run/clamav
+      - clamd_signatures:/var/lib/clamav
   app:
     image: backbone-local:dev
     pull_policy: never
     depends_on:
       grants:
         condition: service_completed_successfully
+      files-init:
+        condition: service_completed_successfully
     environment:
+      FILES_DIR: /srv/files
+      SCAN_SOCKET: /run/clamd/clamd.sock
       DATABASE_URL: postgres://app:${APP_DB_PASSWORD}@db/postgres
       LISTEN_ADDR: 0.0.0.0:8080
       FIELD_KEY: ${FIELD_KEY:?Provide the original field encryption key}
@@ -51,7 +66,12 @@ services:
       BRAND_KIT: ${BRAND_KIT:-default}
     volumes:
       - ../brand:/srv/brand:ro
+      - files:/srv/files
+      - clamd_socket:/run/clamd:ro
     ports:
       - "127.0.0.1:8080:8080"
 volumes:
   pgdata:
+  files:
+  clamd_socket:
+  clamd_signatures:

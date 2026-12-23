@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(\n                          SELECT 1 FROM \"group\" g\n                          JOIN person creator ON creator.id = g.created_by\n                          WHERE g.id=$1 AND creator.company_id=$3\n                      ) AS \"group!\",\n                      EXISTS(\n                          SELECT 1 FROM person WHERE id=$2 AND company_id=$3 AND anonymized_at IS NULL\n                      ) AS \"person!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "group!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "person!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "fdee2885c7f3e79aaf5f5d40985e8539608547ba8fefdcffe0a9815e2af48ecf"
+}

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO people_holiday (id, created_by, company_id, country, on_date, name)\n             VALUES ($1,$2,$3,$4,$5::text::date,$6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bpchar",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a9ca6f409e8d5a470f557882cc69ed2d64c273be697418c9d9db452b97722ce"
+}

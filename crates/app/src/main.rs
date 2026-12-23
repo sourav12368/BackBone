@@ -1,4 +1,22 @@
 use backbone_core::db;
+#[cfg(test)]
+mod audit_per_action_tests;
+#[cfg(test)]
+mod automation_tests;
+mod graph;
+mod intake;
+#[cfg(test)]
+mod lead_follow_up_tests;
+#[cfg(test)]
+mod log_labels_tests;
+mod meta_leads;
+#[cfg(test)]
+mod overdue_flow_tests;
+mod plugins;
+#[cfg(test)]
+mod scheduled_duties_tests;
+#[cfg(test)]
+mod whatsapp_lead_tests;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -25,7 +43,7 @@ async fn start() -> std::io::Result<()> {
         .await
         .map_err(|_| std::io::Error::other("db.connect"))?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("migrate")) {
-        return db::migrate(&pool)
+        return plugins::migrate_all(&pool)
             .await
             .map_err(|_| std::io::Error::other("db.migrate"));
     }
@@ -37,8 +55,35 @@ async fn start() -> std::io::Result<()> {
     }
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(addr).await?;
-    let routes = backbone_web::router(pool.clone())?;
-    backbone_worker::start(pool)?;
+    plugins::register_screens();
+    plugins::register_calls()?;
+    let field_key = std::env::var("FIELD_KEY")
+        .map_err(|_| std::io::Error::other("auth.config"))
+        .and_then(|k| {
+            backbone_core::actions::intake::FieldKey::from_hex(&k)
+                .map_err(|_| std::io::Error::other("auth.config"))
+        })?;
+    let field_key_hex = std::env::var("FIELD_KEY").unwrap_or_default();
+    if let Ok(copy) = backbone_core::actions::intake::FieldKey::from_hex(&field_key_hex) {
+        backbone_core::actions::intake::install_field_key(copy);
+    }
+    let meta_key = backbone_core::actions::intake::FieldKey::from_hex(&field_key_hex)
+        .map_err(|_| std::io::Error::other("auth.config"))?;
+    let meta = meta_leads::routes_from_env(pool.clone(), meta_key)?;
+    let mut routes =
+        backbone_web::router(pool.clone())?.merge(intake::routes(pool.clone(), field_key));
+    if let Some(meta) = meta {
+        routes = routes.merge(meta);
+    }
+    // Intake and Meta routes are merged here, so the baseline headers go on the whole router.
+    let routes = backbone_web::harden(routes);
+    backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
+    plugins::start_finance_mail(pool.clone());
+    plugins::start_finance_schedule(pool.clone());
+    plugins::start_files(pool.clone()).map_err(|_| std::io::Error::other("files.stores"))?;
+    plugins::start_digest_delivery(pool.clone())?;
+    plugins::start_whatsapp_outbound(pool.clone())?;
+    plugins::start_scheduler(pool);
     axum::serve(
         listener,
         routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),

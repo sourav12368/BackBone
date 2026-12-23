@@ -1,9 +1,17 @@
-use axum::{Router, http::StatusCode, routing::get};
+use axum::{
+    Router,
+    http::{HeaderValue, StatusCode},
+    response::Response,
+    routing::get,
+};
 #[cfg(test)]
 mod http_tests;
 mod sessions;
-use axum::{body::Bytes, http::header};
+#[cfg(test)]
+use axum::body::Bytes;
+use axum::http::header;
 use backbone_core::brand::Kit;
+pub use sessions::shell;
 use std::sync::Arc;
 
 pub fn load_kit() -> Result<Kit, &'static str> {
@@ -15,6 +23,7 @@ pub fn load_kit() -> Result<Kit, &'static str> {
     )
 }
 
+#[cfg(test)]
 fn assets(kit: &Kit) -> Router {
     let css = Bytes::copy_from_slice(kit.css.as_bytes());
     let mut routes = Router::new().route(
@@ -47,43 +56,76 @@ fn assets(kit: &Kit) -> Router {
     routes
 }
 
+/// What a browser should be told about every response, whatever produced it, including
+/// errors, redirects, JSON and downloads. Pages and assets that set their own value keep it
+/// (a board page needs `script-src 'self'`); a response that sets nothing gets the strictest
+/// default. Without this, a 404 or a body-limit refusal would leave the browser to guess.
+const BASELINE: [(header::HeaderName, &str); 3] = [
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::REFERRER_POLICY, "same-origin"),
+    (
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    ),
+];
+
+async fn baseline_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in BASELINE {
+        if !headers.contains_key(&name) {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+    }
+    response
+}
+
+/// Put the baseline headers on every response of `router`. Idempotent, so it is safe to apply
+/// to a router that is later merged into a larger one that applies it again.
+pub fn harden(router: Router) -> Router {
+    router.layer(axum::middleware::map_response(baseline_headers))
+}
+
 fn liveness() -> Router {
     Router::new().route("/healthz", get(async || StatusCode::OK))
 }
 
 pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
     let kit = load_kit().map_err(std::io::Error::other)?;
-    Ok(liveness()
-        .merge(assets(&kit))
-        .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
-        .route(
-            "/assets/app.css",
-            get(async || {
-                let path = if cfg!(debug_assertions) {
-                    "crates/web/assets/dist/app.css"
-                } else {
-                    "assets/app.css"
-                };
-                let bytes = tokio::fs::read(path)
+    Ok(harden(
+        liveness()
+            .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
+            .route(
+                "/assets/app.css",
+                get(async || {
+                    let path = if cfg!(debug_assertions) {
+                        "crates/web/assets/dist/app.css"
+                    } else {
+                        "assets/app.css"
+                    };
+                    let bytes = tokio::fs::read(path)
+                        .await
+                        .map_err(|_| StatusCode::NOT_FOUND)?;
+                    Ok::<_, StatusCode>((
+                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                        bytes,
+                    ))
+                }),
+            )
+            .route(
+                "/readyz",
+                get(move || async move {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        backbone_core::db::ready(&pool),
+                    )
                     .await
-                    .map_err(|_| StatusCode::NOT_FOUND)?;
-                Ok::<_, StatusCode>(([(header::CONTENT_TYPE, "text/css; charset=utf-8")], bytes))
-            }),
-        )
-        .route(
-            "/readyz",
-            get(move || async move {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    backbone_core::db::ready(&pool),
-                )
-                .await
-                {
-                    Ok(true) => StatusCode::OK,
-                    _ => StatusCode::SERVICE_UNAVAILABLE,
-                }
-            }),
-        ))
+                    {
+                        Ok(true) => StatusCode::OK,
+                        _ => StatusCode::SERVICE_UNAVAILABLE,
+                    }
+                }),
+            ),
+    ))
 }
 
 #[cfg(test)]

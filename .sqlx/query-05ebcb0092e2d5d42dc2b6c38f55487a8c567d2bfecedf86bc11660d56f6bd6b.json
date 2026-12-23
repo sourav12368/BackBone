@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM outbox_message WHERE\n           (state='sent' AND sent_at<clock_timestamp()-make_interval(days=>$1))\n        OR (state='failed' AND updated_at<clock_timestamp()-make_interval(days=>$2))\n         ORDER BY updated_at LIMIT 100",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "outbox_message",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "05ebcb0092e2d5d42dc2b6c38f55487a8c567d2bfecedf86bc11660d56f6bd6b"
+}

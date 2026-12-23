@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id_number_enc FROM people_employee WHERE id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id_number_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "people_employee",
+            "name": "id_number_enc"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "e572dac5a8930a4765ff888e1b32164c3504bd39b6b5d05c6965eea6ba8620f0"
+}

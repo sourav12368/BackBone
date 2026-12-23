@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.person_id FROM people_leave_request r\n         JOIN person me ON me.id = $1 AND me.company_id = r.company_id\n         WHERE r.id = $2 AND r.status = 'pending'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "person_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_leave_request",
+            "name": "person_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c852a83176a927615a95236aeebd057c3290c88e15a0cbf1cff8dd968e758aea"
+}

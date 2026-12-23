@@ -241,3 +241,26 @@ Run the isolated HTTPS workflow before rollout. On staging, stop the
 service and then the probe separately. Confirm a real operator receives
 each alert and recovery. Record only event type and time. Never forward
 raw proxy, application or database logs.
+
+## File uploads (attachments)
+
+Task attachments (decisions 0034 and 0038) need two settings. Without either, uploads are
+refused and nothing else changes.
+
+- `FILES_DIR`: a directory on one volume that only the app's user can use (mode `0700`). The
+  app creates `staging/` and `objects/` inside it, also `0700`. Both must be on the same
+  volume (the move is a same-volume atomic rename). Back it up with the database: a restored
+  database without its objects leaves attachments that cannot be opened.
+- `SCAN_SOCKET`: the path of a clamd unix socket the app can reach. Every file is scanned
+  before anyone can open it; with no scanner, a refusing one or one that takes over 30 seconds,
+  the upload is refused and the attachment is dropped (fails closed). No scanner ships in
+  `deploy/compose.yml`; running one (for example a clamd container sharing a socket volume)
+  and keeping its signatures current is the operator's job and a precondition for turning
+  uploads on.
+
+The app releases reservations that never received bytes after an hour, and every ten minutes
+removes objects older than an hour that no attachment row points to (an upload that was
+moved but never published). Each session may upload at most 8 files a minute; the ninth gets
+a "too many" refusal. `FILES_DIR` and `SCAN_SOCKET` are not yet in `deploy/compose.yml` or
+`deploy/production.yml`: the volume, the scanner container and the shared socket volume still
+have to be added and drilled on a real Docker host.

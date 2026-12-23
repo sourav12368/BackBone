@@ -3,4 +3,11 @@
 @source "../../plugins";
 @plugin "daisyui" {
   themes: false;
+  exclude: loading;
+}
+
+/* The pages allow only images from this site, so the texture daisyUI draws as an inline image
+   would be refused by the browser on every button. Our themes do not use it. */
+:root:root {
+  --fx-noise: none;
 }

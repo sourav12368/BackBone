@@ -1,0 +1,89 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, period, status, revision, stale, preparers FROM payroll_run\n         WHERE id=$1 AND company_id=$2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "period",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "period"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "stale",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "stale"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "preparers",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "preparers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "faa4238bec8e5fcc807b08ae30e7bf39aeed2d2c5bc9b3bf62532217156a374a"
+}

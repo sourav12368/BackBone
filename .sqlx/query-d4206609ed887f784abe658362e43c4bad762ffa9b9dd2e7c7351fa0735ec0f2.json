@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_stage SET name=$1, kind=$2, position=$3, updated_at=now() WHERE id=$4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d4206609ed887f784abe658362e43c4bad762ffa9b9dd2e7c7351fa0735ec0f2"
+}

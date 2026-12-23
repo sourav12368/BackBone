@@ -26,11 +26,28 @@ services:
       LISTEN_ADDR: 0.0.0.0:8080
       PUBLIC_ORIGIN: https://${DOMAIN:?}
       BRAND_KIT: ${BRAND_KIT:?}
+      # UNTESTED on a real Docker host: attachments (decisions 0034 and 0038). Without a scanner
+      # the app refuses every upload, so a failing clamd fails closed.
+      FILES_DIR: /srv/files
+      SCAN_SOCKET: /run/clamd/clamd.sock
     volumes:
       - ./start.sh:/start:ro
+      - /var/lib/install/files:/srv/files
+      - clamd_socket:/run/clamd:ro
       - /etc/install/mounts/field:/run/field:ro
       - /etc/install/mounts/app:/run/app:ro
       - /var/lib/install/brand:/srv/brand:ro
+  # UNTESTED on a real Docker host. The virus scanner for attachments. Check before relying on it:
+  # the socket appears as /run/clamav/clamd.sock inside this container, the app (uid 65532) can
+  # open it (socket mode), signatures update (needs outbound access to the ClamAV mirrors) and
+  # `scan_and_promote` refuses an EICAR test file. The scanner must stay on the same host: the
+  # app talks to it over a unix socket only.
+  clamd:
+    <<: *runtime
+    image: clamav/clamav:1.4
+    volumes:
+      - clamd_socket:/run/clamav
+      - clamd_signatures:/var/lib/clamav
   green:
     extends: {service: blue}
     profiles: [ops]
@@ -69,3 +86,5 @@ services:
 volumes:
   certificates:
   proxy_config:
+  clamd_socket:
+  clamd_signatures:

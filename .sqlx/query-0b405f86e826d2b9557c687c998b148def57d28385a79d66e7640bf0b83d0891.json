@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE projects_attachment SET unlinked_at=clock_timestamp(), unlinked_by=$2\n             WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0b405f86e826d2b9557c687c998b148def57d28385a79d66e7640bf0b83d0891"
+}

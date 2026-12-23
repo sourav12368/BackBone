@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO my_work_occurrence (duty_id, local_date, duty_revision, task_id)\n             VALUES ($1, $2::text::date, $3, $4)\n             ON CONFLICT (duty_id, local_date) DO NOTHING\n             RETURNING task_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "my_work_occurrence",
+            "name": "task_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "214d93297d7d2469157648f2ef1185ab1c6f3b1fcf008ea397df98d968ce5472"
+}

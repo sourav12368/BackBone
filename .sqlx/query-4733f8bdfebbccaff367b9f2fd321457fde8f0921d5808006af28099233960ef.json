@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                    SELECT 1\n                    FROM person p\n                    JOIN person_role pr ON pr.person_id = p.id\n                    JOIN role r ON r.id = pr.role_id\n                    WHERE p.company_id = $1\n                      AND p.id <> $2\n                      AND p.status = 'active'\n                      AND p.anonymized_at IS NULL\n                      AND r.superadmin\n                ) AS \"other!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "other!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4733f8bdfebbccaff367b9f2fd321457fde8f0921d5808006af28099233960ef"
+}

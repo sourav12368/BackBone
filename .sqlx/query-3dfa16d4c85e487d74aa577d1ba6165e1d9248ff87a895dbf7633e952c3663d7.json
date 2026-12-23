@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO projects_task (id, created_by, project_id, assignee_id, title, due_on)\n             VALUES ($1,$2,$3,$4,$5,$6::text::date)\n             ON CONFLICT (id) DO NOTHING\n             RETURNING revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects_task",
+            "name": "revision"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3dfa16d4c85e487d74aa577d1ba6165e1d9248ff87a895dbf7633e952c3663d7"
+}

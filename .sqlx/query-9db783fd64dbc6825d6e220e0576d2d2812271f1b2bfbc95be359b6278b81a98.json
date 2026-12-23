@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT 1 AS \"present!\"\n            FROM audit_entry a\n            LEFT JOIN person actor_p ON actor_p.id = a.actor\n            LEFT JOIN person subject_p ON subject_p.id = a.subject\n            WHERE a.id = $1\n              AND (\n                  (a.actor IS NOT NULL AND actor_p.company_id = $2\n                   AND (subject_p.id IS NULL OR subject_p.company_id = $2))\n                  OR\n                  (a.actor IS NULL AND (subject_p.company_id = $2 OR a.subject = $2))\n              )\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "present!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9db783fd64dbc6825d6e220e0576d2d2812271f1b2bfbc95be359b6278b81a98"
+}

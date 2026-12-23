@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id\n                WHERE pr.person_id = $1 AND r.superadmin\n            ) AS \"owner!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2ead07f50c09143f6561c88e4f9b489f05a27f78a3872e28c55df234a4f575e4"
+}

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.superadmin\n                 FROM role r\n                 JOIN person creator ON creator.id = r.created_by\n                 WHERE r.id = $1 AND creator.company_id = $2\n                 FOR UPDATE OF r",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "superadmin",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "role",
+            "name": "superadmin"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "69c77db3f136f052d08ea6d314720e6b346f8acecf8d308360645b5f5468aae0"
+}

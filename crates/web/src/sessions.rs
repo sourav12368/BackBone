@@ -1,14 +1,16 @@
 use axum::{
     Form, Json, Router,
+    body::Bytes,
     extract::Path,
-    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::FormRejection},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, State, rejection::FormRejection},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
     routing::post,
 };
 use backbone_core::{
-    actions::{self, ActionError, Ctx, plugins, processing, sessions},
+    actions::{self, ActionError, Ctx, brand, breach, dpia, plugins, processing, sessions},
+    brand::BrandOverride,
     db::PgPool,
 };
 use hmac::{Hmac, Mac};
@@ -24,7 +26,9 @@ use std::{
 use zeroize::Zeroizing;
 
 const COOKIE: &str = "__Host-session";
+const THEME_COOKIE: &str = "__Host-theme";
 mod screens;
+pub mod shell;
 
 struct Auth {
     kit: Arc<backbone_core::brand::Kit>,
@@ -35,6 +39,8 @@ struct Auth {
     requests: Mutex<Attempts>,
     confirmations: Mutex<Attempts>,
     exports: Mutex<Attempts>,
+    erasures: Mutex<Attempts>,
+    uploads: Mutex<Attempts>,
 }
 
 struct Attempts {
@@ -90,6 +96,7 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
     let mut key = Zeroizing::new([0; 32]);
     let encoded = Zeroizing::new(std::env::var("FIELD_KEY").map_err(|_| invalid())?);
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    backbone_core::fields::install(&key).map_err(|_| invalid())?;
     build(pool, kit, origin, key)
 }
 
@@ -107,7 +114,7 @@ pub(crate) fn build(
             window: VecDeque::new(),
         })
     };
-    Ok(Router::new()
+    let regular = Router::new()
         .route("/api/plugins", get(menu).post(toggle))
         .route("/api/plugins/{id}", get(plugin))
         .route("/", get(screens::login))
@@ -132,8 +139,69 @@ pub(crate) fn build(
             "/gdpr/processing-register.csv",
             get(download_processing_register),
         )
+        .route("/gdpr/breach-register.csv", get(download_breach_register))
+        .route(
+            "/gdpr/breach-register.pdf",
+            get(download_breach_register_pdf),
+        )
+        .route("/gdpr/dpia-register.csv", get(download_dpia_register))
+        .route("/menu", get(screens::menu))
+        .route("/admin/people", get(screens::people))
+        .route("/admin/people/invite", post(screens::invite_person))
+        .route(
+            "/admin/people/{id}/deactivate",
+            post(screens::deactivate_person),
+        )
+        .route("/admin/people/{id}/erase", post(screens::erase_person))
+        .route("/admin/roles", get(screens::roles_screen))
+        .route("/admin/roles/save", post(screens::save_role))
+        .route("/admin/roles/assign", post(screens::assign_role))
+        .route("/admin/groups", get(screens::groups_screen))
+        .route("/admin/groups/save", post(screens::save_group))
+        .route("/admin/groups/member", post(screens::set_group_member))
+        .route(
+            "/admin/plugins",
+            get(screens::plugins_screen).post(screens::switch_role_plugin),
+        )
+        .route(
+            "/admin/view-as",
+            get(screens::view_as_screen).post(screens::preview_view_as),
+        )
+        .route("/admin/activity", get(screens::activity))
+        .route("/admin/gdpr", get(screens::gdpr_tools))
+        .route("/admin/gdpr/retention", get(screens::gdpr_retention))
+        .route("/app/{id}", get(screens::plugin_home))
+        // A form without a `back` page is sent here, so it has to open the plugin home too.
+        .route("/app/{id}/", get(screens::plugin_home))
+        .route("/app/{id}/download/{item}", get(screens::plugin_download))
+        .route("/app/{id}/{*page}", get(screens::plugin_page))
+        .route("/assets/board.js", get(board_js))
+        .route("/assets/theme.css", get(theme_css))
+        .route("/assets/logo.png", get(logo_png))
+        .route("/theme", post(switch_theme))
         .route("/sign-out", post(sign_out))
-        .layer(DefaultBodyLimit::max(8192))
+        .layer(DefaultBodyLimit::max(8192));
+    // A posted screen form can carry a pasted file (a CSV import is up to 1 MiB, and form
+    // encoding can triple that), so these routes take more than the rest.
+    let screen_form_routes = Router::new()
+        .route("/app/{id}/do/{action}", post(screens::plugin_do))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024));
+    let brand_routes = Router::new()
+        .route(
+            "/admin/brand",
+            get(screens::brand).post(screens::save_brand),
+        )
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
+    // One file of at most MAX_UPLOAD_BYTES plus its fields and framing.
+    let upload_routes = Router::new()
+        .route("/app/{id}/upload", post(screens::plugin_upload))
+        .layer(DefaultBodyLimit::max(
+            backbone_core::upload::MAX_UPLOAD_BYTES as usize + 64 * 1024,
+        ));
+    Ok(regular
+        .merge(screen_form_routes)
+        .merge(brand_routes)
+        .merge(upload_routes)
         .with_state(Arc::new(Auth {
             kit,
             pool,
@@ -143,7 +211,69 @@ pub(crate) fn build(
             requests: limit(),
             confirmations: limit(),
             exports: limit(),
+            erasures: limit(),
+            uploads: limit(),
         })))
+}
+
+async fn effective_brand(auth: &Auth, headers: &HeaderMap) -> Result<BrandOverride, StatusCode> {
+    let hash = session_hash(headers).ok();
+    brand::effective(&auth.pool, hash.as_ref())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn theme_css(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let overrides = effective_brand(&auth, &headers).await?;
+    let css = auth
+        .kit
+        .theme_css(overrides.accent_colour.as_deref())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Bytes::from(css),
+    )
+        .into_response())
+}
+
+/// The one script of the board (decision 0039): drag and drop over forms that already work
+/// without it. Static, served from this origin, never built from data.
+async fn board_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("board.js"),
+    )
+        .into_response()
+}
+
+async fn logo_png(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let overrides = effective_brand(&auth, &headers).await?;
+    let Some(bytes) = auth.kit.effective_logo(Some(&overrides)) else {
+        return Ok((StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response());
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Bytes::copy_from_slice(bytes),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -190,7 +320,8 @@ fn plugin_failure(error: ActionError) -> StatusCode {
     match error {
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::PluginDisabled => StatusCode::NOT_FOUND,
-        ActionError::Invalid => StatusCode::BAD_REQUEST,
+        ActionError::Invalid | ActionError::Refused(_) => StatusCode::BAD_REQUEST,
+        ActionError::Conflict => StatusCode::CONFLICT,
         _ => StatusCode::FORBIDDEN,
     }
 }
@@ -277,7 +408,7 @@ async fn sign_in(
     Ok(cookie(&token, 28800))
 }
 
-fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, StatusCode> {
     let mut found = None;
     for raw in headers.get_all(header::COOKIE) {
         for part in raw
@@ -285,14 +416,83 @@ fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
             .map_err(|_| StatusCode::BAD_REQUEST)?
             .split(';')
         {
-            if let Some((COOKIE, value)) = part.trim().split_once('=')
+            if let Some((cookie_name, value)) = part.trim().split_once('=')
+                && cookie_name == name
                 && found.replace(value).is_some()
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
         }
     }
-    found.ok_or(StatusCode::UNAUTHORIZED)
+    Ok(found)
+}
+
+fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    cookie_value(headers, COOKIE)?.ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub(super) fn theme_cookie(headers: &HeaderMap) -> Option<shell::Theme> {
+    cookie_value(headers, THEME_COOKIE)
+        .ok()
+        .flatten()
+        .and_then(shell::Theme::from_value)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeForm {
+    theme: String,
+    next: Option<String>,
+}
+
+fn safe_return_path(next: Option<&str>) -> &str {
+    match next {
+        Some(path)
+            if path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.contains('\\')
+                && path.len() <= 128
+                && !path
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) =>
+        {
+            path
+        }
+        _ => "/menu",
+    }
+}
+
+async fn switch_theme(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<ThemeForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let hash = session_hash(&headers)?;
+    plugins::menu(&Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    })
+    .await
+    .map_err(failure)?;
+    let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let theme = shell::Theme::from_value(&input.theme).ok_or(StatusCode::BAD_REQUEST)?;
+    let target = safe_return_path(input.next.as_deref());
+    let cookie = HeaderValue::from_str(&format!(
+        "{THEME_COOKIE}={}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
+        theme.as_str()
+    ))
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let location = HeaderValue::from_str(target).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::LOCATION, location),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response())
 }
 
 async fn sign_out(
@@ -490,10 +690,96 @@ fn export_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), 
     }
 }
 
+/// Counts one upload against the session's allowance (eight a minute).
+fn upload_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), StatusCode> {
+    if auth
+        .uploads
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &hex::encode(hash))
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
 async fn download_processing_register(
     State(auth): State<Arc<Auth>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+) -> Response {
+    register_download(
+        auth,
+        peer,
+        headers,
+        "text/csv; charset=utf-8",
+        "processing-register.csv",
+        |ctx| Box::pin(async move { processing::export_csv(&ctx).await.map(String::into_bytes) }),
+    )
+    .await
+}
+
+async fn download_breach_register(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    register_download(
+        auth,
+        peer,
+        headers,
+        "text/csv; charset=utf-8",
+        "breach-register.csv",
+        |ctx| Box::pin(async move { breach::export_csv(&ctx).await.map(String::into_bytes) }),
+    )
+    .await
+}
+
+async fn download_breach_register_pdf(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let kit = Arc::clone(&auth.kit);
+    register_download(
+        auth,
+        peer,
+        headers,
+        "application/pdf",
+        "breach-register.pdf",
+        move |ctx| Box::pin(async move { breach::export_pdf(&ctx, &kit).await }),
+    )
+    .await
+}
+
+async fn download_dpia_register(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    register_download(
+        auth,
+        peer,
+        headers,
+        "text/csv; charset=utf-8",
+        "dpia-register.csv",
+        |ctx| Box::pin(async move { dpia::export_csv(&ctx).await.map(String::into_bytes) }),
+    )
+    .await
+}
+
+type DownloadFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, ActionError>> + Send + 'a>>;
+
+/// One rate-limited, no-store download for a company register.
+async fn register_download(
+    auth: Arc<Auth>,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    content_type: &'static str,
+    filename: &'static str,
+    export: impl for<'a> FnOnce(Ctx<'a>) -> DownloadFuture<'a>,
 ) -> Response {
     let hash = match session_hash(&headers) {
         Ok(hash) => hash,
@@ -502,19 +788,9 @@ async fn download_processing_register(
     if let Err(status) = export_allowed(&auth, peer, &hash) {
         return screens::export_refused(auth, status).await;
     }
-    match register_csv(&auth, &hash).await {
-        Ok(response) => response,
-        Err(StatusCode::PAYLOAD_TOO_LARGE) => {
-            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
-        }
-        Err(status) => status.into_response(),
-    }
-}
-
-async fn register_csv(auth: &Auth, hash: &[u8; 32]) -> Result<Response, StatusCode> {
-    let csv = processing::export_csv(&Ctx {
+    let body = export(Ctx {
         pool: &auth.pool,
-        session_hash: hash,
+        session_hash: &hash,
     })
     .await
     .map_err(|error| match error {
@@ -523,20 +799,26 @@ async fn register_csv(auth: &Auth, hash: &[u8; 32]) -> Result<Response, StatusCo
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::Invalid => StatusCode::BAD_REQUEST,
         _ => StatusCode::FORBIDDEN,
-    })?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"processing-register.csv\"",
-            ),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        csv,
-    )
-        .into_response())
+    });
+    match body {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, content_type.to_owned()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+            screens::export_refused(auth, StatusCode::PAYLOAD_TOO_LARGE).await
+        }
+        Err(status) => status.into_response(),
+    }
 }
 
 async fn download_export(

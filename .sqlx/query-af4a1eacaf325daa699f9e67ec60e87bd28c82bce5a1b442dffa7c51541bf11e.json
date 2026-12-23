@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.kind FROM leads_stage s JOIN leads_lead l ON l.pipeline_id=s.pipeline_id\n             WHERE s.id=$1 AND l.id=$2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leads_stage",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "af4a1eacaf325daa699f9e67ec60e87bd28c82bce5a1b442dffa7c51541bf11e"
+}

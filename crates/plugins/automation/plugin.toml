@@ -15,5 +15,11 @@ section = "plugin-automation"
 icon = "automation"
 
 [events]
-publishes = ["rule.run_finished"]
-listens = []
+publishes = ["rule.run_finished", "rule.changed"]
+# What a rule may start on. Each kind needs a handler in the app's event registry.
+listens = [
+  "task.completed", "task.overdue", "project.created",
+  "lead.created", "lead.stage_changed", "followup.due", "followup.missed",
+  "employee.joined", "leave.requested", "leave.decided",
+  "invoice.issued", "payment.received", "invoice.overdue",
+]

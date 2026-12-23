@@ -1,0 +1,97 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.display_name, c.phone_tail, c.lead_id,\n                  COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS \"open!\",\n                  EXISTS(SELECT 1 FROM marketing_suppression s\n                         WHERE s.company_id=c.company_id AND s.channel='whatsapp'\n                           AND s.identifier_hash=c.phone_hash) AS \"stopped!\",\n                  to_char(m.created_at AT TIME ZONE co.timezone, 'YYYY-MM-DD HH24:MI') AS last_at,\n                  m.body AS \"last_text?\"\n           FROM whatsapp_contact c\n           JOIN company co ON co.id = c.company_id\n           LEFT JOIN LATERAL (SELECT created_at, body FROM whatsapp_message\n                              WHERE contact_id = c.id ORDER BY created_at DESC, id DESC LIMIT 1) m ON true\n           WHERE c.company_id = $1\n           ORDER BY m.created_at DESC NULLS LAST, c.id\n           LIMIT 200",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "display_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "phone_tail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "phone_tail"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "lead_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "lead_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "open!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "stopped!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "last_at",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_text?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_message",
+            "name": "body"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      null,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "ad32a853a4ae400755a60eade358a04210bf871e27435bef35f4ca25eece30d5"
+}

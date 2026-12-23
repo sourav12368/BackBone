@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT body, param_count FROM whatsapp_template\n             WHERE id=$1 AND company_id=$2 AND status='approved'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "body",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_template",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "param_count",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_template",
+            "name": "param_count"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "36324ac1500696e86f857923fe81964f1e841b522da00a413f749443d250b117"
+}

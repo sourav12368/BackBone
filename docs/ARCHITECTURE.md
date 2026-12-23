@@ -12,7 +12,7 @@ Meta Lead Ads webhook ─────────▶           ├─ web: Axum 
 WhatsApp Cloud API webhook ────▶           ├─ core: auth, people, roles, permissions, actions, events, audit
                                            ├─ plugins: my_work, projects, leads, people, payroll,
                                            │           whatsapp, finance, automation, reports
-                                           └─ worker: events, schedules, outbound email/WhatsApp
+                                           └─ worker: events, schedules, outbound email/WhatsApp (email through one shared queue, decision 0045)
                                                 │
                                    PostgreSQL ◀─┘   files volume   SMTP   WhatsApp Cloud API
                                         │

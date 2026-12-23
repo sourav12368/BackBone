@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO my_work_task_projection\n         (id, created_by, company_id, task_id, revision, assignee_id, due_on, removed_at)\n         VALUES ($1, $2, $3, $4, $5, $6, $7::text::date, CASE WHEN $8 THEN now() ELSE NULL END)\n         ON CONFLICT (company_id, task_id) DO UPDATE\n         SET revision = EXCLUDED.revision,\n             assignee_id = EXCLUDED.assignee_id,\n             due_on = EXCLUDED.due_on,\n             removed_at = EXCLUDED.removed_at,\n             updated_at = now()\n         WHERE my_work_task_projection.revision < EXCLUDED.revision\n         RETURNING revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "my_work_task_projection",
+            "name": "revision"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a3940006ef8ae84c5b11542c9cc7a0551eadca84603acb9e803a04d026fd4b30"
+}

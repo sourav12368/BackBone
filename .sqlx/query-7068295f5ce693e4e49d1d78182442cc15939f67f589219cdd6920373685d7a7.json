@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id, s.person_id, s.salary_enc FROM payroll_salary s\n             JOIN person p ON p.id=s.person_id\n             WHERE s.company_id=$1 AND p.company_id=$1 AND p.status='active' AND p.anonymized_at IS NULL\n             ORDER BY s.person_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "payroll_salary",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "person_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "payroll_salary",
+            "name": "person_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "salary_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "payroll_salary",
+            "name": "salary_enc"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7068295f5ce693e4e49d1d78182442cc15939f67f589219cdd6920373685d7a7"
+}

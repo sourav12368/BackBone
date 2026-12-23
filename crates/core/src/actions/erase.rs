@@ -115,12 +115,22 @@ impl Action for Erase {
         if access.scope != Scope::All || input.target == access.actor {
             return Err(ActionError::Denied);
         }
+        let actor_company = sqlx::query_scalar::<_, Uuid>(
+            "SELECT company_id FROM person
+             WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        )
+        .bind(access.actor)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
         let (exists, protected) = sqlx::query_as::<_, (bool, bool)>(
-            "SELECT EXISTS (SELECT 1 FROM person WHERE id=$1 AND anonymized_at IS NULL),
+            "SELECT EXISTS (SELECT 1 FROM person
+                            WHERE id=$1 AND company_id=$2 AND anonymized_at IS NULL),
                     EXISTS (SELECT 1 FROM person_role pr JOIN role r ON r.id=pr.role_id
                             WHERE pr.person_id=$1 AND r.superadmin)",
         )
         .bind(input.target)
+        .bind(actor_company)
         .fetch_one(&mut **tx)
         .await?;
         if !exists || protected {
@@ -148,9 +158,13 @@ impl Action for Erase {
             .await
             .map_err(|_| ActionError::StepUp)?;
         let email = sqlx::query_scalar::<_, String>(
-            "SELECT email FROM person WHERE id=$1 AND anonymized_at IS NULL FOR UPDATE",
+            "SELECT email FROM person
+             WHERE id=$1 AND anonymized_at IS NULL
+               AND company_id=(SELECT company_id FROM person WHERE id=$2)
+             FOR UPDATE",
         )
         .bind(target)
+        .bind(access.actor)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::Denied)?;
@@ -203,6 +217,10 @@ impl Action for Erase {
         }
 
         sqlx::query("DELETE FROM password_reset WHERE person_id=$1")
+            .bind(target)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM sign_in_lock WHERE person_id=$1")
             .bind(target)
             .execute(&mut **tx)
             .await?;
@@ -282,10 +300,22 @@ impl Action for SetHold {
         if access.scope != Scope::All || input.target == access.actor {
             return Err(ActionError::Denied);
         }
+        let actor_company = sqlx::query_scalar::<_, Uuid>(
+            "SELECT company_id FROM person
+             WHERE id=$1 AND status='active' AND anonymized_at IS NULL",
+        )
+        .bind(access.actor)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ActionError::Denied)?;
         let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM person WHERE id=$1 AND anonymized_at IS NULL)",
+            "SELECT EXISTS (
+                SELECT 1 FROM person
+                WHERE id=$1 AND company_id=$2 AND anonymized_at IS NULL
+            )",
         )
         .bind(input.target)
+        .bind(actor_company)
         .fetch_one(&mut **tx)
         .await?;
         if !exists {

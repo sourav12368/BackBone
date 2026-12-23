@@ -1,9 +1,17 @@
-//! Deliver password reset messages without exposing SMTP errors to logs.
-use backbone_core::{actions::reset, db::PgPool};
+//! Deliver password reset messages and consume durable event deliveries without exposing payloads or SMTP errors to logs.
+use backbone_core::{
+    actions::{
+        outbox::{self, Template as Queued},
+        reset,
+    },
+    db::PgPool,
+};
 use fluent_bundle::{FluentBundle, FluentResource};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox};
 use std::{io, time::Duration};
 use zeroize::Zeroizing;
+
+pub mod events;
 
 fn invalid() -> io::Error {
     io::Error::other("mail.config")
@@ -13,6 +21,8 @@ struct Template {
     from: Mailbox,
     subject: String,
     body: String,
+    approval_subject: String,
+    approval_body: String,
 }
 impl Template {
     fn new(from: &str) -> io::Result<Self> {
@@ -40,6 +50,8 @@ impl Template {
             from: from.parse().map_err(|_| invalid())?,
             subject: text("reset-subject")?,
             body: text("reset-body")?,
+            approval_subject: text("approval-link-subject")?,
+            approval_body: text("approval-link-body")?,
         })
     }
     fn message(&self, email: &str, code: &str) -> io::Result<Message> {
@@ -50,6 +62,70 @@ impl Template {
             .body(format!("{}\r\n\r\n{}", self.body, code))
             .map_err(|_| invalid())
     }
+    fn queued_message(&self, email: &str, queued: &Queued, origin: &str) -> io::Result<Message> {
+        let Queued::ApprovalLink { path_with_token } = queued;
+        Message::builder()
+            .from(self.from.clone())
+            .to(Mailbox::new(None, email.parse().map_err(|_| invalid())?))
+            .subject(&self.approval_subject)
+            .body(format!(
+                "{}\r\n\r\n{origin}{path_with_token}",
+                self.approval_body
+            ))
+            .map_err(|_| invalid())
+    }
+}
+
+/// The site address links in email start with: `https://` anywhere, or `http://localhost` for
+/// development. Anything else is refused so a token is never mailed over plain http.
+fn public_origin(value: &str) -> Option<&str> {
+    let (secure, rest) = match value.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => (false, value.strip_prefix("http://")?),
+    };
+    let (host, port) = rest.split_once(':').unwrap_or((rest, ""));
+    let host_ok = !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    let port_ok = port.bytes().all(|c| c.is_ascii_digit()) && port.len() <= 5;
+    (host_ok && port_ok && (secure || host == "localhost")).then_some(value)
+}
+
+/// Send one queued message and settle it. Returns whether a message was handled. Failures are
+/// recorded as short codes; no address, link or server text is logged.
+async fn deliver_queued<T: AsyncTransport + Sync>(
+    pool: &PgPool,
+    template: &Template,
+    relay: &T,
+    origin: &str,
+) -> Result<bool, backbone_core::actions::ActionError> {
+    let Some(delivery) = outbox::claim(pool).await? else {
+        return Ok(false);
+    };
+    let code = match (public_origin(origin), &delivery.template) {
+        (None, _) => Some("origin_config"),
+        (Some(origin), queued) => match template.queued_message(&delivery.email, queued, origin) {
+            Err(_) => Some("message_invalid"),
+            Ok(message) => {
+                match tokio::time::timeout(Duration::from_secs(30), relay.send(message)).await {
+                    Ok(Ok(_)) => None,
+                    _ => Some("send_failed"),
+                }
+            }
+        },
+    };
+    match code {
+        None => outbox::finish_sent(pool, delivery).await?,
+        Some(code) => {
+            eprintln!("mail.outbox_failed");
+            outbox::finish_failed(pool, delivery, code).await?
+        }
+    }
+    Ok(true)
 }
 
 async fn send_delivery<T: AsyncTransport + Sync>(
@@ -67,13 +143,18 @@ async fn send_delivery<T: AsyncTransport + Sync>(
 }
 
 pub fn start(pool: PgPool) -> io::Result<()> {
+    start_with_handlers(pool, events::default_registry()?)
+}
+
+pub fn start_with_handlers(pool: PgPool, registry: events::HandlerRegistry) -> io::Result<()> {
+    events::start_with(pool.clone(), registry, events::WorkerConfig::default())?;
     let host = std::env::var("SMTP_RELAY").unwrap_or_default();
     let from = std::env::var("SMTP_FROM").unwrap_or_default();
     if host.is_empty() && from.is_empty() {
         eprintln!("mail.disabled");
         tokio::spawn(async move {
             loop {
-                if reset::cleanup(&pool).await.is_err() {
+                if reset::cleanup(&pool).await.is_err() || outbox::cleanup(&pool).await.is_err() {
                     eprintln!("mail.cleanup_failed");
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -99,6 +180,24 @@ pub fn start(pool: PgPool) -> io::Result<()> {
     let mut key = Zeroizing::new([0u8; 32]);
     let encoded = Zeroizing::new(std::env::var("FIELD_KEY").map_err(|_| invalid())?);
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    backbone_core::fields::install(&key).map_err(|_| invalid())?;
+    let origin = std::env::var("PUBLIC_ORIGIN").unwrap_or_default();
+    let outbox_pool = pool.clone();
+    let outbox_template = Template::new(&from)?;
+    let outbox_relay = relay.clone();
+    tokio::spawn(async move {
+        loop {
+            if outbox::cleanup(&outbox_pool).await.is_err() {
+                eprintln!("mail.cleanup_failed");
+            }
+            match deliver_queued(&outbox_pool, &outbox_template, &outbox_relay, &origin).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => eprintln!("mail.outbox_failed"),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
     tokio::spawn(async move {
         loop {
             if reset::cleanup(&pool).await.is_err() {
@@ -127,6 +226,31 @@ pub fn start(pool: PgPool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_must_be_https_or_local_development() {
+        for ok in [
+            "https://app.example.invalid",
+            "https://app.example.invalid:8443",
+            "http://localhost",
+            "http://localhost:8080",
+        ] {
+            assert_eq!(public_origin(ok), Some(ok));
+        }
+        for bad in [
+            "",
+            "http://app.example.invalid",
+            "http://localhost.evil.example",
+            "https://",
+            "https://a@b.example",
+            "https://app.example.invalid/",
+            "https://app.example.invalid/x",
+            "ftp://x.example",
+            "https://app.example.invalid:80a",
+        ] {
+            assert_eq!(public_origin(bad), None, "{bad}");
+        }
+    }
     #[tokio::test]
     async fn sink_receives_only_addressed_message() {
         let template = Template::new("sender@example.invalid").unwrap();
@@ -296,5 +420,138 @@ mod tests {
         assert!(!stored_metadata.contains(EMAIL));
         assert!(!stored_metadata.contains(&first_code));
         assert!(!stored_metadata.contains(&failed_code));
+    }
+
+    async fn outbox_fixture(pool: &PgPool) -> uuid::Uuid {
+        backbone_core::fields::install_test_key();
+        sqlx::raw_sql(
+            "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+             VALUES ('00000000-0000-0000-0000-000000000002','00000000-0000-7000-8000-000000000001',
+                     'Worker test','UTC','GBP',1,'GB');
+             INSERT INTO person (id,company_id,created_by,name,email,status)
+             VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',
+                     '00000000-0000-7000-8000-000000000001','Approver','approver@example.invalid','active');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let id = uuid::Uuid::now_v7();
+        let sealed = backbone_core::fields::seal(
+            "outbox_message",
+            "payload_enc",
+            id,
+            b"/app/people/approve/abcdef0123",
+        )
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO outbox_message (id,created_by,company_id,recipient_id,template,payload_enc)
+             VALUES ($1,'00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',
+                     '00000000-0000-0000-0000-000000000001','approval_link',$2)",
+        )
+        .bind(id)
+        .bind(sealed)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn message_state(pool: &PgPool) -> (String, i16, Option<String>) {
+        sqlx::query_as("SELECT state,attempts,last_error_code FROM outbox_message")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn queued_approval_link_is_sent_to_the_current_address_with_an_absolute_link(
+        pool: PgPool,
+    ) {
+        outbox_fixture(&pool).await;
+        let template = Template::new("sender@example.invalid").unwrap();
+        let sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        assert!(
+            deliver_queued(&pool, &template, &sink, "https://app.example.invalid")
+                .await
+                .unwrap()
+        );
+        let messages = sink.messages().await;
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].1.contains("To: approver@example.invalid"));
+        assert!(
+            messages[0]
+                .1
+                .contains("https://app.example.invalid/app/people/approve/abcdef0123")
+        );
+        assert_eq!(message_state(&pool).await, ("sent".into(), 1, None));
+        assert!(
+            !deliver_queued(&pool, &template, &sink, "https://app.example.invalid")
+                .await
+                .unwrap()
+        );
+        assert_eq!(sink.messages().await.len(), 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn failed_sends_are_retried_then_marked_failed_with_a_code(pool: PgPool) {
+        outbox_fixture(&pool).await;
+        let template = Template::new("sender@example.invalid").unwrap();
+        let sink = lettre::transport::stub::AsyncStubTransport::new_error();
+        for _ in 0..3 {
+            assert!(
+                deliver_queued(&pool, &template, &sink, "https://app.example.invalid")
+                    .await
+                    .unwrap()
+            );
+            sqlx::query("UPDATE outbox_message SET next_attempt=clock_timestamp()")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            message_state(&pool).await,
+            ("failed".into(), 3, Some("send_failed".into()))
+        );
+        assert!(
+            !deliver_queued(&pool, &template, &sink, "https://app.example.invalid")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn an_insecure_origin_sends_nothing_and_records_origin_config(pool: PgPool) {
+        outbox_fixture(&pool).await;
+        let template = Template::new("sender@example.invalid").unwrap();
+        let sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        deliver_queued(&pool, &template, &sink, "http://app.example.invalid")
+            .await
+            .unwrap();
+        assert!(sink.messages().await.is_empty());
+        assert_eq!(
+            message_state(&pool).await,
+            ("queued".into(), 1, Some("origin_config".into()))
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn an_inactive_recipient_is_failed_without_sending(pool: PgPool) {
+        outbox_fixture(&pool).await;
+        sqlx::query("UPDATE person SET status='inactive'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let template = Template::new("sender@example.invalid").unwrap();
+        let sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        assert!(
+            !deliver_queued(&pool, &template, &sink, "https://app.example.invalid")
+                .await
+                .unwrap()
+        );
+        assert!(sink.messages().await.is_empty());
+        assert_eq!(
+            message_state(&pool).await,
+            ("failed".into(), 0, Some("recipient_inactive".into()))
+        );
     }
 }

@@ -1,5 +1,18 @@
 use super::*;
 
+mod activity;
+mod breach_register;
+mod company_dates;
+mod deliveries;
+mod dpia_register;
+mod events;
+mod files;
+mod managed_staff;
+mod outbox;
+mod projects_view_all;
+mod rule_authority;
+mod scheduler;
+
 const ACTOR: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
 
@@ -694,6 +707,135 @@ async fn person_erasure_requires_all_scope_and_protects_self_and_owner(pool: PgP
             .await
             .unwrap();
     assert_eq!(audits, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn person_erasure_refuses_a_target_in_another_company(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    // One install holds one company, so a second company only exists in a
+    // restored or merged database. The guard must still hold there.
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company: Uuid = sqlx::query_scalar(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES (gen_random_uuid(),$1,'Other company','UTC','GBP',1,'GB') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let foreign = Uuid::from_u128(3);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$3,'Other person','3@example.invalid','active')",
+    )
+    .bind(foreign)
+    .bind(other_company)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A target in another company is refused without writing anything.
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(foreign, "3@example.invalid", "Foreign target")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // A hold on the foreign target is not disclosed: the answer stays Denied.
+    sqlx::query(
+        "INSERT INTO person_hold (id,created_by,person_id,held,reason)
+         VALUES (gen_random_uuid(),$1,$2,true,'Litigation hold')",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(foreign, "3@example.invalid", "Foreign target")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    sqlx::query(
+        "INSERT INTO person_hold (id,created_by,person_id,held,reason)
+         VALUES (gen_random_uuid(),$1,$2,false,'Hold released')",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A legal-obligation retention rule is not disclosed either.
+    sqlx::query(
+        "INSERT INTO retention_rule
+             (id,created_by,data_type,retention_days,enabled,legal_obligation)
+         VALUES (gen_random_uuid(),$1,'staff_records',3650,true,true)",
+    )
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(foreign, "3@example.invalid", "Foreign target")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // An inactive actor cannot erase, even inside their own company.
+    sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(TARGET, "2@example.invalid", "Employee left the company")
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    // Neither person was written to, and nothing was recorded.
+    let people: Vec<(Uuid, String, Option<String>)> =
+        sqlx::query_as("SELECT id,status,anonymized_at::text FROM person WHERE id=$1 OR id=$2")
+            .bind(TARGET)
+            .bind(foreign)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(people.len(), 2);
+    assert!(
+        people
+            .iter()
+            .all(|(_, status, anonymized)| status == "active" && anonymized.is_none())
+    );
+    let (events, audits, erasures, notifications): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM event),
+            (SELECT count(*) FROM audit_entry),
+            (SELECT count(*) FROM person_erasure),
+            (SELECT count(*) FROM person_erasure_notification)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits, erasures, notifications), (0, 0, 0, 0));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -1527,6 +1669,373 @@ async fn concurrent_deactivation_has_one_winner(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn deactivation_protects_last_owner_and_allows_extra_owner(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    let invited_owner = Uuid::from_u128(3);
+    let second_owner = Uuid::from_u128(4);
+
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $2,company_id,$1,'Invited Owner','invited-owner@example.invalid','invited'
+         FROM person WHERE id=$1",
+    )
+    .bind(ACTOR)
+    .bind(invited_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(invited_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // An invited person with the owner role does not count as an active owner,
+    // so TARGET is still the last active owner and cannot be deactivated.
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Deactivate>(&ctx, TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
+
+    // Adding a second active owner allows deactivating TARGET, then protects the remaining one.
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $2,company_id,$1,'Second Owner','second-owner@example.invalid','active'
+         FROM person WHERE id=$1",
+    )
+    .bind(ACTOR)
+    .bind(second_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(second_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('04',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(second_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    run::<Deactivate>(&ctx, TARGET).await.unwrap();
+    let (target_status, target_sessions): (String, i64) = sqlx::query_as(
+        "SELECT status, (SELECT count(*) FROM session WHERE person_id=$1) FROM person WHERE id=$1",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((target_status.as_str(), target_sessions), ("inactive", 0));
+
+    let after_first = counts(&pool).await;
+    assert_eq!(
+        run::<Deactivate>(&ctx, second_owner).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, after_first);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn deactivation_isolates_companies_and_revokes_sessions_and_resets(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    let target_ctx = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    assert!(consent::list(&target_ctx).await.is_ok());
+
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company: Uuid = sqlx::query_scalar(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES (gen_random_uuid(),$1,'Other','UTC','GBP',1,'GB') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stranger = Uuid::from_u128(10);
+    let stranger_owner = Uuid::from_u128(11);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status) VALUES
+         ($1,$2,$3,'Stranger','stranger@example.invalid','active'),
+         ($4,$2,$3,'Stranger Owner','stranger-owner@example.invalid','active')",
+    )
+    .bind(stranger)
+    .bind(other_company)
+    .bind(ACTOR)
+    .bind(stranger_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(stranger_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('0a',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(stranger)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Another company's staff cannot be deactivated, and another company's active owner
+    // does not weaken this company's last-owner protection.
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<Deactivate>(&ctx, stranger).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<Deactivate>(&ctx, TARGET).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<Deactivate>(&ctx, Uuid::now_v7()).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
+
+    // An erased person is refused too.
+    let erased = Uuid::from_u128(12);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status,anonymized_at)
+         SELECT $1,company_id,$2,'Erased person','erased@example.invalid','inactive',now()
+         FROM person WHERE id=$2",
+    )
+    .bind(erased)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run::<Deactivate>(&ctx, erased).await,
+        Err(ActionError::Denied)
+    );
+
+    // Deactivate a non-owner with pending reset and active sessions; verify both are gone.
+    let staff = Uuid::from_u128(13);
+    let invited = Uuid::from_u128(14);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Staff','staff@example.invalid','active' FROM person WHERE id=$2",
+    )
+    .bind(staff)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Invited','invited@example.invalid','invited' FROM person WHERE id=$2",
+    )
+    .bind(invited)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('0d',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO password_reset (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+         VALUES (gen_random_uuid(),$1,$2,decode(repeat('11',32),'hex'),now()+interval '15 minutes',
+                 convert_to('cipher','UTF8'))",
+    )
+    .bind(ACTOR)
+    .bind(staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let staff_ctx = Ctx {
+        pool: &pool,
+        session_hash: &[0x0d; 32],
+    };
+    assert!(consent::list(&staff_ctx).await.is_ok());
+    run::<Deactivate>(&ctx, staff).await.unwrap();
+    assert_eq!(consent::list(&staff_ctx).await, Err(ActionError::Denied));
+    let resets_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM password_reset WHERE person_id=$1")
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(resets_left, 0);
+
+    run::<Deactivate>(&ctx, invited).await.unwrap();
+    let invited_status: String = sqlx::query_scalar("SELECT status FROM person WHERE id=$1")
+        .bind(invited)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(invited_status, "inactive");
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn deactivation_works_as_the_deployed_app_role(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO password_reset (id,created_by,person_id,code_digest,expires_at,outbox_enc)
+         VALUES (gen_random_uuid(),$1,$2,decode(repeat('22',32),'hex'),now()+interval '15 minutes',
+                 convert_to('cipher','UTF8'))",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let target_ctx = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<Deactivate>(&ctx, ACTOR).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<Deactivate>(&target_ctx, ACTOR).await,
+        Err(ActionError::Denied)
+    );
+
+    run::<Deactivate>(&ctx, TARGET).await.unwrap();
+    assert_eq!(consent::list(&target_ctx).await, Err(ActionError::Denied));
+    let (status, sessions, resets, events, audits): (String, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT status,
+                (SELECT count(*) FROM session WHERE person_id=$1),
+                (SELECT count(*) FROM password_reset WHERE person_id=$1),
+                (SELECT count(*) FROM event WHERE kind='person.deactivated' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_deactivate' AND subject=$1)
+         FROM person WHERE id=$1",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (status.as_str(), sessions, resets, events, audits),
+        ("inactive", 0, 0, 1, 1)
+    );
+
+    // Sole active owner remains protected under the deployed app role too.
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_admin = Uuid::from_u128(20);
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Admin','admin20@example.invalid','active' FROM person WHERE id=$2",
+    )
+    .bind(other_admin)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         SELECT gen_random_uuid(),$2,$1,id FROM role WHERE name='Manager'",
+    )
+    .bind(other_admin)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,decode(repeat('14',32),'hex'),now()+interval '1 hour')",
+    )
+    .bind(other_admin)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin_ctx = Ctx {
+        pool: &app,
+        session_hash: &[0x14; 32],
+    };
+    assert_eq!(
+        run::<Deactivate>(&admin_ctx, ACTOR).await,
+        Err(ActionError::Denied)
+    );
+    assert!(
+        sqlx::query("UPDATE audit_entry SET action='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn reset_cleanup_removes_expired_and_inactive_but_preserves_active_queue(pool: PgPool) {
     let _ctx = fixture(&pool).await;
     let third = Uuid::from_u128(3);
@@ -2308,6 +2817,48 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         ),
     ),
     (
+        "sign_in_lock",
+        Disposition::Excluded(
+            "a failure counter and a lock time for the person's own account, cleared on the next good sign-in and deleted on erasure (decision 0047); security state, not personal content",
+        ),
+    ),
+    (
+        "scheduler_delegation",
+        Disposition::Excluded(
+            "record identifiers and a revision number only; the person's choice to delegate is exported as activity through the audit entry of the saving action",
+        ),
+    ),
+    (
+        "file_object",
+        Disposition::Excluded(
+            "attachment metadata only: size, detected type and state, with no name or contents; created_by is provenance and keeping or removing the bytes is the owner's retention decision",
+        ),
+    ),
+    (
+        "breach_incident",
+        Disposition::Excluded(
+            "company-level register of aggregate counts; created_by and owner_id are provenance, not records about a data subject",
+        ),
+    ),
+    (
+        "breach_incident_revision",
+        Disposition::Excluded(
+            "company-level register history; created_by is provenance, not a record about the person",
+        ),
+    ),
+    (
+        "dpia_record",
+        Disposition::Excluded(
+            "company-level register of categories; created_by, owner_id and approved_by are provenance, not records about a data subject",
+        ),
+    ),
+    (
+        "dpia_record_revision",
+        Disposition::Excluded(
+            "company-level register history; created_by is provenance, not a record about the person",
+        ),
+    ),
+    (
         "processing_activity",
         Disposition::Excluded(
             "company-level register; created_by is provenance, not a record about the person",
@@ -2356,6 +2907,16 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
     (
         "retention_rule",
         Disposition::Excluded("company configuration; created_by is provenance"),
+    ),
+    (
+        "intake_source",
+        Disposition::Excluded("company configuration; created_by is provenance"),
+    ),
+    (
+        "outbox_message",
+        Disposition::Excluded(
+            "outgoing email queue, not a record about the person; it holds no address, the sealed payload is blanked once sent or failed, and rows are removed after 30 or 90 days",
+        ),
     ),
 ];
 
@@ -2465,4 +3026,3242 @@ fn only_dispatch_writes_audit_entries() {
         offenders.is_empty(),
         "audit entries must only be written by dispatch: {offenders:?}"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_switches_are_enforced_warned_and_audited(pool: PgPool) {
+    use plugins::menu;
+    use role_plugins::{RolePlugin, RoleSwitch, SetForRole, for_role, preview};
+    let admin = fixture(&pool).await;
+    sqlx::raw_sql(
+        "UPDATE role SET superadmin=true;
+        INSERT INTO role (id,created_by,name) SELECT gen_random_uuid(),created_by,'Staff' FROM company;
+        INSERT INTO person_role (id,created_by,person_id,role_id)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+        '00000000-0000-0000-0000-000000000002',id FROM role WHERE name='Staff';
+        INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',r.id,c,'all'
+        FROM role r, unnest(ARRAY['my_work.view','leads.view']) c WHERE r.name='Staff';
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',p,true
+        FROM unnest(ARRAY['my_work','leads']) p;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name='Staff'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let owner_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE superadmin")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let staff = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let set = |plugin: &str, available, acknowledged| {
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: plugin.to_owned(),
+                available,
+                acknowledged,
+            },
+        )
+    };
+    assert_eq!(menu(&staff).await.unwrap(), ["leads", "my_work"]);
+
+    // Only the owner role may change switches.
+    assert_eq!(
+        run::<SetForRole>(
+            &staff,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: false,
+            }
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(for_role(&staff, staff_role).await, Err(ActionError::Denied));
+
+    // Restricting a plugin removes it for that role on the server, not just in the menu.
+    set("leads", false, false).await.unwrap();
+    assert_eq!(menu(&staff).await.unwrap(), ["my_work"]);
+    assert!(plugins::route(&staff, "leads").await.is_err());
+    assert_eq!(menu(&admin).await.unwrap(), ["leads", "my_work"]);
+    assert_eq!(
+        for_role(&admin, staff_role)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.plugin == "leads" || p.plugin == "my_work")
+            .collect::<Vec<_>>(),
+        [
+            RolePlugin {
+                plugin: "leads".into(),
+                available: false
+            },
+            RolePlugin {
+                plugin: "my_work".into(),
+                available: true
+            }
+        ]
+    );
+    // Repeating a change is harmless.
+    set("leads", false, false).await.unwrap();
+
+    // Restoring leads while its prerequisite is restricted warns first.
+    set("my_work", false, true).await.unwrap();
+    assert_eq!(
+        preview(&admin, staff_role, "leads", true).await.unwrap(),
+        ["my_work"]
+    );
+    assert_eq!(
+        set("leads", true, false).await,
+        Err(ActionError::Dependencies(vec!["my_work".into()]))
+    );
+    assert_eq!(menu(&staff).await.unwrap(), Vec::<&str>::new());
+    set("my_work", true, false).await.unwrap();
+    set("leads", true, false).await.unwrap();
+
+    // Restricting a prerequisite warns about the plugins that need it.
+    assert_eq!(
+        preview(&admin, staff_role, "my_work", false).await.unwrap(),
+        ["leads"]
+    );
+    assert_eq!(
+        set("my_work", false, false).await,
+        Err(ActionError::Dependencies(vec!["leads".into()]))
+    );
+    assert_eq!(menu(&staff).await.unwrap(), ["leads", "my_work"]);
+
+    // Bad input changes nothing.
+    assert_eq!(set("core", false, true).await, Err(ActionError::Invalid));
+    assert_eq!(set("nope", false, true).await, Err(ActionError::Invalid));
+    assert_eq!(
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: owner_role,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            }
+        )
+        .await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<SetForRole>(
+            &admin,
+            RoleSwitch {
+                role_id: Uuid::now_v7(),
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            }
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.plugin_role_set'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 5);
+}
+
+/// Run the deployed grant script's GRANT and REVOKE statements, then connect as `app`.
+async fn deployed_app_pool(pool: &PgPool) -> PgPool {
+    use sqlx::postgres::PgPoolOptions;
+    let script = include_str!("../../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    let statements: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--") && !l.starts_with('\\'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for statement in statements.split(';') {
+        let statement = statement.trim();
+        if statement.starts_with("GRANT") || statement.starts_with("REVOKE") {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_switches_work_as_the_deployed_app_role(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    let admin = fixture(&pool).await;
+    sqlx::raw_sql(
+        "UPDATE role SET superadmin=true;
+        INSERT INTO role (id,created_by,name) SELECT gen_random_uuid(),created_by,'Staff' FROM company;
+        INSERT INTO plugin_state (id,created_by,plugin,enabled)
+        SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',p,true
+        FROM unnest(ARRAY['my_work','leads']) p;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let staff_role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name='Staff'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let app = deployed_app_pool(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let set = |available| {
+        run::<SetForRole>(
+            &ctx,
+            RoleSwitch {
+                role_id: staff_role,
+                plugin: "leads".into(),
+                available,
+                acknowledged: false,
+            },
+        )
+    };
+    let denies = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM role_deny WHERE role_id=$1 AND capability='leads.view'",
+        )
+        .bind(staff_role)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    set(false).await.unwrap();
+    assert_eq!(denies().await, 1);
+    // Repeating is a no-op that still succeeds under the app grants.
+    set(false).await.unwrap();
+    assert_eq!(denies().await, 1);
+    set(true).await.unwrap();
+    assert_eq!(denies().await, 0);
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='plugin.role_changed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.plugin_role_set'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((events, audits), (3, 3));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_plugin_queries_and_switches_isolate_companies(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole, board, for_role, preview, roles as role_choices};
+    let admin = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let local_role = run::<roles::Save>(&admin, role_input(None, "Local Staff", &[]))
+        .await
+        .unwrap();
+
+    // Set up a second company with its own owner, member, and role.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = Uuid::now_v7();
+    let foreign_owner = Uuid::now_v7();
+    let foreign_staff = Uuid::now_v7();
+    let foreign_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Foreign Co','UTC','GBP',1,'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Foreign Owner','foreign-owner@example.invalid','active'),
+                ($3,$2,$1,'Foreign Staff','foreign-staff@example.invalid','active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .bind(foreign_staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(foreign_owner)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(foreign_owner)
+    .bind(&foreign_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_ctx = Ctx {
+        pool: &pool,
+        session_hash: &foreign_hash,
+    };
+    let foreign_role = run::<roles::Save>(&foreign_ctx, role_input(None, "Foreign Secret", &[]))
+        .await
+        .unwrap();
+    run::<roles::Assign>(
+        &foreign_ctx,
+        roles::AssignInput {
+            person: foreign_staff,
+            role: foreign_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let foreign_owner_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name,superadmin)
+         VALUES (gen_random_uuid(),$1,'Foreign Owner',true) RETURNING id",
+    )
+    .bind(foreign_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_admin = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+
+    // Non-owner cannot list choices or read the plugin board.
+    assert_eq!(role_choices(&app_staff).await, Err(ActionError::Denied));
+    assert_eq!(
+        board(&app_staff, local_role).await,
+        Err(ActionError::Denied)
+    );
+
+    // Local owner only sees same-company roles and same-company member counts.
+    let choices = role_choices(&app_admin).await.unwrap();
+    assert!(choices.iter().all(|c| c.name != "Foreign Secret"));
+    assert!(choices.iter().all(|c| c.name != "Foreign Owner"));
+    let owner_choice = choices.iter().find(|c| c.id == owner_role).unwrap();
+    assert_eq!(
+        owner_choice.members, 1,
+        "foreign member in shared owner role must not be counted"
+    );
+
+    // Same-company board works; same-company owner role returns Invalid; foreign roles return NotFound.
+    assert_eq!(board(&app_admin, local_role).await.unwrap().len(), 9);
+    assert_eq!(
+        board(&app_admin, owner_role).await,
+        Err(ActionError::Invalid)
+    );
+    for foreign in [foreign_role, foreign_owner_role] {
+        assert_eq!(
+            for_role(&app_admin, foreign).await,
+            Err(ActionError::NotFound)
+        );
+        assert_eq!(board(&app_admin, foreign).await, Err(ActionError::NotFound));
+        assert_eq!(
+            preview(&app_admin, foreign, "leads", false).await,
+            Err(ActionError::NotFound)
+        );
+        assert_eq!(
+            run::<SetForRole>(
+                &app_admin,
+                RoleSwitch {
+                    role_id: foreign,
+                    plugin: "leads".into(),
+                    available: false,
+                    acknowledged: true,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    let foreign_denies: i64 = sqlx::query_scalar("SELECT count(*) FROM role_deny WHERE role_id=$1")
+        .bind(foreign_role)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(foreign_denies, 0);
+}
+
+fn invite(name: &str, email: &str) -> people::InviteInput {
+    people::InviteInput {
+        name: name.to_owned(),
+        email: email.to_owned(),
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn inviting_a_person_creates_an_invited_record_with_one_event_and_audit(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let id = run::<people::Invite>(&ctx, invite("  Asha Rao ", "Asha@Example.invalid"))
+        .await
+        .unwrap();
+    let (name, email, status): (String, String, String) =
+        sqlx::query_as("SELECT name,email,status FROM person WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (name.as_str(), email.as_str(), status.as_str()),
+        ("Asha Rao", "asha@example.invalid", "invited")
+    );
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='person.invited' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_invite' AND subject=$1 AND actor=$2)",
+    )
+    .bind(id)
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn inviting_refuses_duplicates_and_bad_input_without_side_effects(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    let before = counts(&pool).await;
+    assert_eq!(
+        run::<people::Invite>(&ctx, invite("Other", "ASHA@example.invalid")).await,
+        Err(ActionError::Conflict)
+    );
+    for (name, email) in [
+        ("", "a@example.invalid"),
+        ("   ", "a@example.invalid"),
+        ("Asha", "not-an-email"),
+        ("Asha", "a@@example.invalid"),
+        ("Asha", "a b@example.invalid"),
+        ("Asha", "a@example"),
+        ("Asha", "\r\nasha@example.invalid"),
+        ("Asha", "asha@example.invalid\r\n"),
+        ("Asha", "\tasha@example.invalid"),
+    ] {
+        assert_eq!(
+            run::<people::Invite>(&ctx, invite(name, email)).await,
+            Err(ActionError::Invalid),
+            "{name:?} {email:?}"
+        );
+    }
+    assert_eq!(counts(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn inviting_and_listing_need_all_scope_people_access(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    // Person 2 has a session but no role, so no capability at all.
+    let other = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<people::Invite>(&other, invite("Asha", "asha@example.invalid")).await,
+        Err(ActionError::Denied)
+    );
+    assert!(matches!(
+        people::list(&other).await,
+        Err(ActionError::Denied)
+    ));
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.people','team' FROM role",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid")).await,
+        Err(ActionError::Denied)
+    );
+    assert!(matches!(people::list(&ctx).await, Err(ActionError::Denied)));
+    let invited: i64 = sqlx::query_scalar("SELECT count(*) FROM person WHERE status='invited'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(invited, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn the_people_list_shows_roles_and_hides_erased_people(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let id = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE person SET status='inactive',anonymized_at=now() WHERE id=$1")
+        .bind(TARGET)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rows = people::list(&ctx).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].status, "invited");
+    assert!(rows[0].roles.is_empty());
+    let admin = rows.iter().find(|r| r.id == ACTOR).unwrap();
+    assert_eq!(admin.roles, ["Manager"]);
+    assert!(rows.iter().all(|r| r.id != TARGET));
+}
+
+fn grid(cells: &[(&str, roles::Level)]) -> Vec<roles::Cell> {
+    cells
+        .iter()
+        .map(|(capability, level)| roles::Cell {
+            capability: (*capability).to_owned(),
+            level: *level,
+        })
+        .collect()
+}
+
+fn role_input(id: Option<Uuid>, name: &str, cells: &[(&str, roles::Level)]) -> roles::RoleInput {
+    roles::RoleInput {
+        id,
+        name: name.to_owned(),
+        grid: grid(cells),
+    }
+}
+
+async fn grant_roles(pool: &PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.roles','all' FROM role",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn add_owner_role(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name,superadmin)
+         SELECT gen_random_uuid(),created_by,'Owner',true FROM company RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_role_card_is_saved_listed_and_audited_once(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let all = [
+        ("leads.view", All),
+        ("leads.edit", Team),
+        ("payroll.view", Off),
+    ];
+    let id = run::<roles::Save>(&ctx, role_input(None, " Sales lead ", &all))
+        .await
+        .unwrap();
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='role.changed' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.role_save' AND subject=$1)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
+    let cards = roles::list(&ctx).await.unwrap();
+    let card = cards.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(card.name, "Sales lead");
+    assert_eq!(card.members, 0);
+    assert_eq!(card.grid, grid(&all));
+    // Editing replaces the whole grid and renames the card.
+    run::<roles::Save>(&ctx, role_input(Some(id), "Sales", &[("leads.view", Own)]))
+        .await
+        .unwrap();
+    let cards = roles::list(&ctx).await.unwrap();
+    let card = cards.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(card.name, "Sales");
+    assert_eq!(card.grid, grid(&[("leads.view", Own)]));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_saves_refuse_bad_input_conflicts_and_the_owner_role(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let owner = add_owner_role(&pool).await;
+    run::<roles::Save>(&ctx, role_input(None, "Sales", &[]))
+        .await
+        .unwrap();
+    let before = counts(&pool).await;
+    for bad in [
+        role_input(None, "  ", &[]),
+        role_input(None, &"x".repeat(61), &[]),
+        role_input(None, "A", &[("nope.view", All)]),
+        role_input(None, "A", &[("leads.view", All), ("leads.view", Off)]),
+    ] {
+        assert_eq!(
+            run::<roles::Save>(&ctx, bad).await,
+            Err(ActionError::Invalid)
+        );
+    }
+    assert_eq!(
+        run::<roles::Save>(&ctx, role_input(None, "sales", &[])).await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        run::<roles::Save>(&ctx, role_input(Some(Uuid::now_v7()), "Z", &[])).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Save>(&ctx, role_input(Some(owner), "Owner", &[])).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(counts(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn role_changes_need_all_scope_roles_access(pool: PgPool) {
+    use roles::Level::*;
+    fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    assert_eq!(
+        run::<roles::Save>(&outsider, role_input(None, "Sales", &[("leads.view", All)])).await,
+        Err(ActionError::Denied)
+    );
+    assert!(matches!(
+        roles::list(&outsider).await,
+        Err(ActionError::Denied)
+    ));
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM role")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let give = roles::AssignInput {
+        person: TARGET,
+        role,
+        assigned: true,
+    };
+    assert_eq!(
+        run::<roles::Assign>(&outsider, give).await,
+        Err(ActionError::Denied)
+    );
+    let (made, held): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM role),(SELECT count(*) FROM person_role WHERE person_id=$1)",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((made, held), (1, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn effective_access_follows_role_assignment_and_grid_changes(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let invited = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    let people_admin = |level| role_input(None, "People admin", &[("admin.people", level)]);
+    let role = run::<roles::Save>(&ctx, people_admin(All)).await.unwrap();
+    // Fixture person TARGET has a live session, so it can show effective access.
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    let give = roles::AssignInput {
+        person: TARGET,
+        role,
+        assigned: true,
+    };
+    run::<roles::Assign>(&ctx, give).await.unwrap();
+    assert_eq!(
+        run::<roles::Assign>(&ctx, give).await,
+        Err(ActionError::Conflict)
+    );
+    assert!(people::list(&target).await.is_ok());
+    // A deliberate refusal in the grid removes access at once.
+    let mut refuse = people_admin(Off);
+    refuse.id = Some(role);
+    run::<roles::Save>(&ctx, refuse).await.unwrap();
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    let mut restore = people_admin(All);
+    restore.id = Some(role);
+    run::<roles::Save>(&ctx, restore).await.unwrap();
+    assert!(people::list(&target).await.is_ok());
+    // Taking the role away ends access; an invited person can hold a role too.
+    let take = roles::AssignInput {
+        assigned: false,
+        ..give
+    };
+    run::<roles::Assign>(&ctx, take).await.unwrap();
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    let invited_gets = roles::AssignInput {
+        person: invited,
+        role,
+        assigned: true,
+    };
+    run::<roles::Assign>(&ctx, invited_gets).await.unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='core.role_assign'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 3);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn the_owner_role_and_unknown_records_cannot_be_assigned(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let owner = add_owner_role(&pool).await;
+    let plain: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE NOT superadmin")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let assign = |person, role| roles::AssignInput {
+        person,
+        role,
+        assigned: true,
+    };
+    assert_eq!(
+        run::<roles::Assign>(&ctx, assign(TARGET, owner)).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Assign>(&ctx, assign(Uuid::now_v7(), plain)).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(&ctx, assign(TARGET, Uuid::now_v7())).await,
+        Err(ActionError::NotFound)
+    );
+}
+
+async fn make_group(ctx: &Ctx<'_>, name: &str) -> Uuid {
+    run::<groups::Save>(
+        ctx,
+        groups::GroupInput {
+            id: None,
+            name: name.to_owned(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn groups_are_created_renamed_and_membership_is_managed(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let empty = groups::list(&ctx).await.unwrap();
+    assert!(empty.is_empty());
+    let ops = make_group(&ctx, " Ops ").await;
+    let add = |person, member| groups::MemberInput {
+        group: ops,
+        person,
+        member,
+    };
+    run::<groups::SetMember>(&ctx, add(TARGET, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, add(TARGET, true)).await,
+        Err(ActionError::Conflict)
+    );
+    let rows = groups::list(&ctx).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Ops");
+    assert_eq!(rows[0].members.len(), 1);
+    assert_eq!(rows[0].members[0].id, TARGET);
+    run::<groups::Save>(
+        &ctx,
+        groups::GroupInput {
+            id: Some(ops),
+            name: "Operations".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<groups::SetMember>(&ctx, add(TARGET, false))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, add(TARGET, false)).await,
+        Err(ActionError::Conflict)
+    );
+    let rows = groups::list(&ctx).await.unwrap();
+    assert_eq!(
+        (rows[0].name.as_str(), rows[0].members.len()),
+        ("Operations", 0)
+    );
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind LIKE 'group.%'),
+                (SELECT count(*) FROM audit_entry WHERE action LIKE 'core.group_%')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (4, 4));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn group_changes_refuse_bad_input_unknown_records_and_outsiders(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    let ops = make_group(&ctx, "Ops").await;
+    let save = |id, name: &str| groups::GroupInput {
+        id,
+        name: name.to_owned(),
+    };
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(None, "  ")).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(None, &"x".repeat(61))).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(None, "ops")).await,
+        Err(ActionError::Conflict)
+    );
+    assert_eq!(
+        run::<groups::Save>(&ctx, save(Some(Uuid::now_v7()), "Other")).await,
+        Err(ActionError::NotFound)
+    );
+    let member = |group, person| groups::MemberInput {
+        group,
+        person,
+        member: true,
+    };
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, member(ops, Uuid::now_v7())).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<groups::SetMember>(&ctx, member(Uuid::now_v7(), TARGET)).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<groups::SetMember>(&outsider, member(ops, TARGET)).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<groups::Save>(&outsider, save(None, "Sneaky")).await,
+        Err(ActionError::Denied)
+    );
+    assert!(matches!(
+        groups::list(&outsider).await,
+        Err(ActionError::Denied)
+    ));
+    let (made, members): (i64, i64) = sqlx::query_as(
+        r#"SELECT (SELECT count(*) FROM "group"),(SELECT count(*) FROM group_member)"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((made, members), (1, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn concurrent_membership_changes_leave_one_row(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let ops = make_group(&ctx, "Ops").await;
+    let add = groups::MemberInput {
+        group: ops,
+        person: TARGET,
+        member: true,
+    };
+    let (a, b) = tokio::join!(
+        run::<groups::SetMember>(&ctx, add),
+        run::<groups::SetMember>(&ctx, add)
+    );
+    let mut results = [a, b];
+    results.sort_by_key(|r| r.is_err());
+    assert!(results[0].is_ok());
+    assert_eq!(results[1], Err(ActionError::Conflict));
+    let rows = groups::list(&ctx).await.unwrap();
+    assert_eq!(rows[0].members.len(), 1);
+}
+
+/// A pool whose every connection acts as the deployed `app` role, with the
+/// grants from `deploy/init-app.sh` applied to this test database.
+async fn as_app(pool: &PgPool) -> PgPool {
+    let script = include_str!("../../../../deploy/init-app.sh");
+    let body = script
+        .split("<<'SQL'\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nSQL\n").next())
+        .unwrap();
+    // Drop the psql-only lines: the password and the role creation, done below.
+    let grants: String = body
+        .lines()
+        .filter(|l| {
+            !l.contains("\\getenv") && !l.contains("\\gexec") && !l.contains("ALTER ROLE app")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE app LOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn inviting_works_as_the_deployed_app_role_and_is_audited(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let id = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<people::Invite>(&ctx, invite("Again", "ASHA@example.invalid")).await,
+        Err(ActionError::Conflict)
+    );
+    let outsider = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<people::Invite>(&outsider, invite("Bo", "bo@example.invalid")).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(people::list(&ctx).await.unwrap().len(), 3);
+    let (people_rows, events, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM person WHERE status='invited'),
+                (SELECT count(*) FROM event WHERE kind='person.invited' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_invite' AND subject=$1)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((people_rows, events, audits), (1, 1, 1));
+    // The app role can add a person but not rewrite audit history.
+    assert!(
+        sqlx::query("UPDATE audit_entry SET action='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn invite_validation_rejects_control_characters_before_any_query() {
+    for email in [
+        "a\u{0}@example.invalid",
+        "a\u{7f}@example.invalid",
+        "a@exam\u{85}ple.invalid",
+        "a\n@example.invalid",
+        "\r\nasha@example.invalid",
+        "asha@example.invalid\r\n",
+        "\rasha@example.invalid",
+        "asha@example.invalid\n",
+        "\tasha@example.invalid",
+        "\u{85}asha@example.invalid",
+    ] {
+        assert_eq!(
+            invite("Asha", email).validate(),
+            Err(ActionError::Invalid),
+            "{email:?}"
+        );
+    }
+    assert_eq!(
+        invite("As\u{0}ha", "a@example.invalid").validate(),
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(invite("Asha", "a@example.invalid").validate(), Ok(()));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_work_as_the_deployed_app_role_and_are_audited(pool: PgPool) {
+    use roles::Level::*;
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let target = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let people_admin = |id, level| role_input(id, "People admin", &[("admin.people", level)]);
+    let role = run::<roles::Save>(&ctx, people_admin(None, All))
+        .await
+        .unwrap();
+    let give = roles::AssignInput {
+        person: TARGET,
+        role,
+        assigned: true,
+    };
+    run::<roles::Assign>(&ctx, give).await.unwrap();
+    assert!(people::list(&target).await.is_ok());
+    run::<roles::Save>(&ctx, people_admin(Some(role), Off))
+        .await
+        .unwrap();
+    assert!(matches!(
+        people::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    run::<roles::Assign>(
+        &ctx,
+        roles::AssignInput {
+            assigned: false,
+            ..give
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(roles::list(&ctx).await.unwrap().len(), 2);
+    assert!(matches!(
+        roles::list(&target).await,
+        Err(ActionError::Denied)
+    ));
+    assert_eq!(
+        run::<roles::Save>(&target, people_admin(None, All)).await,
+        Err(ActionError::Denied)
+    );
+    let (audits, events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_entry WHERE action IN ('core.role_save','core.role_assign')),
+                (SELECT count(*) FROM event WHERE kind IN ('role.changed','person.role_changed'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, events), (4, 4));
+    // The app role can edit grids through actions but cannot rewrite what a grant says by hand.
+    assert!(
+        sqlx::query("UPDATE role_grant SET capability='x'")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn groups_work_as_the_deployed_app_role_and_are_audited(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let app = as_app(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    let ops = make_group(&ctx, "Ops").await;
+    let member = |member| groups::MemberInput {
+        group: ops,
+        person: TARGET,
+        member,
+    };
+    run::<groups::SetMember>(&ctx, member(true)).await.unwrap();
+    run::<groups::Save>(
+        &ctx,
+        groups::GroupInput {
+            id: Some(ops),
+            name: "Operations".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(groups::list(&ctx).await.unwrap()[0].members.len(), 1);
+    run::<groups::SetMember>(&ctx, member(false)).await.unwrap();
+    let outsider = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    assert_eq!(
+        run::<groups::SetMember>(&outsider, member(true)).await,
+        Err(ActionError::Denied)
+    );
+    let (audits, events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_entry WHERE action LIKE 'core.group_%'),
+                (SELECT count(*) FROM event WHERE kind LIKE 'group.%')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, events), (4, 4));
+    assert!(
+        sqlx::query(r#"UPDATE "group_grant" SET scope='all'"#)
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
+
+async fn enable_plugins(pool: &PgPool, ids: &[&str]) {
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO plugin_state (id,created_by,plugin,enabled)
+             SELECT gen_random_uuid(),created_by,$1,true FROM company",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A "Staff" role with All-scope view of leads and my_work, held by TARGET.
+async fn staff_with_plugins(ctx: &Ctx<'_>, pool: &PgPool) -> Uuid {
+    use roles::Level::*;
+    enable_plugins(pool, &["my_work", "leads"]).await;
+    let role = run::<roles::Save>(
+        ctx,
+        role_input(None, "Staff", &[("leads.view", All), ("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        ctx,
+        roles::AssignInput {
+            person: TARGET,
+            role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    role
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_refused_plugin_view_shows_in_view_as_and_in_real_access(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let role = staff_with_plugins(&ctx, &pool).await;
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let reaches_leads = async || {
+        let mut tx = target.pool.begin().await.unwrap();
+        authorize_read(&target, "leads", "leads.view", &mut tx)
+            .await
+            .is_ok()
+    };
+    let seen = |p: &view_as::Preview, id: &str| {
+        p.plugins.iter().find(|x| x.plugin == id).unwrap().available
+    };
+    assert!(reaches_leads().await);
+    let before = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert!(seen(&before, "leads") && seen(&before, "my_work"));
+    let staff = |leads| {
+        role_input(
+            Some(role),
+            "Staff",
+            &[("leads.view", leads), ("my_work.view", All)],
+        )
+    };
+    run::<roles::Save>(&ctx, staff(Off)).await.unwrap();
+    assert!(!reaches_leads().await);
+    let after = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert!(!seen(&after, "leads") && seen(&after, "my_work"));
+    run::<roles::Save>(&ctx, staff(All)).await.unwrap();
+    assert!(reaches_leads().await);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_is_read_only_audited_and_never_signs_in_as_the_person(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    let outsider = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    grant_roles(&pool).await;
+    staff_with_plugins(&ctx, &pool).await;
+    let state = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM session),(SELECT count(*) FROM event),
+                    (SELECT count(*) FROM person_role),(SELECT count(*) FROM role_grant)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = state(pool.clone()).await;
+    let preview = view_as::preview(&ctx, TARGET).await.unwrap();
+    // Sessions, role assignments and grants are untouched; only the one event is new.
+    let after = state(pool.clone()).await;
+    assert_eq!(
+        (after.0, after.1, after.2, after.3),
+        (before.0, before.1 + 1, before.2, before.3)
+    );
+    assert_eq!(preview.roles, ["Staff"]);
+    assert!(!preview.owner);
+    let level = |c: &str| {
+        preview
+            .capabilities
+            .iter()
+            .find(|x| x.capability == c)
+            .unwrap()
+            .level
+    };
+    assert_eq!(level("leads.view"), roles::Level::All);
+    assert_eq!(level("admin.roles"), roles::Level::Off);
+    let (audits, subject): (i64, Uuid) = sqlx::query_as(
+        "SELECT count(*), (array_agg(subject))[1] FROM audit_entry WHERE action='core.view_as' AND actor=$1",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audits, subject), (1, TARGET));
+    // The owner sees everything the company has switched on.
+    let admin = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert!(
+        admin
+            .capabilities
+            .iter()
+            .all(|c| c.level == roles::Level::Off)
+            || !admin.owner
+    );
+    assert!(matches!(
+        view_as::preview(&ctx, Uuid::now_v7()).await,
+        Err(ActionError::NotFound)
+    ));
+    assert!(matches!(
+        view_as::preview(&outsider, TARGET).await,
+        Err(ActionError::Denied)
+    ));
+}
+
+/// The server's answer for one person, as `access()` gives it.
+async fn real_access(ctx: &Ctx<'_>, plugin: &str, capability: &str) -> bool {
+    let mut tx = ctx.pool.begin().await.unwrap();
+    authorize_read(ctx, plugin, capability, &mut tx)
+        .await
+        .is_ok()
+}
+
+fn preview_level(preview: &view_as::Preview, capability: &str) -> roles::Level {
+    preview
+        .capabilities
+        .iter()
+        .find(|c| c.capability == capability)
+        .unwrap_or_else(|| panic!("{capability} missing from the preview"))
+        .level
+}
+
+fn preview_available(preview: &view_as::Preview, plugin: &str) -> bool {
+    preview
+        .plugins
+        .iter()
+        .find(|p| p.plugin == plugin)
+        .unwrap_or_else(|| panic!("{plugin} missing from the preview"))
+        .available
+}
+
+/// A preview never shows more than `access()` allows: a plugin the company has
+/// switched off is shut to everyone, the owner included, and refusing a plugin's
+/// view refuses the rest of that plugin. An absent view is not a refusal.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_capabilities_match_real_access(pool: PgPool) {
+    use roles::Level::*;
+    let ctx = fixture(&pool).await;
+    grant_roles(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let role = staff_with_plugins(&ctx, &pool).await;
+    let staff = |leads_view: Option<roles::Level>, leads_edit: roles::Level| {
+        let mut cells = vec![("my_work.view", All), ("leads.edit", leads_edit)];
+        if let Some(leads_view) = leads_view {
+            cells.push(("leads.view", leads_view));
+        }
+        role_input(Some(role), "Staff", &cells)
+    };
+    let target = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    run::<roles::Save>(&ctx, staff(Some(All), All))
+        .await
+        .unwrap();
+    assert!(real_access(&target, "leads", "leads.edit").await);
+    let granted = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&granted, "leads.edit"), All);
+    assert!(preview_available(&granted, "leads"));
+
+    // The company switches Leads off: the owner is refused it too.
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!real_access(&target, "leads", "leads.edit").await);
+    let off = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&off, "leads.edit"), Off);
+    assert_eq!(preview_level(&off, "leads.view"), Off);
+    assert_eq!(preview_level(&off, "my_work.view"), All);
+    assert!(!preview_available(&off, "leads") && preview_available(&off, "my_work"));
+    let owner_off = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert!(owner_off.owner);
+    assert_eq!(preview_level(&owner_off, "leads.edit"), Off);
+    assert_eq!(preview_level(&owner_off, "leads.view"), Off);
+    assert_eq!(preview_level(&owner_off, "admin.roles"), All);
+    assert_eq!(preview_level(&owner_off, "my_work.view"), All);
+
+    // Leads back on, but this person's view is refused: the whole plugin is out.
+    sqlx::query("UPDATE plugin_state SET enabled=true WHERE plugin='leads'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run::<roles::Save>(&ctx, staff(Some(Off), All))
+        .await
+        .unwrap();
+    assert!(!real_access(&target, "leads", "leads.edit").await);
+    let refused = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&refused, "leads.edit"), Off);
+    assert_eq!(preview_level(&refused, "leads.view"), Off);
+    assert!(!preview_available(&refused, "leads"));
+    let owner_on = view_as::preview(&ctx, ACTOR).await.unwrap();
+    assert_eq!(preview_level(&owner_on, "leads.edit"), All);
+
+    // No cell for the view is unset, not refused: the edit grant still stands.
+    run::<roles::Save>(&ctx, staff(None, All)).await.unwrap();
+    assert!(real_access(&target, "leads", "leads.edit").await);
+    let unset = view_as::preview(&ctx, TARGET).await.unwrap();
+    assert_eq!(preview_level(&unset, "leads.edit"), All);
+    assert_eq!(preview_level(&unset, "leads.view"), Off);
+    assert!(!preview_available(&unset, "leads"));
+}
+
+fn brand_test_png(width: u32, height: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, width, height);
+    encoder
+        .add_text_chunk("Comment".into(), "untrusted metadata".into())
+        .unwrap();
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&vec![0; (width * height) as usize])
+        .unwrap();
+    writer.finish().unwrap();
+    data
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn brand_update_validates_persists_isolates_and_audits(pool: PgPool) {
+    use brand::{BrandUpdate, LogoUpdate, Update, effective, read};
+    let owner = fixture(&pool).await;
+    // Give the non-owner staff person admin.settings + admin.roles, but NOT superadmin.
+    sqlx::raw_sql(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,c,'all'
+         FROM role, unnest(ARRAY['admin.settings','admin.roles']) c;
+         INSERT INTO person_role (id,created_by,person_id,role_id)
+         SELECT gen_random_uuid(),'00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000002', id FROM role;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let non_owner = Ctx {
+        pool: &pool,
+        session_hash: &[2; 32],
+    };
+    let valid_input = BrandUpdate {
+        display_name: "  Northwind Ltd  ".to_owned(),
+        accent_colour: "#1D4ED8".to_owned(),
+        logo: LogoUpdate::Replace(brand_test_png(16, 16)),
+    };
+
+    // Non-owner is refused even with admin.settings and admin.roles.
+    assert_eq!(read(&non_owner).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<Update>(&non_owner, valid_input.clone()).await,
+        Err(ActionError::Denied)
+    );
+
+    // Promote ACTOR's role only after checking non-owner refusal: make a dedicated SuperAdmin role for ACTOR.
+    let super_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(read(&non_owner).await, Err(ActionError::Denied));
+
+    // Invalid updates never partially apply or write audit/event rows.
+    let invalid_cases = [
+        BrandUpdate {
+            display_name: "Bad\nName".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(8, 8)),
+        },
+        BrandUpdate {
+            display_name: "e\u{301}".repeat(41),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#767676".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(8, 8)),
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(2049, 1)),
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(1, 513)),
+        },
+        BrandUpdate {
+            display_name: "Valid Name".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(b"not a png".to_vec()),
+        },
+    ];
+    for invalid in invalid_cases {
+        assert_eq!(
+            run::<Update>(&owner, invalid).await,
+            Err(ActionError::Invalid)
+        );
+    }
+    let counts_before: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM brand_override),
+                (SELECT count(*) FROM event WHERE kind='brand.changed'),
+                (SELECT count(*) FROM audit_entry WHERE action='core.brand_update')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts_before, (0, 0, 0));
+
+    // Valid save persists normalized fields, strips PNG metadata, emits event and one audit row.
+    run::<Update>(&owner, valid_input).await.unwrap();
+    let stored = read(&owner).await.unwrap();
+    assert_eq!(stored.display_name.as_deref(), Some("Northwind Ltd"));
+    assert_eq!(stored.accent_colour.as_deref(), Some("#1d4ed8"));
+    assert!(!stored.logo_removed);
+    let stored_png = stored.logo_png.as_ref().unwrap();
+    assert!(!stored_png.windows(4).any(|w| w == b"tEXt"));
+
+    let (row_id, events, audits): (Uuid, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT id FROM brand_override),
+                (SELECT count(*) FROM event WHERE kind='brand.changed' AND payload='{}'),
+                (SELECT count(*) FROM audit_entry WHERE actor=$1 AND action='core.brand_update' AND before IS NULL AND after IS NULL)",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
+    let subject: Uuid =
+        sqlx::query_scalar("SELECT subject FROM audit_entry WHERE action='core.brand_update'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(subject, row_id);
+
+    // LogoUpdate::Keep preserves the stored logo when updating name and colour.
+    run::<Update>(
+        &owner,
+        BrandUpdate {
+            display_name: "Northwind Group".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    let kept = read(&owner).await.unwrap();
+    assert_eq!(kept.display_name.as_deref(), Some("Northwind Group"));
+    assert_eq!(kept.accent_colour.as_deref(), Some("#005b50"));
+    assert_eq!(kept.logo_png.as_deref(), Some(stored_png.as_slice()));
+    assert!(!kept.logo_removed);
+
+    // LogoUpdate::Remove clears logo_png and marks logo_removed = true.
+    run::<Update>(
+        &owner,
+        BrandUpdate {
+            display_name: "Northwind Group".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Remove,
+        },
+    )
+    .await
+    .unwrap();
+    let removed = read(&owner).await.unwrap();
+    assert!(removed.logo_png.is_none());
+    assert!(removed.logo_removed);
+
+    // Company isolation: a second company's owner cannot read or overwrite the first company's brand.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let other_owner = Uuid::now_v7();
+    let other_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Other Co','UTC','GBP',1,'GB');",
+    )
+    .bind(other_company)
+    .bind(other_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Other Owner','other-owner@example.invalid','active');",
+    )
+    .bind(other_owner)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id) VALUES (gen_random_uuid(),$1,$1,$2);",
+    )
+    .bind(other_owner)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour');",
+    )
+    .bind(other_owner)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_ctx = Ctx {
+        pool: &pool,
+        session_hash: &other_hash,
+    };
+    assert_eq!(
+        read(&other_ctx).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    run::<Update>(
+        &other_ctx,
+        BrandUpdate {
+            display_name: "Other Brand".to_owned(),
+            accent_colour: "#aa3c12".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(&owner).await.unwrap().display_name.as_deref(),
+        Some("Northwind Group")
+    );
+    assert_eq!(
+        effective(&pool, Some(&other_hash))
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Other Brand")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn brand_update_works_as_deployed_app_role(pool: PgPool) {
+    use brand::{BrandUpdate, LogoUpdate, Update, effective, read};
+    let _owner = fixture(&pool).await;
+    let super_role = add_owner_role(&pool).await;
+    let expired_hash = [8u8; 32];
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()-interval '1 hour')",
+    )
+    .bind(ACTOR)
+    .bind(&expired_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = deployed_app_pool(&pool).await;
+    let ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+    assert_eq!(
+        effective(&app, None).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    assert_eq!(
+        effective(&app, Some(&expired_hash)).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    assert_eq!(
+        read(&ctx).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    run::<Update>(
+        &ctx,
+        BrandUpdate {
+            display_name: "Deployed Brand".to_owned(),
+            accent_colour: "#1d4ed8".to_owned(),
+            logo: LogoUpdate::Replace(brand_test_png(10, 10)),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        effective(&app, None).await.unwrap().display_name.as_deref(),
+        Some("Deployed Brand")
+    );
+    assert_eq!(
+        effective(&app, Some(&expired_hash))
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Deployed Brand")
+    );
+    run::<Update>(
+        &ctx,
+        BrandUpdate {
+            display_name: "Deployed Brand Two".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        effective(&app, Some(&[1; 32]))
+            .await
+            .unwrap()
+            .logo_png
+            .is_some()
+    );
+    run::<Update>(
+        &ctx,
+        BrandUpdate {
+            display_name: "Deployed Brand Two".to_owned(),
+            accent_colour: "#005b50".to_owned(),
+            logo: LogoUpdate::Remove,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        read(&ctx).await.unwrap().logo_removed,
+        "remove should persist as app role"
+    );
+    for forbidden in [
+        "DELETE FROM brand_override",
+        "TRUNCATE brand_override",
+        "UPDATE brand_override SET company_id = id",
+    ] {
+        assert!(
+            sqlx::raw_sql(forbidden).execute(&app).await.is_err(),
+            "{forbidden} must be denied for app role"
+        );
+    }
+
+    // When more than one company exists, anonymous/expired queries stay unambiguous and expose neither.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let other_owner = Uuid::now_v7();
+    let other_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Second Co','UTC','GBP',1,'GB');",
+    )
+    .bind(other_company)
+    .bind(other_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Second Owner','second@example.invalid','active');",
+    )
+    .bind(other_owner)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2);",
+    )
+    .bind(other_owner)
+    .bind(super_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour');",
+    )
+    .bind(other_owner)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        effective(&app, None).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    assert_eq!(
+        effective(&app, Some(&expired_hash)).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+    assert_eq!(
+        effective(&app, Some(&[1; 32]))
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Deployed Brand Two")
+    );
+    assert_eq!(
+        effective(&app, Some(&other_hash)).await.unwrap(),
+        crate::brand::BrandOverride::default()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn people_invite_and_list_isolate_companies_and_report_owner_and_hold_flags(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let other_admin = Uuid::now_v7();
+    let other_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Second Co','UTC','GBP',1,'GB')",
+    )
+    .bind(other_company)
+    .bind(other_admin)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Other Admin','other-admin@example.invalid','active')",
+    )
+    .bind(other_admin)
+    .bind(other_company)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(other_admin)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(other_admin)
+    .bind(&other_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let invited = run::<people::Invite>(&ctx, invite("Asha", "asha@example.invalid"))
+        .await
+        .unwrap();
+    let other_ctx = Ctx {
+        pool: &pool,
+        session_hash: &other_hash,
+    };
+    let other_invited = run::<people::Invite>(&other_ctx, invite("Bo", "bo@example.invalid"))
+        .await
+        .unwrap();
+
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: invited,
+            hold: true,
+            reason: "Pending review".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (actor_id, first_rows) = people::list_for_admin(&ctx).await.unwrap();
+    assert_eq!(actor_id, ACTOR);
+    assert_eq!(first_rows.len(), 3);
+    assert!(
+        first_rows
+            .iter()
+            .all(|r| r.id != other_admin && r.id != other_invited)
+    );
+    let actor_row = first_rows.iter().find(|r| r.id == ACTOR).unwrap();
+    assert!(actor_row.is_owner);
+    assert!(!actor_row.held);
+    let invited_row = first_rows.iter().find(|r| r.id == invited).unwrap();
+    assert!(!invited_row.is_owner);
+    assert!(invited_row.held);
+
+    let (other_actor_id, other_rows) = people::list_for_admin(&other_ctx).await.unwrap();
+    assert_eq!(other_actor_id, other_admin);
+    assert_eq!(other_rows.len(), 2);
+    assert!(
+        other_rows
+            .iter()
+            .all(|r| r.id == other_admin || r.id == other_invited)
+    );
+}
+
+/// #123: Confirm removal under #63 and preserve history.
+///
+/// Demonstrates invite -> #64 role assignment -> deactivation -> confirmed GDPR erasure,
+/// verifying refusal boundaries without writes and preservation of append-only event and
+/// audit history before and after removal.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn confirmed_removal_respects_safeguards_and_preserves_history(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    grant(&pool).await;
+    grant_roles(&pool).await;
+    seal_seed(&pool, ACTOR, STEP_UP_SECRET).await;
+
+    let invited = run::<people::Invite>(&ctx, invite("Asha Rao", "asha@example.invalid"))
+        .await
+        .unwrap();
+    let staff_role = run::<roles::Save>(
+        &ctx,
+        role_input(None, "Staff", &[("leads.view", roles::Level::Own)]),
+    )
+    .await
+    .unwrap();
+    // #64 readiness: invited people are selectable in role assignment.
+    run::<roles::Assign>(
+        &ctx,
+        roles::AssignInput {
+            person: invited,
+            role: staff_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let rows = people::list(&ctx).await.unwrap();
+    let asha = rows.iter().find(|r| r.id == invited).unwrap();
+    assert_eq!(asha.status, "invited");
+    assert_eq!(asha.roles, ["Staff"]);
+
+    // Ordinary deactivation ends access while preserving profile, roles and history.
+    run::<Deactivate>(&ctx, invited).await.unwrap();
+    let rows = people::list(&ctx).await.unwrap();
+    let asha_inactive = rows.iter().find(|r| r.id == invited).unwrap();
+    assert_eq!(asha_inactive.status, "inactive");
+    assert_eq!(asha_inactive.name, "Asha Rao");
+    assert_eq!(asha_inactive.roles, ["Staff"]);
+
+    // Refusal boundaries: wrong confirmation email and active legal hold leave no erasure trace.
+    let before_refusals = counts(&pool).await;
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(invited, "wrong@example.invalid", "Offboarding complete")
+        )
+        .await,
+        Err(ActionError::Confirmation)
+    );
+    assert_eq!(counts(&pool).await, before_refusals);
+
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: invited,
+            hold: true,
+            reason: "Tax audit hold".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let before_held_erase = counts(&pool).await;
+    assert_eq!(
+        erase_stepped_up(
+            &ctx,
+            erase_input(invited, "asha@example.invalid", "Offboarding complete")
+        )
+        .await,
+        Err(ActionError::Held)
+    );
+    assert_eq!(counts(&pool).await, before_held_erase);
+    let held_row = people::list(&ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == invited)
+        .unwrap();
+    assert!(held_row.held);
+
+    // Release hold and clear step-up step so the same test can confirm with a fresh code.
+    erase::set_hold(
+        &ctx,
+        erase::HoldInput {
+            target: invited,
+            hold: false,
+            reason: "Audit closed".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE totp SET last_totp_step=0 WHERE person_id=$1")
+        .bind(ACTOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    erase_stepped_up(
+        &ctx,
+        erase_input(
+            invited,
+            "asha@example.invalid",
+            "Staff member requested erasure",
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Erased person is anonymised, hidden from list, and refused by role assignment.
+    assert!(
+        people::list(&ctx)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.id != invited)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &ctx,
+            roles::AssignInput {
+                person: invited,
+                role: staff_role,
+                assigned: false,
+            }
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+
+    // Append-only event and audit history remain preserved verbatim with opaque UUID references.
+    let event_kinds: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM event WHERE subject=$1 ORDER BY id")
+            .bind(invited)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        event_kinds,
+        vec![
+            "person.invited",
+            "person.role_changed",
+            "person.deactivated",
+            "person.hold_changed",
+            "person.hold_changed",
+            "person.erased",
+        ]
+    );
+    let audit_actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_entry WHERE subject=$1 ORDER BY id")
+            .bind(invited)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        audit_actions,
+        vec![
+            "core.person_invite",
+            "core.role_assign",
+            "core.person_deactivate",
+            "core.person_hold_set",
+            "core.person_hold_set",
+            "core.person_erase",
+        ]
+    );
+    let (leaked_audit, erasure_reason): (i64, String) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_entry WHERE subject=$1 AND (before IS NOT NULL OR after IS NOT NULL)),
+                (SELECT reason FROM person_erasure WHERE person_id=$1)",
+    )
+    .bind(invited)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked_audit, 0);
+    assert_eq!(erasure_reason, "Staff member requested erasure");
+}
+
+async fn foreign_person_in_other_company(pool: &PgPool) -> (Uuid, Uuid) {
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(pool)
+        .await
+        .unwrap();
+    let other_company = Uuid::now_v7();
+    let foreign_person = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Other Co','UTC','GBP',1,'GB')",
+    )
+    .bind(other_company)
+    .bind(ACTOR)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$3,'Foreign Person','foreign@example.invalid','active')",
+    )
+    .bind(foreign_person)
+    .bind(other_company)
+    .bind(ACTOR)
+    .execute(pool)
+    .await
+    .unwrap();
+    (other_company, foreign_person)
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_scope_assign_and_member_counts_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    let staff = run::<roles::Save>(
+        &app_ctx,
+        role_input(None, "Staff", &[("leads.view", roles::Level::Own)]),
+    )
+    .await
+    .unwrap();
+
+    // Seed an existing foreign assignment so unassign and list counts are also exercised.
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .bind(staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before_counts = counts(&pool).await;
+    let before_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_role WHERE role_id=$1")
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Foreign targets are refused for both assign and unassign without writes, events, or audits.
+    for assigned in [true, false] {
+        assert_eq!(
+            run::<roles::Assign>(
+                &app_ctx,
+                roles::AssignInput {
+                    person: foreign,
+                    role: staff,
+                    assigned,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    assert_eq!(counts(&pool).await, before_counts);
+    let after_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_role WHERE role_id=$1")
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_members, before_members);
+
+    // Same-company assignment succeeds and only same-company members are counted.
+    run::<roles::Assign>(
+        &app_ctx,
+        roles::AssignInput {
+            person: TARGET,
+            role: staff,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+    let cards = roles::list(&app_ctx).await.unwrap();
+    assert_eq!(cards.iter().find(|c| c.id == staff).unwrap().members, 1);
+
+    run::<roles::Assign>(
+        &app_ctx,
+        roles::AssignInput {
+            person: TARGET,
+            role: staff,
+            assigned: false,
+        },
+    )
+    .await
+    .unwrap();
+    let cards = roles::list(&app_ctx).await.unwrap();
+    assert_eq!(cards.iter().find(|c| c.id == staff).unwrap().members, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn groups_scope_membership_and_member_list_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let foreign_group: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "group" (id,created_by,name)
+           VALUES (gen_random_uuid(),$1,'Foreign Ops') RETURNING id"#,
+    )
+    .bind(foreign)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO group_member (id,created_by,group_id,person_id)
+         VALUES (gen_random_uuid(),$1,$2,$1)",
+    )
+    .bind(foreign)
+    .bind(foreign_group)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    let ops = make_group(&app_ctx, "Ops").await;
+    sqlx::query(
+        "INSERT INTO group_member (id,created_by,group_id,person_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(ops)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before_counts = counts(&pool).await;
+    let before_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM group_member WHERE group_id=$1")
+            .bind(ops)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let before_foreign_name: String = sqlx::query_scalar(r#"SELECT name FROM "group" WHERE id=$1"#)
+        .bind(foreign_group)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Foreign group edits are refused without writes, events, or audits.
+    assert_eq!(
+        run::<groups::Save>(
+            &app_ctx,
+            groups::GroupInput {
+                id: Some(foreign_group),
+                name: "Hijacked Ops".to_owned(),
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    let after_foreign_name: String = sqlx::query_scalar(r#"SELECT name FROM "group" WHERE id=$1"#)
+        .bind(foreign_group)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after_foreign_name, before_foreign_name);
+
+    // Foreign person targets and foreign group targets are refused for both add and remove.
+    for (group, person) in [
+        (ops, foreign),
+        (foreign_group, TARGET),
+        (foreign_group, foreign),
+    ] {
+        for member in [true, false] {
+            assert_eq!(
+                run::<groups::SetMember>(
+                    &app_ctx,
+                    groups::MemberInput {
+                        group,
+                        person,
+                        member,
+                    },
+                )
+                .await,
+                Err(ActionError::NotFound)
+            );
+        }
+    }
+    assert_eq!(counts(&pool).await, before_counts);
+    let after_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM group_member WHERE group_id=$1")
+            .bind(ops)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_members, before_members);
+
+    // Same-company membership succeeds and list/board exclude foreign groups and foreign people.
+    run::<groups::SetMember>(
+        &app_ctx,
+        groups::MemberInput {
+            group: ops,
+            person: TARGET,
+            member: true,
+        },
+    )
+    .await
+    .unwrap();
+    let rows = groups::list(&app_ctx).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ops);
+    let member_ids: Vec<Uuid> = rows[0].members.iter().map(|m| m.id).collect();
+    assert_eq!(member_ids, vec![TARGET]);
+
+    let board = groups::board(&app_ctx).await.unwrap();
+    assert_eq!(board.groups, rows);
+    assert!(!board.groups.iter().any(|g| g.id == foreign_group));
+    assert!(!board.people.iter().any(|p| p.id == foreign));
+    assert!(board.people.iter().any(|p| p.id == TARGET));
+
+    run::<groups::Save>(
+        &app_ctx,
+        groups::GroupInput {
+            id: Some(ops),
+            name: "Operations".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    run::<groups::SetMember>(
+        &app_ctx,
+        groups::MemberInput {
+            group: ops,
+            person: TARGET,
+            member: false,
+        },
+    )
+    .await
+    .unwrap();
+    let rows = groups::list(&app_ctx).await.unwrap();
+    assert_eq!(rows[0].name, "Operations");
+    assert!(rows[0].members.is_empty());
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn view_as_scopes_targets_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant_roles(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    let before_counts = counts(&pool).await;
+    assert_eq!(
+        view_as::preview(&app_ctx, foreign).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(counts(&pool).await, before_counts);
+
+    let same = view_as::preview(&app_ctx, TARGET).await.unwrap();
+    assert_eq!(same.person, TARGET);
+    let (events, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM event WHERE kind='person.viewed_as' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.view_as' AND subject=$1)",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((events, audits), (1, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn set_hold_scopes_targets_to_actor_company(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool).await;
+    let (_, foreign) = foreign_person_in_other_company(&pool).await;
+    let app = as_app(&pool).await;
+    let app_ctx = Ctx {
+        pool: &app,
+        session_hash: &[1; 32],
+    };
+
+    // Seed a foreign hold directly so cross-company release is also tested.
+    sqlx::query(
+        "INSERT INTO person_hold (id,created_by,person_id,held,reason)
+         VALUES (gen_random_uuid(),$1,$2,true,'Existing foreign hold')",
+    )
+    .bind(ACTOR)
+    .bind(foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before_counts = counts(&pool).await;
+    let before_holds: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_hold WHERE person_id=$1")
+            .bind(foreign)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    for hold in [true, false] {
+        assert_eq!(
+            erase::set_hold(
+                &app_ctx,
+                erase::HoldInput {
+                    target: foreign,
+                    hold,
+                    reason: "Cross-company attempt".to_owned(),
+                },
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+    }
+    assert_eq!(counts(&pool).await, before_counts);
+    let after_holds: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_hold WHERE person_id=$1")
+            .bind(foreign)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_holds, before_holds);
+
+    // Same-company hold and release succeed and are audited.
+    erase::set_hold(
+        &app_ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: true,
+            reason: "Same-company hold".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    erase::set_hold(
+        &app_ctx,
+        erase::HoldInput {
+            target: TARGET,
+            hold: false,
+            reason: "Same-company release".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let (holds, events, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM person_hold WHERE person_id=$1),
+                (SELECT count(*) FROM event WHERE kind='person.hold_changed' AND subject=$1),
+                (SELECT count(*) FROM audit_entry WHERE action='core.person_hold_set' AND subject=$1)",
+    )
+    .bind(TARGET)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((holds, events, audits), (2, 2, 2));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn roles_actions_and_board_isolate_companies_and_prevent_escalation(pool: PgPool) {
+    use roles::Level::*;
+    let admin = fixture(&pool).await;
+    grant_roles(&pool).await;
+    grant(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    let local_role = run::<roles::Save>(
+        &admin,
+        role_input(None, "Local Coordinator", &[("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+    let invited = run::<people::Invite>(&admin, invite("Asha Rao", "asha@example.invalid"))
+        .await
+        .unwrap();
+    run::<roles::Assign>(
+        &admin,
+        roles::AssignInput {
+            person: invited,
+            role: local_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let erased_local = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status,anonymized_at)
+         SELECT $1,company_id,$2,'Erased person','erased@example.invalid','inactive',now()
+         FROM person WHERE id=$2",
+    )
+    .bind(erased_local)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Second company with its own role, owner role, and member.
+    sqlx::raw_sql("DROP INDEX company_single_install")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let foreign_company = Uuid::now_v7();
+    let foreign_owner = Uuid::now_v7();
+    let foreign_staff = Uuid::now_v7();
+    let foreign_hash = [9u8; 32];
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Foreign Co','UTC','GBP',1,'GB')",
+    )
+    .bind(foreign_company)
+    .bind(foreign_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         VALUES ($1,$2,$1,'Foreign Owner','foreign-owner@example.invalid','active'),
+                ($3,$2,$1,'Foreign Staff','foreign-staff@example.invalid','active')",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_company)
+    .bind(foreign_staff)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_owner_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name,superadmin)
+         VALUES (gen_random_uuid(),$1,'Foreign Owner',true) RETURNING id",
+    )
+    .bind(foreign_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(foreign_owner)
+    .bind(foreign_owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(foreign_owner)
+    .bind(&foreign_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let foreign_ctx = Ctx {
+        pool: &pool,
+        session_hash: &foreign_hash,
+    };
+    let foreign_role = run::<roles::Save>(
+        &foreign_ctx,
+        role_input(None, "Foreign Secret", &[("admin.people", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &foreign_ctx,
+        roles::AssignInput {
+            person: foreign_staff,
+            role: foreign_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Limited-scope caller (Team, not All) cannot read, edit, or assign roles.
+    let team_role = run::<roles::Save>(
+        &admin,
+        role_input(
+            None,
+            "Team RolesOnly",
+            &[("admin.roles", Team), ("admin.people", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &admin,
+        roles::AssignInput {
+            person: TARGET,
+            role: team_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_admin = Ctx {
+        pool: &app,
+        session_hash: admin.session_hash,
+    };
+    let app_target = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+
+    // Board and list return only same-company roles and same-company non-erased people.
+    let board = roles::board(&app_admin).await.unwrap();
+    let listed = roles::list(&app_admin).await.unwrap();
+    assert_eq!(board.roles, listed);
+    assert!(
+        board
+            .roles
+            .iter()
+            .all(|r| r.name != "Foreign Secret" && r.name != "Foreign Owner")
+    );
+    assert!(
+        board
+            .roles
+            .iter()
+            .any(|r| r.id == local_role && r.members == 1)
+    );
+    assert!(
+        board
+            .people
+            .iter()
+            .any(|p| p.id == invited && p.status == "invited" && p.role_ids == vec![local_role])
+    );
+    assert!(
+        board
+            .people
+            .iter()
+            .all(|p| p.id != erased_local && p.id != foreign_owner && p.id != foreign_staff)
+    );
+
+    // Foreign role edits and assignments return NotFound and never leak or mutate foreign rows.
+    for foreign in [foreign_role, foreign_owner_role] {
+        assert_eq!(
+            run::<roles::Save>(&app_admin, role_input(Some(foreign), "Hijacked", &[])).await,
+            Err(ActionError::NotFound)
+        );
+        assert_eq!(
+            run::<roles::Assign>(
+                &app_admin,
+                roles::AssignInput {
+                    person: TARGET,
+                    role: foreign,
+                    assigned: true,
+                },
+            )
+            .await,
+            Err(ActionError::NotFound)
+        );
+    }
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: foreign_staff,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: erased_local,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_admin,
+            roles::AssignInput {
+                person: TARGET,
+                role: owner_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Save>(&app_admin, role_input(Some(owner_role), "Owner", &[])).await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Save>(&app_admin, role_input(None, "Root", &[("superadmin", All)])).await,
+        Err(ActionError::Invalid)
+    );
+
+    // Team-scope admin.roles caller is refused on read, save, and assign.
+    assert_eq!(roles::board(&app_target).await, Err(ActionError::Denied));
+    assert_eq!(roles::list(&app_target).await, Err(ActionError::Denied));
+    assert_eq!(
+        run::<roles::Save>(
+            &app_target,
+            role_input(None, "Escalate", &[("admin.roles", All)])
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert_eq!(
+        run::<roles::Assign>(
+            &app_target,
+            roles::AssignInput {
+                person: TARGET,
+                role: local_role,
+                assigned: true,
+            },
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+
+    let (foreign_name, foreign_grants): (String, i64) = sqlx::query_as(
+        "SELECT name, (SELECT count(*) FROM role_grant WHERE role_id=$1) FROM role WHERE id=$1",
+    )
+    .bind(foreign_role)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (foreign_name.as_str(), foreign_grants),
+        ("Foreign Secret", 1)
+    );
+    let target_local_roles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM person_role WHERE person_id=$1 AND role_id=$2")
+            .bind(TARGET)
+            .bind(local_role)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target_local_roles, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn owner_plugin_restriction_survives_role_edits_and_restores_original_grant(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    use roles::Level::*;
+
+    let owner = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    enable_plugins(&pool, &["my_work", "leads"]).await;
+
+    // Delegated role admin (TARGET) with admin.roles=all (NOT owner) and a Staff role with leads.view=own.
+    let role_admin_role = run::<roles::Save>(
+        &owner,
+        role_input(None, "Role Admin", &[("admin.roles", All)]),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &owner,
+        roles::AssignInput {
+            person: TARGET,
+            role: role_admin_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let staff_person = Uuid::now_v7();
+    let staff_hash = [8u8; 32];
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Staff Member','staff-member@example.invalid','active'
+         FROM person WHERE id=$2",
+    )
+    .bind(staff_person)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(staff_person)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let staff_role = run::<roles::Save>(
+        &owner,
+        role_input(
+            None,
+            "Sales Rep",
+            &[("my_work.view", All), ("leads.view", Own)],
+        ),
+    )
+    .await
+    .unwrap();
+    run::<roles::Assign>(
+        &owner,
+        roles::AssignInput {
+            person: staff_person,
+            role: staff_role,
+            assigned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let unset_role = run::<roles::Save>(
+        &owner,
+        role_input(None, "Unset Leads Role", &[("my_work.view", All)]),
+    )
+    .await
+    .unwrap();
+
+    let app = deployed_app_pool(&pool).await;
+    let app_owner = Ctx {
+        pool: &app,
+        session_hash: owner.session_hash,
+    };
+    let app_delegated = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &staff_hash,
+    };
+
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+
+    // 1. Owner restricts leads for Sales Rep (has leads.view=own) and Unset Leads Role (unset).
+    for role_id in [staff_role, unset_role] {
+        run::<SetForRole>(
+            &app_owner,
+            RoleSwitch {
+                role_id,
+                plugin: "leads".into(),
+                available: false,
+                acknowledged: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 2. Role card / grid must truthfully report leads.view as Off (never duplicate, never Own).
+    let cards = roles::list(&app_delegated).await.unwrap();
+    let card = cards.iter().find(|c| c.id == staff_role).unwrap();
+    let leads_cells: Vec<_> = card
+        .grid
+        .iter()
+        .filter(|c| c.capability == "leads.view")
+        .collect();
+    assert_eq!(leads_cells.len(), 1);
+    assert_eq!(leads_cells[0].level, Off);
+
+    // 3. Delegated admin trying to bypass restriction with leads.view=All or stale Own is refused on both roles.
+    for role_id in [staff_role, unset_role] {
+        assert_eq!(
+            run::<roles::Save>(
+                &app_delegated,
+                role_input(
+                    Some(role_id),
+                    "Bypass Attempt",
+                    &[("my_work.view", All), ("leads.view", All)],
+                ),
+            )
+            .await,
+            Err(ActionError::Denied)
+        );
+    }
+    assert_eq!(
+        run::<roles::Save>(
+            &app_delegated,
+            role_input(
+                Some(staff_role),
+                "Stale Form",
+                &[("my_work.view", All), ("leads.view", Own)],
+            ),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 4. Rename / unrelated edit (omitting leads.view OR echoing Off) succeeds while preserving restriction AND underlying Own grant.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(Some(staff_role), "Field Rep", &[("my_work.view", Team)]),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(staff_role),
+            "Field Rep II",
+            &[("my_work.view", All), ("leads.view", Off)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // 5. Owner restores leads via SetForRole; the original Own grant becomes effective again!
+    run::<SetForRole>(
+        &app_owner,
+        RoleSwitch {
+            role_id: staff_role,
+            plugin: "leads".into(),
+            available: true,
+            acknowledged: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+    let mut tx = app_staff.pool.begin().await.unwrap();
+    let restored_access = authorize_read(&app_staff, "leads", "leads.view", &mut tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(restored_access.scope == Scope::Own);
+}
+
+#[sqlx::test]
+async fn upgrade_preserves_legacy_plugin_view_denies_without_matching_grant(pool: PgPool) {
+    use role_plugins::{RoleSwitch, SetForRole};
+    use roles::Level::*;
+
+    let migrations_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/core");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&migrations_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+        .collect();
+    files.sort();
+
+    // Apply pre-0019 schema (0001..0018).
+    for path in files
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() < "0019_")
+    {
+        let sql = std::fs::read_to_string(path).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let owner = fixture(&pool).await;
+    let owner_role = add_owner_role(&pool).await;
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$1,$2)",
+    )
+    .bind(ACTOR)
+    .bind(owner_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    enable_plugins(&pool, &["my_work", "leads"]).await;
+
+    let delegated_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Delegated') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$2,'admin.roles','all')",
+    )
+    .bind(ACTOR)
+    .bind(delegated_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person_role (id,created_by,person_id,role_id)
+         VALUES (gen_random_uuid(),$1,$2,$3)",
+    )
+    .bind(ACTOR)
+    .bind(TARGET)
+    .bind(delegated_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Staff member holds two roles:
+    // 1. Restricted Role: NO leads.view grant, pre-upgrade leads.view deny + non-plugin leads.edit deny.
+    // 2. Inherited Role: grants leads.view=all (inherited access if Restricted Role's deny is dropped).
+    let staff_person = Uuid::now_v7();
+    let staff_hash = [10u8; 32];
+    sqlx::query(
+        "INSERT INTO person (id,company_id,created_by,name,email,status)
+         SELECT $1,company_id,$2,'Legacy Staff','legacy-staff@example.invalid','active'
+         FROM person WHERE id=$2",
+    )
+    .bind(staff_person)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
+         VALUES (gen_random_uuid(),$1,$1,$2,now()+interval '1 hour')",
+    )
+    .bind(staff_person)
+    .bind(&staff_hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let restricted_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Restricted Legacy') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let inherited_role: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (id,created_by,name) VALUES (gen_random_uuid(),$1,'Inherited Leads') RETURNING id",
+    )
+    .bind(ACTOR)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         VALUES (gen_random_uuid(),$1,$2,'leads.view','all')",
+    )
+    .bind(ACTOR)
+    .bind(inherited_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_deny (id,created_by,role_id,capability)
+         VALUES (gen_random_uuid(),$1,$2,'leads.view'),
+                (gen_random_uuid(),$1,$2,'leads.edit')",
+    )
+    .bind(ACTOR)
+    .bind(restricted_role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for role_id in [restricted_role, inherited_role] {
+        sqlx::query(
+            "INSERT INTO person_role (id,created_by,person_id,role_id)
+             VALUES (gen_random_uuid(),$1,$2,$3)",
+        )
+        .bind(ACTOR)
+        .bind(staff_person)
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Apply 0019 + 0020 in-place upgrade migrations.
+    for path in files
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() >= "0019_")
+    {
+        let sql = std::fs::read_to_string(path).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let app = deployed_app_pool(&pool).await;
+    let app_owner = Ctx {
+        pool: &app,
+        session_hash: owner.session_hash,
+    };
+    let app_delegated = Ctx {
+        pool: &app,
+        session_hash: &[2; 32],
+    };
+    let app_staff = Ctx {
+        pool: &app,
+        session_hash: &staff_hash,
+    };
+
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // Ambiguous legacy plugin-view deny is owner-restricted; legacy non-plugin deny remains editable.
+    let cards = roles::list(&app_delegated).await.unwrap();
+    let card = cards.iter().find(|c| c.id == restricted_role).unwrap();
+    assert_eq!(card.owner_restricted, vec!["leads.view"]);
+    assert!(card.grid.contains(&roles::Cell {
+        capability: "leads.edit".to_owned(),
+        level: Off,
+    }));
+
+    // Omitting leads.view (and clearing leads.edit) preserves the legacy leads.view deny and keeps inherited access blocked.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+    let updated_cards = roles::list(&app_delegated).await.unwrap();
+    let updated = updated_cards
+        .iter()
+        .find(|c| c.id == restricted_role)
+        .unwrap();
+    assert!(!updated.grid.iter().any(|c| c.capability == "leads.edit"));
+    assert_eq!(updated.owner_restricted, vec!["leads.view"]);
+
+    // Delegated role admin still cannot clear or raise leads.view via Save.
+    assert_eq!(
+        run::<roles::Save>(
+            &app_delegated,
+            role_input(
+                Some(restricted_role),
+                "Renamed Legacy",
+                &[("leads.view", All)],
+            ),
+        )
+        .await,
+        Err(ActionError::Denied)
+    );
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+
+    // Explicit owner restore lifts the legacy restriction and exposes inherited access.
+    run::<SetForRole>(
+        &app_owner,
+        RoleSwitch {
+            role_id: restricted_role,
+            plugin: "leads".into(),
+            available: true,
+            acknowledged: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
+
+    // A new grid edit setting leads.view=Off remains editable via Save.
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All), ("leads.view", Off)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!real_access(&app_staff, "leads", "leads.view").await);
+    let post_grid_cards = roles::list(&app_delegated).await.unwrap();
+    assert!(
+        post_grid_cards
+            .iter()
+            .find(|c| c.id == restricted_role)
+            .unwrap()
+            .owner_restricted
+            .is_empty()
+    );
+    run::<roles::Save>(
+        &app_delegated,
+        role_input(
+            Some(restricted_role),
+            "Renamed Legacy",
+            &[("my_work.view", All)],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(real_access(&app_staff, "leads", "leads.view").await);
 }

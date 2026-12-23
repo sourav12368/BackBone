@@ -1,0 +1,84 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH today AS (\n               SELECT (now() AT TIME ZONE timezone)::date AS d FROM company WHERE id=$2\n           ), seen AS (\n               SELECT l.id, l.owner_id, l.name, l.next_follow_up_on AS \"next!\",\n                      GREATEST(COALESCE((SELECT max(c.happened_on) FROM leads_contact c\n                                         WHERE c.lead_id=l.id), l.created_at::date),\n                               l.created_at::date) AS last_touch\n               FROM leads_lead l\n               WHERE l.company_id=$2 AND l.status='open'\n                 AND ($3='all' OR l.owner_id=$1\n                      OR ($3='team' AND EXISTS (\n                          SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)\n                          WHERE a.person_id=$1 AND b.person_id=l.owner_id)))\n           )\n           SELECT s.id AS \"lead!\", s.owner_id AS \"owner!\", s.name AS \"name!\",\n                  to_char(s.\"next!\", 'YYYY-MM-DD') AS \"next_follow_up_on!\",\n                  to_char(s.last_touch, 'YYYY-MM-DD') AS \"last_touch_on!\",\n                  (s.\"next!\" < t.d) AS \"overdue!\",\n                  (s.last_touch <= t.d - $4::int) AS \"cold!\"\n           FROM seen s, today t\n           WHERE s.\"next!\" < t.d OR s.last_touch <= t.d - $4::int\n           ORDER BY s.\"next!\", s.id\n           LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lead!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leads_lead",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "next_follow_up_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "last_touch_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "overdue!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "cold!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7dd715c5be11e7095bad16a0e403fc35cd338f66cee63af66eac6addbecd2f6e"
+}

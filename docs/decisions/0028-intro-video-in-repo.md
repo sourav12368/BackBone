@@ -1,8 +1,9 @@
 # 0028: Keep the intro video in docs/assets
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-14
 - Decided by: Proposed by Claude
+- Accepted by the owner on 2026-12-23 ("yes" to the coordinator's question about accepting the older proposed decisions)
 
 ## Context
 

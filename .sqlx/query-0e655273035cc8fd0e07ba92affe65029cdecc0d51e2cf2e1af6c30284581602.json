@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE event_delivery\n            SET status = 'delivered',\n                lease_token = NULL,\n                lease_expires_at = NULL,\n                delivered_at = clock_timestamp(),\n                error_code = NULL,\n                updated_at = clock_timestamp()\n            WHERE id = $1\n              AND company_id = $2\n              AND status = 'pending'\n              AND lease_token = $3\n              AND lease_expires_at > clock_timestamp()\n              AND EXISTS (\n                  SELECT 1\n                  FROM event_receipt r\n                  WHERE r.event_id = event_delivery.event_id\n                    AND r.subscriber = event_delivery.subscriber\n                    AND r.company_id = event_delivery.company_id\n              )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0e655273035cc8fd0e07ba92affe65029cdecc0d51e2cf2e1af6c30284581602"
+}

@@ -1,8 +1,9 @@
 # 0015: Verify the first owner's authenticator during setup
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-14
 - Proposed by Codex
+- Accepted by the owner on 2026-12-23 ("yes" to the coordinator's question about accepting the older proposed decisions)
 
 ## Context
 

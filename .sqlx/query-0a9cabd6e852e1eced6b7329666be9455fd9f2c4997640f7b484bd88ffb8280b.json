@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.display_name, c.phone_tail, c.lead_id,\n                  COALESCE(c.last_inbound_at > clock_timestamp() - interval '24 hours', false) AS \"open!\",\n                  EXISTS(SELECT 1 FROM marketing_suppression s\n                         WHERE s.company_id=c.company_id AND s.channel='whatsapp'\n                           AND s.identifier_hash=c.phone_hash) AS \"stopped!\"\n           FROM whatsapp_contact c WHERE c.id=$1 AND c.company_id=$2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "display_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "phone_tail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "phone_tail"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "lead_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "lead_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "open!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "stopped!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "0a9cabd6e852e1eced6b7329666be9455fd9f2c4997640f7b484bd88ffb8280b"
+}

@@ -1,0 +1,97 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.cadence, d.weekday, d.month_day, d.starts_on::text AS \"starts_on!\",\n                  d.ends_on::text AS ends_on,\n                  to_char((now() AT TIME ZONE c.timezone)::date, 'YYYY-MM-DD') AS \"today!\",\n                  to_char((sd.created_at AT TIME ZONE c.timezone)::date, 'YYYY-MM-DD') AS \"since!\",\n                  (SELECT to_char(max(o.local_date), 'YYYY-MM-DD')\n                   FROM my_work_occurrence o WHERE o.duty_id = d.id) AS last\n           FROM my_work_duty d\n           JOIN scheduler_delegation sd ON sd.plugin='my_work' AND sd.subject=d.id\n                AND sd.revoked_at IS NULL AND sd.revision=d.revision\n           JOIN person p ON p.id = d.assignee_id\n           JOIN company c ON c.id = p.company_id\n           WHERE d.project_id IS NOT NULL\n           ORDER BY d.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cadence",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "cadence"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "weekday",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "weekday"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "month_day",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "my_work_duty",
+            "name": "month_day"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "starts_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "ends_on",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "today!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "since!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "last",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "c35480b582e9e3df885e7611f70bd9c08fc478f0e4e47135551201882a4b3b82"
+}
