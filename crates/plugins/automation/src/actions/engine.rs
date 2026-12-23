@@ -49,6 +49,7 @@ impl Local {
                 weekday: row.0,
                 hour: row.1,
                 lead_stage: None,
+                invoice_owing: None,
             },
             day: row.2,
             week: row.3,
@@ -203,6 +204,12 @@ pub async fn run_rules(
                         Err(error) => read_error = Some(error),
                     }
                 }
+                if draft.needs_invoice() && read_error.is_none() {
+                    match read_invoice_owing(access, company, rule.created_by, subject, tx).await {
+                        Ok(owing) => facts.invoice_owing = Some(owing),
+                        Err(error) => read_error = Some(error),
+                    }
+                }
                 if read_error.is_none() && !draft.holds(facts) {
                     summary.skipped += 1;
                     continue;
@@ -325,6 +332,34 @@ async fn read_lead_stage(
         Some("lost") => Ok(2),
         _ => Err(ActionError::Invalid),
     }
+}
+
+/// What the event's invoice still owes, in minor units, read as the rule's creator.
+async fn read_invoice_owing(
+    access: &Access,
+    company: Uuid,
+    creator: Uuid,
+    subject: Option<Uuid>,
+    tx: &mut Tx<'_>,
+) -> Result<i64, ActionError> {
+    let invoice = subject
+        .filter(|s| !s.is_nil())
+        .ok_or(ActionError::Invalid)?;
+    let acting = access
+        .acting_for_rule(company, creator, "finance.view", tx)
+        .await?;
+    let out = calls::invoke(
+        crate::ID,
+        "finance.invoice_summary",
+        &acting,
+        tx,
+        json!({ "invoice": invoice }),
+    )
+    .await?;
+    out.value["owing_minor"]
+        .as_i64()
+        .filter(|n| *n >= 0)
+        .ok_or(ActionError::Invalid)
 }
 
 type StepFailure = (ActionError, usize, Vec<Value>);

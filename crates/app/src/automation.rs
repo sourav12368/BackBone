@@ -407,6 +407,8 @@ const CONDITION_SLOTS: usize = 3;
 const STEP_SLOTS: usize = 3;
 /// The `kind` value of a step that moves a lead's follow-up; empty means a task.
 const LEAD_STEP: &str = "lead_follow_up";
+/// The `kind` value of a step that queues a payment reminder for the event's invoice.
+const INVOICE_STEP: &str = "invoice_reminder";
 
 fn trigger_label(kind: &str) -> &'static str {
     match kind {
@@ -439,6 +441,7 @@ fn field_value(field: Field) -> &'static str {
         Field::Weekday => "weekday",
         Field::Hour => "hour",
         Field::LeadStage => "lead_stage",
+        Field::InvoiceOwing => "invoice_owing",
     }
 }
 
@@ -544,6 +547,7 @@ async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> 
                     ("weekday", "automation-build-weekday"),
                     ("hour", "automation-build-hour"),
                     ("lead_stage", "automation-build-lead-stage"),
+                    ("invoice_owing", "automation-build-invoice-owing"),
                 ],
                 c.map_or("", |c| field_value(c.field)),
             ),
@@ -589,6 +593,12 @@ async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> 
                 String::new(),
                 in_days.to_string(),
             ),
+            Some(Step::QueueInvoiceReminder) => (
+                INVOICE_STEP.to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
             None => Default::default(),
         };
         fields.push(field(
@@ -602,6 +612,10 @@ async fn editor(ctx: &Ctx<'_>, id: Option<Uuid>) -> Result<Screen, ActionError> 
                     (
                         LEAD_STEP.to_string(),
                         Cell::Label("automation-step-set-lead-follow-up"),
+                    ),
+                    (
+                        INVOICE_STEP.to_string(),
+                        Cell::Label("automation-step-queue-invoice-reminder"),
                     ),
                 ],
             },
@@ -676,6 +690,7 @@ fn parse_conditions(form: &[(String, String)]) -> Result<Vec<Condition>, ActionE
             "weekday" => Field::Weekday,
             "hour" => Field::Hour,
             "lead_stage" => Field::LeadStage,
+            "invoice_owing" => Field::InvoiceOwing,
             _ => return Err(ActionError::Invalid),
         };
         let op = match one(form, slot("c", n, "op"))? {
@@ -715,6 +730,14 @@ fn parse_steps(form: &[(String, String)], me: Uuid) -> Result<Vec<Step>, ActionE
                 out.push(Step::SetLeadFollowUp {
                     in_days: days.parse().map_err(|_| ActionError::Invalid)?,
                 });
+                continue;
+            }
+            INVOICE_STEP => {
+                // Acts on the event's invoice: nothing else is asked for.
+                if !project.is_empty() || !title.is_empty() || !days.is_empty() {
+                    return Err(ActionError::Invalid);
+                }
+                out.push(Step::QueueInvoiceReminder);
                 continue;
             }
             _ => return Err(ActionError::Invalid),
