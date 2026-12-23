@@ -348,7 +348,9 @@ async fn profile(ctx: &Ctx<'_>, person: Uuid) -> Result<Screen, ActionError> {
     blocks.push(link("people-staff-title", "staff"));
 
     // Leave balances for this year; a caller who may not see them simply gets no section.
+    let mut this_year = String::new();
     if let Ok(view) = balances(ctx, person, None).await {
+        this_year = view.year.to_string();
         blocks.push(Block::Heading("people-balances-title"));
         blocks.push(Block::Section(text(view.year.to_string())));
         blocks.push(balance_table(&view));
@@ -378,7 +380,7 @@ async fn profile(ctx: &Ctx<'_>, person: Uuid) -> Result<Screen, ActionError> {
                         "year",
                         "people-balance-year",
                         None,
-                        FieldKind::Text(String::new()),
+                        FieldKind::Text(this_year),
                     ),
                     field(
                         "allowance_days",
