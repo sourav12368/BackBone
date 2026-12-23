@@ -212,6 +212,7 @@ Reads: the conversation list and one conversation need `whatsapp.view`. `inbound
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
+| `finance.customer_erase` | `finance.edit` (Own/Team/All) | Erases a customer's personal data on request: name, email, address and VAT number are cleared, recurring templates paused, waiting emails failed and the addresses on its invoice emails replaced. Issued invoices and credit records are kept with their bill-to copy (tax law). The caller types the customer's current name to confirm; repeating it changes nothing; an erased customer cannot be edited or billed | `customer.erased` |
 | `finance.customer_save` | `finance.edit` | Add or edit a customer (scoped to its owner) | `customer.saved` |
 | `finance.estimate_save` | `finance.edit` | Create or replace a draft estimate; VAT per line | `estimate.saved` |
 | `finance.estimate_convert` | `finance.edit` | Turn an estimate into a draft invoice, once | `estimate.converted` |

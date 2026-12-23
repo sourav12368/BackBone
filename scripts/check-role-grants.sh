@@ -281,6 +281,11 @@ verify_finance_grants() {
     expect_app_denied "reminder UPDATE" "UPDATE finance_reminder SET invoice_id = invoice_id;"
     expect_app_denied "reminder DELETE" "DELETE FROM finance_reminder;"
     expect_app_denied "reminder TRUNCATE" "TRUNCATE finance_reminder;"
+    # Erasure: the customer's own columns and the email address may be cleared; nothing else.
+    run_app_sql "UPDATE finance_customer SET name = 'Erased customer ' || left(id::text, 8), email = NULL, address = '', vat_number = NULL, erased_at = now(), updated_at = now() WHERE id = '$customer_id';" >/dev/null
+    run_app_sql "UPDATE finance_invoice_email SET to_address = 'erased@erased.invalid' WHERE id = '$email_id';" >/dev/null
+    expect_app_denied "customer UPDATE owner" "UPDATE finance_customer SET owner_id = owner_id WHERE id = '$customer_id';"
+    expect_app_denied "email UPDATE invoice" "UPDATE finance_invoice_email SET invoice_id = invoice_id WHERE id = '$email_id';"
     expect_app_denied "reminder INSERT created_at" \
         "INSERT INTO finance_reminder (id, created_by, invoice_id, key, email_id, created_at) VALUES (gen_random_uuid(), '$person_id', '$invoice_id', gen_random_uuid(), '$email_id', now());"
 }
