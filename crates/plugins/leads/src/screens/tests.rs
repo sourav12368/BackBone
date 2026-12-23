@@ -506,7 +506,7 @@ async fn a_meta_source_is_connected_with_the_app_secret_and_shows_its_address(po
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
-async fn old_delivery_records_are_removed_only_once_a_retention_period_is_in_force(pool: PgPool) {
+async fn old_delivery_records_are_removed_by_hand_for_the_days_chosen(pool: PgPool) {
     fixture(&pool, "all").await;
     intake::install_field_key(intake::FieldKey::from_hex(&"07".repeat(32)).unwrap());
     let c = ctx(&pool, &OWNER_HASH);
@@ -528,20 +528,6 @@ async fn old_delivery_records_are_removed_only_once_a_retention_period_is_in_for
     .execute(&pool)
     .await
     .unwrap();
-    // No rule yet, then a rule that is not in force: nothing is removed.
-    assert!(act(&c, "intake_purge", &post(&[])).await.is_err());
-    sqlx::query(
-        "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
-         VALUES (gen_random_uuid(),$1,'intake_deliveries',30,false)",
-    )
-    .bind(OWNER)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert!(matches!(
-        act(&c, "intake_purge", &post(&[])).await,
-        Err(ActionError::Conflict)
-    ));
     let count = |pool: PgPool| async move {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM intake_delivery")
             .fetch_one(&pool)
@@ -549,14 +535,36 @@ async fn old_delivery_records_are_removed_only_once_a_retention_period_is_in_for
             .unwrap()
     };
     assert_eq!(count(pool.clone()).await, 2);
-    // In force at 30 days: the 100-day-old record goes and the recent one stays.
-    sqlx::query(
-        "UPDATE retention_rule SET in_force=true, enabled=true WHERE data_type='intake_deliveries'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    act(&c, "intake_purge", &post(&[])).await.unwrap();
+    // Fewer than a week, or not a number, is refused and nothing is removed.
+    for bad in ["3", "0", "-5", "abc", ""] {
+        assert!(
+            act(&c, "intake_purge", &post(&[("older_than_days", bad)]))
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    // Someone without company-wide settings access cannot do it.
+    sqlx::query("UPDATE person_grant SET scope='own' WHERE person_id=$1")
+        .bind(MATE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        act(
+            &ctx(&pool, &MATE_HASH),
+            "intake_purge",
+            &post(&[("older_than_days", "30")])
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(count(pool.clone()).await, 2);
+    // By hand, for 30 days: the 100-day-old record goes and the recent one stays. No
+    // retention rule is needed or consulted.
+    act(&c, "intake_purge", &post(&[("older_than_days", "30")]))
+        .await
+        .unwrap();
     assert_eq!(count(pool.clone()).await, 1);
     let left: String = sqlx::query_scalar("SELECT delivery_id FROM intake_delivery")
         .fetch_one(&pool)
