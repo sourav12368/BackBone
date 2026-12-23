@@ -1,8 +1,8 @@
 # 0042: Automation rules run as their creator
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-22
-- Decided by: Claude, for the owner to confirm (an easy choice to change later)
+- Decided by: Claude; accepted by the owner on 2026-12-23
 
 ## Context
 
