@@ -312,3 +312,67 @@ fn the_words_come_from_the_kit_without_stray_marks() {
     );
     assert!(!body.contains('\u{2068}'));
 }
+
+async fn queue_reminder(pool: &PgPool, invoice: Uuid) {
+    sqlx::query(
+        "INSERT INTO finance_invoice_email (id, created_by, invoice_id, to_address, kind)
+         VALUES ($1, $2, $3, 'client@example.invalid', 'reminder')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(OWNER)
+    .bind(invoice)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_reminder_says_what_is_owing_and_is_dropped_once_paid(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let id = issued(&pool, &OWNER_HASH).await;
+    queue_reminder(&pool, id).await;
+    let sink = AsyncStubTransport::new_ok();
+    assert_eq!(
+        deliver_queued(&pool, &sink, from(), &kit()).await.unwrap(),
+        1
+    );
+    let (_, raw) = &sink.messages().await[0];
+    assert!(
+        raw.contains("Subject: Reminder: invoice INV-000001 from"),
+        "{raw}"
+    );
+    assert!(
+        raw.contains("=C2=A312.00 is still") && raw.contains("owing"),
+        "{raw}"
+    );
+    assert!(raw.contains("Content-Type: application/pdf"));
+    // Paid in full before the next reminder goes out: nothing is sent and the row is kept.
+    let today: String =
+        sqlx::query_scalar("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    run::<crate::actions::payment::Record>(
+        &ctx(&pool, &OWNER_HASH),
+        crate::actions::payment::PaymentInput {
+            invoice: id,
+            paid_on: today,
+            amount_minor: 1200,
+            method: "Bank".into(),
+            reference: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    queue_reminder(&pool, id).await;
+    assert_eq!(
+        deliver_queued(&pool, &sink, from(), &kit()).await.unwrap(),
+        0
+    );
+    let code: Option<String> =
+        sqlx::query_scalar("SELECT error_code FROM finance_invoice_email WHERE status = 'failed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(code.as_deref(), Some("finance.mail_settled"));
+}

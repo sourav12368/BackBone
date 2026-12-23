@@ -155,11 +155,13 @@ pub(crate) async fn invoice_company(pool: &PgPool, invoice: Uuid) -> Result<Uuid
 const LIMIT: i64 = 200;
 
 /// Money still owing: the total less every payment recorded.
-const BALANCE: &str = "(i.gross_minor - COALESCE((SELECT sum(p.amount_minor) FROM finance_payment p
+pub(crate) const BALANCE: &str =
+    "(i.gross_minor - COALESCE((SELECT sum(p.amount_minor) FROM finance_payment p
     WHERE p.invoice_id = i.id), 0))::bigint";
 const PAID: &str = "COALESCE((SELECT sum(p.amount_minor) FROM finance_payment p
     WHERE p.invoice_id = i.id), 0)::bigint";
-const CREDITED: &str = "EXISTS (SELECT 1 FROM finance_invoice k WHERE k.credits_invoice_id = i.id)";
+pub(crate) const CREDITED: &str =
+    "EXISTS (SELECT 1 FROM finance_invoice k WHERE k.credits_invoice_id = i.id)";
 
 /// An issued invoice with money owing, not credited, due before today in the company's
 /// timezone (due today is not overdue). Needs `i` and `c` (company) in the query.

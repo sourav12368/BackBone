@@ -717,3 +717,10 @@ finance-field-next-run = Next invoice date
 finance-help-next-run = The day of the month stays the same each period.
 finance-field-ends-on = Last invoice date
 finance-field-due-in-days = Days until due
+finance-reminder-subject = Reminder: invoice { $number } from { $brand } is overdue
+finance-reminder-body =
+    Hello,
+
+    Invoice { $number } from { $brand } was due on { $due } and { $owing } is still owing. The invoice is attached as a PDF.
+
+    If you have already paid, please ignore this message.

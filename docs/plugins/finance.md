@@ -70,3 +70,10 @@ Everything printed on the PDF and written in the email comes from the brand kit'
 ## Forms
 
 `screens::act` turns posted forms into the plugin's own actions (so permission, scope, audit and events are the action's): customer and estimate (new or edited, up to six lines), draft invoice edits, recurring template (new or edited, up to six lines), convert, issue (with a due date), credit, email, record payment, the overdue check and the recurring run. Money and quantities are typed as decimals (`12.50`, `2.5`) and parsed exactly, with no floating point. Issued invoices cannot be edited, only credited. Lines are six fixed slots, plugin-local; empty slots are skipped and half-filled ones are refused. The invoice page links to the PDF download. Recurring templates live at `/app/finance/recurring`.
+
+## Calls for rule steps
+
+Under decision 0041 Finance offers two calls to the `automation` plugin. They run inside the caller's transaction under the rule creator's own access and company.
+
+- `finance.invoice_summary` ({invoice}): read only, needs `finance.view`. Returns number, status (draft, credit, credited, paid, overdue, unpaid), owing, due date and customer name.
+- `finance.reminder_queue` ({invoice, key}): needs `finance.edit` with scope over the invoice. Queues a payment reminder email for an issued, unpaid, overdue invoice. One reminder per invoice per 7 days and at most 3 in all, counted in `finance_reminder`; the answer `queued: false` with a reason (`not_overdue`, `too_soon`, `cap_reached`) is normal and does not fail the rule. A draft, paid, credited or credit record, or a customer with no email, is refused. A repeat of the same key returns the first answer. The reminder says what is owing when it is sent, and is dropped if the invoice was paid in between. The call writes the event `invoice.reminder_queued`, which the calling action records.
