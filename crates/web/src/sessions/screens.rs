@@ -2045,7 +2045,7 @@ fn document(
                 backbone_core::screens::Block::Link{label,to}=>{
                     let safe=to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'));
                     if safe&&!to.contains("//"){
-                        view!{<a class="link link-primary" href=format!("/app/{plugin_id}/{to}")>{t(label)}</a>}.into_any()
+                        view!{<a class="btn btn-sm border-base-300 bg-base-100" href=format!("/app/{plugin_id}/{to}")>{t(label)}</a>}.into_any()
                     }else{
                         ().into_any()
                     }
@@ -2055,15 +2055,16 @@ fn document(
                         shell::empty_state(t(empty),String::new()).into_any()
                     }else{
                         let items=rows.iter().map(|row|{
+                            // The first column names the record, so it leads the card.
                             let fields=head.iter().zip(row).filter(|(_,value)|!matches!(value,backbone_core::screens::Cell::Text(text) if text.is_empty())).map(|(label,value)|view!{
-                                <div class="flex flex-wrap items-baseline gap-x-2">
-                                    <dt class="font-semibold">{t(label)}</dt>
-                                    <dd class="min-w-0 wrap-anywhere">{cell_view(value)}</dd>
+                                <div class="group/field flex flex-wrap items-baseline gap-x-2 first:mb-1 first:grid">
+                                    <dt class="text-sm text-base-content/80">{t(label)}</dt>
+                                    <dd class="min-w-0 wrap-anywhere group-first/field:text-lg group-first/field:font-semibold">{cell_view(value)}</dd>
                                 </div>
                             }).collect_view();
-                            view!{<li class="rounded-box border border-base-300 bg-base-100 p-4"><dl class="grid min-w-0 gap-1">{fields}</dl></li>}
+                            view!{<li class="card-motion rounded-box border border-base-300 bg-base-100 p-4"><dl class="grid min-w-0 gap-1">{fields}</dl></li>}
                         }).collect_view();
-                        view!{<ul class="grid gap-3">{items}</ul>}.into_any()
+                        view!{<ul class="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))]" data-wide="">{items}</ul>}.into_any()
                     }
                 },
                 backbone_core::screens::Block::Value{label,value}=>view!{
@@ -2122,7 +2123,7 @@ fn document(
                         }
                     }).collect_view();
                     view!{
-                        <form method="post" action=post class="grid gap-3">
+                        <form method="post" action=post class="grid max-w-3xl gap-3">
                             <input type="hidden" name="back" value=back.clone()/>
                             {controls}
                             <button class="btn btn-primary w-fit" type="submit">{t(submit)}</button>
@@ -2162,10 +2163,10 @@ fn document(
                     let lanes=columns.iter().map(|column|{
                         let cards=column.cards.iter().map(|card|{
                             let buttons=targets.iter().filter(|(key,_)|*key!=column.key).map(|(key,label)|view!{
-                                <button class="btn btn-xs" type="submit" name=*column_field value=*key>{t(label)}</button>
+                                <button class="btn btn-sm" type="submit" name=*column_field value=*key>{t(label)}</button>
                             }).collect_view();
                             view!{
-                                <li class="rounded-box border border-base-300 bg-base-100 p-3 grid gap-2" draggable="true" data-card=card.id.clone()>
+                                <li class="card-motion rounded-box border border-base-300 bg-base-100 p-3 grid gap-2" draggable="true" data-card=card.id.clone()>
                                     <span class="min-w-0 wrap-anywhere">{card.title.clone()}</span>
                                     <form method="post" action=post.clone() class="flex flex-wrap items-center gap-1">
                                         <input type="hidden" name=*id_field value=card.id.clone()/>
@@ -2184,7 +2185,7 @@ fn document(
                         }
                     }).collect_view();
                     view!{
-                        <div class="grid gap-3 md:grid-cols-3" data-board="" data-post=post.clone() data-id-field=*id_field data-column-field=*column_field data-error=t("projects-board-move-failed")>
+                        <div class="grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))]" data-wide="" data-board="" data-post=post.clone() data-id-field=*id_field data-column-field=*column_field data-error=t("projects-board-move-failed")>
                             {lanes}
                         </div>
                         <p role="status" class="text-error" data-board-status=""></p>
@@ -2192,7 +2193,8 @@ fn document(
                     }.into_any()
                 },
             }).collect_view();
-            view!{<div class="grid gap-5">{blocks}</div>}.into_any()
+            // Links sit side by side; every other block takes a full row.
+            view!{<div class="flex flex-wrap items-center gap-x-2 gap-y-4 [&>:not(a)]:w-full [&>:not(a)]:min-w-0">{blocks}</div>}.into_any()
         },
         Page::Menu=>{
             let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
@@ -2255,7 +2257,7 @@ fn document(
         <html lang="en-GB" data-theme=theme.map(shell::Theme::as_str)>
             <head>
                 <meta charset="utf-8"/>
-                <meta name="viewport" content="width=device-width,initial-scale=1"/>
+                <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
                 <title>{format!("{title} · {brand}")}</title>
                 <link rel="stylesheet" href="/assets/app.css"/>
                 <link rel="stylesheet" href="/assets/theme.css"/>

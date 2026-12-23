@@ -263,7 +263,7 @@ pub(super) fn menu_list(menu: &Menu, active: &str, kit: &Kit) -> impl IntoView +
     }
 }
 
-/// Wrap one signed-in screen: sidebar on wide screens, bottom bar on narrow ones.
+/// Wrap one signed-in screen: sidebar from tablet width up, bottom bar on phones.
 pub(super) fn frame(
     kit: &Kit,
     (brand_name, has_logo): (&str, bool),
@@ -322,7 +322,7 @@ pub(super) fn frame(
     };
     view! {
         <a href="#main" class="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:bg-base-100 focus:px-3 focus:py-2 focus:text-base-content focus:outline-2 focus:outline-primary">{label(kit, "skip-to-content")}</a>
-        <aside class="hidden lg:flex fixed inset-y-0 left-0 w-64 flex-col gap-4 overflow-y-auto border-r border-base-300 bg-base-100 p-4">
+        <aside class="hidden md:flex fixed inset-y-0 left-0 w-56 lg:w-64 flex-col gap-4 overflow-y-auto border-r border-base-300 bg-base-100 p-4">
             {mark("max-h-12 max-w-full self-start")}
             <nav aria-label=label(kit, "nav-main")>
                 <ul class="menu w-full p-0">
@@ -333,8 +333,8 @@ pub(super) fn frame(
             </nav>
             <span class="mt-auto text-sm text-base-content/80">{label(kit, "vendor-credit")}</span>
         </aside>
-        <header class="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-base-300 bg-base-100 px-3 py-2 sm:px-4 lg:ml-64 lg:justify-end">
-            <a class="min-w-0 lg:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href="/menu">{mark("max-h-9 max-w-32")}</a>
+        <header class="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-base-300 bg-base-100 px-3 py-2 sm:px-4 md:ml-56 md:justify-end lg:ml-64">
+            <a class="min-w-0 md:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href="/menu">{mark("max-h-9 max-w-32")}</a>
             <div class="flex shrink-0 items-center gap-1">
                 <form method="post" action="/theme">
                     <input type="hidden" name="theme" value=next_theme/>
@@ -346,13 +346,13 @@ pub(super) fn frame(
                 </form>
             </div>
         </header>
-        <main id="main" tabindex="-1" class="p-4 pb-24 sm:p-8 lg:ml-64 lg:pb-8 focus:outline-none">
-            <div class="mx-auto grid w-full min-w-0 max-w-3xl gap-6">
-                <h1 class="text-3xl font-semibold tracking-tight wrap-anywhere">{title}</h1>
+        <main id="main" tabindex="-1" class="p-4 pb-28 sm:px-6 md:ml-56 md:py-8 lg:ml-64 lg:px-8 focus:outline-none">
+            <div class="mx-auto grid w-full min-w-0 max-w-3xl has-data-wide:max-w-6xl gap-6">
+                <h1 class="text-2xl sm:text-3xl font-semibold tracking-tight wrap-anywhere">{title}</h1>
                 {content}
             </div>
         </main>
-        <nav aria-label=label(kit, "nav-mobile") class="fixed inset-x-0 bottom-0 z-30 grid grid-flow-col auto-cols-fr border-t border-base-300 bg-base-100 lg:hidden">
+        <nav aria-label=label(kit, "nav-mobile") class="fixed inset-x-0 bottom-0 z-30 grid grid-flow-col auto-cols-fr border-t border-base-300 bg-base-100 pb-[env(safe-area-inset-bottom)] md:hidden">
             {quick}
             <a class="flex min-h-14 items-center justify-center px-1 text-center text-sm font-semibold aria-[current=page]:bg-primary aria-[current=page]:text-primary-content focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                 href="/menu" aria-current=more.then_some("page")>{label(kit, "nav-menu")}</a>

@@ -11,3 +11,70 @@
 :root:root {
   --fx-noise: none;
 }
+
+/* A finger needs a larger target than a mouse pointer. */
+@media (pointer: coarse) {
+  .btn,
+  .input,
+  .select,
+  .file-input,
+  .menu a {
+    min-height: 2.75rem;
+  }
+  .menu a {
+    align-content: center;
+  }
+  label:has(> .checkbox) {
+    min-height: 2.75rem;
+  }
+}
+
+/* Movement without a script: pages cross-fade, cards rise in and respond to the pointer. The
+   sidebar and bars keep their own names, so they stay still while the content changes. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation-duration: 160ms;
+  }
+  body > aside {
+    view-transition-name: sidebar;
+  }
+  body > header {
+    view-transition-name: topbar;
+  }
+  body > nav {
+    view-transition-name: bottombar;
+  }
+  .card-motion {
+    animation: card-in 240ms ease-out backwards;
+    transition:
+      border-color 150ms,
+      box-shadow 150ms,
+      translate 150ms;
+  }
+  .card-motion:nth-child(2) {
+    animation-delay: 30ms;
+  }
+  .card-motion:nth-child(3) {
+    animation-delay: 60ms;
+  }
+  .card-motion:nth-child(n + 4) {
+    animation-delay: 90ms;
+  }
+  @keyframes card-in {
+    from {
+      opacity: 0;
+      translate: 0 0.5rem;
+    }
+  }
+}
+@media (hover: hover) {
+  .card-motion:hover {
+    border-color: var(--color-primary);
+    box-shadow: 0 4px 12px rgb(0 0 0 / 0.08);
+  }
+}
