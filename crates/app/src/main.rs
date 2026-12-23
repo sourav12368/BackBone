@@ -15,6 +15,8 @@ mod overdue_flow_tests;
 mod plugins;
 #[cfg(test)]
 mod scheduled_duties_tests;
+#[cfg(test)]
+mod whatsapp_lead_tests;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -78,6 +80,8 @@ async fn start() -> std::io::Result<()> {
     backbone_worker::start_with_handlers(pool.clone(), plugins::event_registry()?)?;
     plugins::start_finance_mail(pool.clone());
     plugins::start_files(pool.clone()).map_err(|_| std::io::Error::other("files.stores"))?;
+    plugins::start_digest_delivery(pool.clone())?;
+    plugins::start_whatsapp_outbound(pool.clone())?;
     plugins::start_scheduler(pool);
     axum::serve(
         listener,

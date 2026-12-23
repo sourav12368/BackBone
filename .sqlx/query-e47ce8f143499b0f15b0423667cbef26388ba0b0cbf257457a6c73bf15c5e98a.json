@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT phone_hash FROM whatsapp_contact WHERE id=$1 AND company_id=$2 FOR SHARE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "phone_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "whatsapp_contact",
+            "name": "phone_hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e47ce8f143499b0f15b0423667cbef26388ba0b0cbf257457a6c73bf15c5e98a"
+}

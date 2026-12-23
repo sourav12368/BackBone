@@ -31,6 +31,12 @@ const LINKED: &[(&str, Migrate)] = &[
     (backbone_plugin_automation::ID, |p| {
         Box::pin(backbone_plugin_automation::migrate(p))
     }),
+    (backbone_plugin_reports::ID, |p| {
+        Box::pin(backbone_plugin_reports::migrate(p))
+    }),
+    (backbone_plugin_whatsapp::ID, |p| {
+        Box::pin(backbone_plugin_whatsapp::migrate(p))
+    }),
 ];
 
 /// Core first, then every linked plugin.
@@ -87,6 +93,14 @@ pub fn register_screens() {
         backbone_plugin_leads::ID,
         backbone_plugin_leads::screens::screen,
     );
+    backbone_core::screens::register(
+        backbone_plugin_reports::ID,
+        backbone_plugin_reports::screens::screen,
+    );
+    backbone_core::screens::register(
+        backbone_plugin_whatsapp::ID,
+        backbone_plugin_whatsapp::screens::screen,
+    );
     backbone_core::screens::register_actions(
         backbone_plugin_leads::ID,
         backbone_plugin_leads::screens::act,
@@ -94,6 +108,14 @@ pub fn register_screens() {
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_whatsapp::ID,
+        backbone_plugin_whatsapp::screens::act,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_reports::ID,
+        backbone_plugin_reports::screens::act,
     );
     backbone_core::screens::register_actions(
         backbone_plugin_people::ID,
@@ -124,7 +146,61 @@ pub fn register_calls() -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("calls.register"))?;
     backbone_plugin_finance::calls::register()
         .map_err(|_| std::io::Error::other("calls.register"))?;
-    backbone_plugin_leads::calls::register().map_err(|_| std::io::Error::other("calls.register"))
+    backbone_plugin_leads::calls::register()
+        .map_err(|_| std::io::Error::other("calls.register"))?;
+    backbone_plugin_whatsapp::calls::register().map_err(|_| std::io::Error::other("calls.register"))
+}
+
+/// Hand queued WhatsApp messages to the stand-in sender, every few seconds for as long as the
+/// process runs. Nothing leaves the machine until a real sender exists (decision 0046). A
+/// failed pass is reported by code only and tried again on the next tick.
+pub fn start_whatsapp_outbound(pool: PgPool) -> std::io::Result<()> {
+    let key = std::env::var("FIELD_KEY")
+        .map_err(|_| std::io::Error::other("auth.config"))
+        .and_then(|k| {
+            backbone_core::actions::intake::FieldKey::from_hex(&k)
+                .map_err(|_| std::io::Error::other("auth.config"))
+        })?;
+    tokio::spawn(async move {
+        let stand_in = backbone_plugin_whatsapp::outbound::StandIn::new();
+        loop {
+            match whatsapp_pass(&pool, &key, &stand_in).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => eprintln!("whatsapp.pass_failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+    Ok(())
+}
+
+/// One send. A company switched to `live` with a token is sent through Meta's Graph API
+/// (`META_GRAPH_BASE` may point at a stand-in for Meta), each with its own token; every other
+/// company is handed to the stand-in, which sends nothing.
+async fn whatsapp_pass(
+    pool: &PgPool,
+    key: &backbone_core::actions::intake::FieldKey,
+    stand_in: &backbone_plugin_whatsapp::outbound::StandIn,
+) -> Result<bool, backbone_core::actions::ActionError> {
+    use backbone_plugin_whatsapp::outbound::{claim_next, live_target, send_and_finish};
+    let Some(claimed) = claim_next(pool).await? else {
+        return Ok(false);
+    };
+    let client = match live_target(pool, key, claimed.company).await? {
+        Some(target) => {
+            let base = std::env::var("META_GRAPH_BASE")
+                .unwrap_or_else(|_| crate::graph::DEFAULT_BASE.to_owned());
+            let base = format!("{}/{}", base.trim_end_matches('/'), target.phone_number_id);
+            crate::graph::GraphClient::new(&base, &target.token).ok()
+        }
+        None => None,
+    };
+    let graph = client
+        .as_ref()
+        .map(|c| c as &dyn backbone_core::graph::Graph);
+    send_and_finish(pool, key, stand_in, graph, &claimed).await?;
+    Ok(true)
 }
 
 /// Open the file stores named by `FILES_DIR` (uploads are off when it is unset) and, every ten
@@ -230,6 +306,52 @@ pub fn start_scheduler(pool: PgPool) {
     });
 }
 
+/// Once a minute, build every due digest and deliver the queued ones, with no session: the
+/// build and the outcome records are system actions (decision 0046). Email goes out through
+/// the SMTP relay the worker uses for password resets, so it runs only when `SMTP_RELAY` and
+/// `SMTP_FROM` are set; without them digests are still built and WhatsApp ones still go out.
+/// A failed step is reported by code only and tried again on the next tick.
+pub fn start_digest_delivery(pool: PgPool) -> std::io::Result<()> {
+    use backbone_core::actions::{ActionError, run_system};
+    use backbone_plugin_reports::{actions::DigestBuildDue, deliver};
+    use lettre::{AsyncSmtpTransport, Tokio1Executor, message::Mailbox};
+    let host = std::env::var("SMTP_RELAY").unwrap_or_default();
+    let from = std::env::var("SMTP_FROM").unwrap_or_default();
+    let bad = || std::io::Error::other("mail.config");
+    let kit = backbone_web::load_kit().map_err(|_| bad())?;
+    let mail = if host.is_empty() || from.is_empty() {
+        None
+    } else {
+        let from: Mailbox = from.parse().map_err(|_| bad())?;
+        let relay = AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
+            .map_err(|_| bad())?
+            .timeout(Some(std::time::Duration::from_secs(10)))
+            .build();
+        Some((relay, from))
+    };
+    tokio::spawn(async move {
+        loop {
+            // A plugin that is off makes the build refuse; that is not a failure to report.
+            match run_system::<DigestBuildDue>(&pool, Default::default()).await {
+                Ok(_) | Err(ActionError::PluginDisabled) => {}
+                Err(_) => eprintln!("digest.build_failed"),
+            }
+            if let Some((relay, from)) = &mail
+                && deliver::deliver_emails(&pool, relay, from, &kit)
+                    .await
+                    .is_err()
+            {
+                eprintln!("digest.delivery_failed");
+            }
+            if deliver::deliver_whatsapp(&pool).await.is_err() {
+                eprintln!("digest.whatsapp_failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    Ok(())
+}
+
 /// Send queued finance emails every 30 seconds, when `SMTP_RELAY` and `SMTP_FROM` are set
 /// (the same settings as password-reset mail). Without them nothing is sent and queued rows
 /// wait. A failed pass is reported by code only and tried again on the next tick.
@@ -288,7 +410,9 @@ mod tests {
                 "people",
                 "payroll",
                 "finance",
-                "automation"
+                "automation",
+                "reports",
+                "whatsapp"
             ]
         );
     }
@@ -340,6 +464,8 @@ mod tests {
                 "_sqlx_migrations_payroll",
                 "_sqlx_migrations_people",
                 "_sqlx_migrations_projects",
+                "_sqlx_migrations_reports",
+                "_sqlx_migrations_whatsapp",
             ]
         );
     }
