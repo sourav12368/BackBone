@@ -275,6 +275,10 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, invoice_id, to_address, status, attempts, sent_at, error_code, message_id, created_at) ON finance_invoice_email TO app';
         EXECUTE 'GRANT INSERT (id, created_by, invoice_id, to_address) ON finance_invoice_email TO app';
     END IF;
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'finance_customer' AND column_name = 'erased_at') THEN
+        EXECUTE 'GRANT SELECT (erased_at), UPDATE (erased_at) ON finance_customer TO app';
+        EXECUTE 'GRANT UPDATE (to_address) ON finance_invoice_email TO app';
+    END IF;
     IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'finance_invoice_email' AND column_name = 'kind') THEN
         EXECUTE 'GRANT SELECT (kind), INSERT (kind) ON finance_invoice_email TO app';
     END IF;

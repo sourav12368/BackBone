@@ -2,6 +2,7 @@
 //! caller may see through the same authorised queries as everything else.
 use crate::actions::LineInput;
 use crate::actions::customer::{CustomerInput, Save as CustomerSave};
+use crate::actions::erase::{Erase, EraseInput};
 use crate::actions::estimate::{Convert, ConvertInput, EstimateInput, Save as EstimateSave};
 use crate::actions::invoice::{
     Credit, CreditInput, InvoiceInput, Issue, IssueInput, Save as InvoiceSave,
@@ -192,55 +193,70 @@ fn customer_form(existing: Option<CustomerDetail>) -> Screen {
         country: String::new(),
         vat_number: None,
         reverse_charge: false,
+        erased: false,
     });
     let id = if c.id.is_nil() {
         String::new()
     } else {
         c.id.to_string()
     };
+    let mut blocks = vec![
+        link("finance-customers-title", "customers"),
+        Block::Form {
+            action: "customer_save",
+            back: "customers".to_owned(),
+            fields: vec![
+                hidden("id", &id),
+                prefilled("name", "finance-col-name", None, &c.name),
+                prefilled(
+                    "email",
+                    "finance-col-email",
+                    None,
+                    c.email.as_deref().unwrap_or(""),
+                ),
+                prefilled("address", "finance-field-address", None, &c.address),
+                prefilled(
+                    "country",
+                    "finance-col-country",
+                    Some("finance-help-country"),
+                    &c.country,
+                ),
+                prefilled(
+                    "vat_number",
+                    "finance-field-vat-number",
+                    None,
+                    c.vat_number.as_deref().unwrap_or(""),
+                ),
+                FormField {
+                    name: "reverse_charge",
+                    label: "finance-reverse-charge",
+                    help: Some("finance-help-reverse-charge"),
+                    kind: FieldKind::Check(c.reverse_charge),
+                },
+            ],
+            submit: "finance-save",
+        },
+    ];
+    if !c.id.is_nil() {
+        blocks.push(Block::Heading("finance-customer-erase-title"));
+        blocks.push(Block::Text("finance-customer-erase-intro"));
+        blocks.push(Block::Form {
+            action: "customer_erase",
+            back: "customers".to_owned(),
+            fields: vec![
+                hidden("customer", &id),
+                prefilled("confirm_name", "finance-customer-erase-confirm", None, ""),
+            ],
+            submit: "finance-customer-erase",
+        });
+    }
     Screen {
         title: if c.id.is_nil() {
             "finance-customer-new"
         } else {
             "finance-customer-edit"
         },
-        blocks: vec![
-            link("finance-customers-title", "customers"),
-            Block::Form {
-                action: "customer_save",
-                back: "customers".to_owned(),
-                fields: vec![
-                    hidden("id", &id),
-                    prefilled("name", "finance-col-name", None, &c.name),
-                    prefilled(
-                        "email",
-                        "finance-col-email",
-                        None,
-                        c.email.as_deref().unwrap_or(""),
-                    ),
-                    prefilled("address", "finance-field-address", None, &c.address),
-                    prefilled(
-                        "country",
-                        "finance-col-country",
-                        Some("finance-help-country"),
-                        &c.country,
-                    ),
-                    prefilled(
-                        "vat_number",
-                        "finance-field-vat-number",
-                        None,
-                        c.vat_number.as_deref().unwrap_or(""),
-                    ),
-                    FormField {
-                        name: "reverse_charge",
-                        label: "finance-reverse-charge",
-                        help: Some("finance-help-reverse-charge"),
-                        kind: FieldKind::Check(c.reverse_charge),
-                    },
-                ],
-                submit: "finance-save",
-            },
-        ],
+        blocks,
     }
 }
 
@@ -873,7 +889,11 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, path: &'a str) -> ScreenFuture<'a> {
                 if let Some(rest) = other.strip_prefix("invoices/") {
                     invoices(ctx, rest).await
                 } else if let Some(id) = other.strip_prefix("customers/edit/") {
-                    Ok(customer_form(Some(customer_detail(ctx, uuid(id)?).await?)))
+                    let detail = customer_detail(ctx, uuid(id)?).await?;
+                    if detail.erased {
+                        return Err(ActionError::Conflict);
+                    }
+                    Ok(customer_form(Some(detail)))
                 } else if let Some(id) = other.strip_prefix("recurring/edit/") {
                     recurring_form(ctx, Some(recurring_detail(ctx, uuid(id)?).await?)).await
                 } else if let Some(id) = other.strip_prefix("estimates/edit/") {
@@ -941,6 +961,15 @@ pub fn act<'a>(
             )
             .await
             .map(|id| id.to_string()),
+            "customer_erase" => run::<Erase>(
+                ctx,
+                EraseInput {
+                    customer: id("customer")?,
+                    confirm_name: field("confirm_name")?.to_owned(),
+                },
+            )
+            .await
+            .map(|_| String::new()),
             "estimate_save" => run::<EstimateSave>(
                 ctx,
                 EstimateInput {
