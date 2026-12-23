@@ -583,18 +583,25 @@ impl Action for Revoke {
 
 #[derive(Deserialize, Debug, Clone, Copy)]
 #[serde(deny_unknown_fields)]
-pub struct PurgeInput {}
+pub struct PurgeInput {
+    /// Records older than this many days are removed.
+    pub older_than_days: i32,
+}
 
 impl Validate for PurgeInput {
     fn validate(&self) -> Result<(), ActionError> {
+        // At least a week, so a sender that retries for days cannot be filed twice.
+        if !(7..=3650).contains(&self.older_than_days) {
+            return Err(ActionError::Invalid);
+        }
         Ok(())
     }
 }
 
-/// Remove the records of deliveries older than the retention period (decision 0043,
-/// amendment). Nothing is removed until the owner has set a period for `intake_deliveries`
-/// and put the rule in force; until then this refuses. A delivery repeated after its record
-/// is gone would be filed again, so the period should be longer than any sender retries.
+/// Remove, by hand, the records of deliveries older than the number of days the person
+/// chose (the owner's decision of 23 Dec: old lead data is deleted manually, never on a
+/// timer). The records only stop a repeated delivery being filed twice, so a delivery
+/// repeated after its record is gone would be filed again; that is why a week is the least.
 pub struct Purge;
 
 impl Action for Purge {
@@ -618,26 +625,16 @@ impl Action for Purge {
 
     async fn execute(
         access: &Access,
-        _: PurgeInput,
+        input: PurgeInput,
         tx: &mut Tx<'_>,
     ) -> Result<(u64, Vec<Event>), ActionError> {
-        let rule = sqlx::query!(
-            "SELECT id, retention_days, in_force FROM retention_rule
-             WHERE data_type='intake_deliveries'"
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ActionError::NotFound)?;
-        if !rule.in_force {
-            return Err(ActionError::Conflict);
-        }
         let company = access.company_id(tx).await?;
         let removed = sqlx::query!(
             "DELETE FROM intake_delivery d USING intake_source s
              WHERE d.source_id=s.id AND s.company_id=$1
                AND d.created_at < now() - make_interval(days => $2)",
             company,
-            rule.retention_days
+            input.older_than_days
         )
         .execute(&mut **tx)
         .await?
@@ -646,15 +643,15 @@ impl Action for Purge {
             removed,
             vec![Event {
                 kind: "intake_delivery.purged",
-                subject: rule.id,
+                subject: company,
             }],
         ))
     }
 }
 
 /// Run [`Purge`]; returns how many delivery records were removed.
-pub async fn purge_deliveries(ctx: &Ctx<'_>) -> Result<u64, ActionError> {
-    run::<Purge>(ctx, PurgeInput {}).await
+pub async fn purge_deliveries(ctx: &Ctx<'_>, older_than_days: i32) -> Result<u64, ActionError> {
+    run::<Purge>(ctx, PurgeInput { older_than_days }).await
 }
 
 #[cfg(test)]
