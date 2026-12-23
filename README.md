@@ -104,21 +104,31 @@ Password reset email requires both `SMTP_RELAY` and `SMTP_FROM`. Without a relay
 
 ## Sign in and set up an employee
 
-### Open an existing account
+### Administrator — invite a staff member
 
-1. Open the company site at `/sign-in`. Check the domain before entering your work email and password.
-2. Enter the current six-digit code from your authenticator and choose **Sign in**. If you just used that code during setup, wait for a fresh one.
-3. The browser opens regional settings. If your role cannot open that page, go to `/menu` and choose **My Work** (`/app/my_work`). The menu depends on your role and enabled plugins.
-4. For a forgotten password, open `/password-reset` and request a code. Email delivery needs a configured relay. Use the emailed code within 15 minutes, a fresh authenticator code and a new password of 15–256 characters. Contact your administrator if you lost the authenticator.
+1. Check that the installation has a working email relay, a sender and the correct public site address. The worker uses `SMTP_RELAY`, `SMTP_FROM` and `PUBLIC_ORIGIN`.
+2. Open **Admin → People** (`/admin/people`). In **Invite a staff member**, enter the person's name and work email. Choose **Send invite**. **Invited** means the request was queued. It does not confirm delivery.
+3. Assign the appropriate role at `/admin/roles`. Activation does not grant permissions automatically. If a code expires or setup is interrupted, choose **Resend invitation** in People. This cancels the earlier code and any setup in progress.
 
-### Prepare access and a staff profile
+### Employee — activate your account
 
-1. As an administrator, open `/admin/people`, choose **Invite a staff member**, enter a name and work email and select **Send invite**.
-2. **Stop if the person is Invited.** This build records an invitation only. It has no invitation delivery, acceptance or activation flow. The following steps require an active account with sign-in already set up. Creating a staff profile does not create credentials.
-3. At `/admin/roles` choose **Assign a role**, select the staff member and role, choose **Give role**, then **Apply role change**. Use **Start read-only preview** at `/admin/view-as` to check the person's menu.
-4. For self-service, check **Open My work** and **Open staff profiles** at Own scope. Add **Check in and out** and **Ask for leave** only when needed. Attendance and leave permissions alone do not make People appear in the menu.
-5. With People editing access, open **People → Staff → Add a staff profile** (`/app/people/staff/new`). Choose an active person in your scope who has no profile yet. Enter the job title, manager, country and first day. Use two uppercase letters for the country or leave it blank for the company default. Choose **Save profile**.
-6. On the profile, choose **Set a leave balance**. Select a leave type and year, enter the allowance in days and choose **Save balance**. If there are no leave types, an authorised administrator can configure them at `/app/people/leave/settings`.
+1. Open the company link in the **Set up your account** email. Check that the domain belongs to your company. The path is `/accept-invite`. Use the newest invitation within 24 hours of issue.
+2. Enter your work email and the separate **Invitation code** from the email. Choose **Continue**. The code works once.
+3. In your authenticator app, add a time-based account using the **Authenticator setup key** shown on screen. Keep this key private. It is shown once. Finish within 15 minutes and before the invitation expires.
+4. Enter the six-digit code from the app, choose a password of 15–256 characters and select **Activate account**. If you lose the setup page, ask the administrator to resend the invitation and set up the new key.
+
+### Employee — sign in
+
+1. Activation opens `/sign-in`. Wait for a fresh six-digit code because activation used the current one.
+2. Enter your work email, password and fresh authenticator code. Choose **Sign in**. Employees land on `/menu`. People with full settings access land on regional settings and can open the menu from there.
+3. For a forgotten password, open `/password-reset` and request a code. Use the email code within 15 minutes, a fresh authenticator code and a new password of 15–256 characters. Contact your administrator if you lost the authenticator.
+
+### Administrator — check access and create the profile
+
+1. At `/admin/roles` choose **Assign a role**, select the staff member and role, choose **Give role**, then **Apply role change**. Use **Start read-only preview** at `/admin/view-as` to check the person's menu.
+2. For self-service, check **Open My work** and **Open staff profiles** at Own scope. Add **Check in and out** and **Ask for leave** only when needed. Attendance and leave permissions alone do not make People appear in the menu.
+3. With People editing access, open **People → Staff → Add a staff profile** (`/app/people/staff/new`). Choose an active person in your scope who has no profile yet. Enter the job title, manager, country and first day. Use two uppercase letters for the country or leave it blank for the company default. Choose **Save profile**.
+4. On the profile, choose **Set a leave balance**. Select a leave type and year, enter the allowance in days and choose **Save balance**. If there are no leave types, an authorised administrator can configure them at `/app/people/leave/settings`.
 
 ### First day as an employee
 

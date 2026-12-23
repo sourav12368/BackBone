@@ -14,7 +14,7 @@ export from `53101b0`. No live service or release was tested.
 | --- | --- |
 | M0 | Local workspace builds. Hosted CI remains unverified. |
 | M1 | Built. Owner sign-off withheld. Keep #90 open for the export design. |
-| M2 | Admin journey audited. Retention rules can now be saved. Invitation acceptance and activation are missing. |
+| M2 | Invitation delivery through a test transport, activation and first login covered locally. Live SMTP delivery still needs verification. |
 | M3 | Built. Picker and duty grant changes covered locally. |
 | M4 | Built with stand-in Graph coverage. Live lead delivery unverified. |
 | M5 | Built. Payroll removal tested locally. Periods await owner approval. |
@@ -33,6 +33,31 @@ Process counters are lost on restart. The database account lockout in 0047 survi
 Keep both issues open until a trusted forwarding boundary is specified and tested
 through Caddy. Do not trust an arbitrary client header.
 
+### Integration review after 42f3d47
+
+The invitation flow uses migration 0031. See `crates/core/src/actions/invitation.rs`
+for expiry, concurrent acceptance, rollback, cancellation and replay tests.
+`crates/web/src/http_tests.rs` exercises an invited employee using the restricted
+database role. The mail worker uses a synthetic transport in tests. No live inbox
+or browser was exercised.
+
+Open findings against the imported code at `6317dd6` require follow-up before release.
+
+| Severity | Evidence | Follow-up |
+| --- | --- | --- |
+| High | `crates/plugins/finance/src/queries.rs:586–622` scopes export documents to the customer and company only. The customer and document can have different owners. No production caller was found. | Enforce document scope on estimates, invoices and associated email rows before exposing the export. Test mixed owners. |
+| Medium | `crates/plugins/finance/src/screens.rs:1146–1148` and `crates/plugins/payroll/src/screens.rs:1011–1012` ignore unlink errors. | Fail before writing personal data when a temporary file cannot be unlinked. |
+| Medium | `crates/plugins/automation/src/queries.rs:148,205` joins a rule by ID alone. | Require the same company on both sides and test inconsistent references. |
+| Low | `crates/web/src/lib.rs:28–43` caches CSS for the life of the process. | Restart after rebuilding local CSS. Consider bypassing this cache in debug builds. |
+
+Antigravity reported a single local release run per load level from 42f3d47 to
+b3fd496. At 200 clients the p95 changed from 124 to 107 ms. At 50 clients it
+changed from 37 to 49 ms. These runs used one synthetic session on a Mac.
+`scripts/load-test.cjs:15–33` follows redirects, checks the final HTTP status and
+does not enforce the latency threshold. Repeat on representative infrastructure
+with a separate generator, authenticated page assertions and repeated samples.
+The earlier production target remains unproven.
+
 ### Candidate issue reconciliation
 
 Check current titles and acceptance evidence before closing anything. Candidates from
@@ -41,13 +66,14 @@ the saved inventory are M3 #136, #142–143, #145–146, #259, #329, #335–336,
 M7 #187–197, M8 #198–205 and M10 #208–213. Check #160–163 individually.
 Review #118 and draft #384 for supersession. Leave #278 for the owner.
 
-Keep #43, #80–88, #90, #206–207, #214–215 and #373 open. The lease,
-erasure and PDF tests passed 20 consecutive local repetitions. That evidence
-alone does not establish root cause for #287, #306 or #332.
+Keep #43, #80–88, #90, #206–207, #214–215 and #373 open. For #287 the
+lease fixtures now expire selected rows explicitly. For #306 the step-up fixtures
+avoid the end of the authenticator interval. For #332 test PDF font subsets and
+standalone action keys separately. Validate issue closure against the live tracker later.
 
 ### Proposed follow-up for review against main
 
-**Complete the digest queue and add manual finance and payroll retention**
+**Add staff onboarding, manual retention controls and queued digest delivery**
 
 Review the local changes since `662897b` against the current base before publication.
 Check the two core migration numbers, app-role grants, refusal paths, confirmation
