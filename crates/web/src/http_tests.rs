@@ -26,13 +26,13 @@ fn app(pool: &PgPool) -> Router {
         include_str!("../locales/en-GB.ftl"),
     )
     .unwrap();
-    sessions::build(
+    crate::harden(sessions::build(
         pool.clone(),
         Arc::new(kit),
         ORIGIN.to_owned(),
         Zeroizing::new(KEY),
     )
-    .unwrap()
+    .unwrap())
     .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000))))
 }
 
@@ -487,6 +487,11 @@ async fn every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_
             "role_id=00000000-0000-0000-0000-000000000009&plugin=my_work&available=false",
         ),
         ("/theme", "theme=dark"),
+        // Plugin screens post through one registry, and uploads have their own route.
+        ("/app/projects/do/task_save", ""),
+        ("/app/leads/do/lead_new", ""),
+        ("/app/finance/do/payment_record", ""),
+        ("/app/projects/upload", ""),
     ];
     let origin_sets: [Vec<&str>; 4] = [
         vec![],
@@ -5085,4 +5090,38 @@ async fn plugin_uploads_are_checked_before_the_plugin_sees_them_and_downloads_ca
         StatusCode::UNAUTHORIZED
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Every kind of response carries the baseline headers, not only rendered pages: a success, a
+/// missing page, a wrong method, a refusal, a redirect and JSON. A page that sets its own
+/// policy (the board) keeps it.
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn every_response_carries_the_baseline_headers(pool: PgPool) {
+    let app = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&app, &owner, None).await;
+    let calls = [
+        ("success page", get("/menu", Some(&cookie))),
+        ("signed-out page", get("/menu", None)),
+        ("sign-in page", get("/sign-in", None)),
+        ("unknown path", get("/no/such/page", Some(&cookie))),
+        ("unknown plugin page", get("/app/nothing/here", Some(&cookie))),
+        ("wrong method", get("/sign-out", Some(&cookie))),
+        ("json", get("/api/plugins", Some(&cookie))),
+        ("refused origin", post("/theme", Some(&cookie), vec!["https://other.invalid"], "theme=dark")),
+        ("asset", get("/assets/theme.css", Some(&cookie))),
+    ];
+    for (what, call) in calls {
+        let (status, headers) = send(&app, call).await;
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{what} ({status})");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{what} ({status})");
+        let policy = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap_or_else(|| panic!("{what} ({status}) has no CSP"))
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("frame-ancestors 'none'"), "{what}: {policy}");
+        assert!(policy.contains("default-src 'none'"), "{what}: {policy}");
+        assert!(!policy.contains("unsafe"), "{what}: {policy}");
+    }
 }
