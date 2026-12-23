@@ -127,23 +127,31 @@ pub fn start_whatsapp_outbound(pool: PgPool) -> std::io::Result<()> {
 }
 
 /// One send. A company switched to `live` with a token is sent through Meta's Graph API
-/// (`META_GRAPH_BASE` may point at a stand-in for Meta); every other company is handed to the
-/// stand-in, which sends nothing.
+/// (`META_GRAPH_BASE` may point at a stand-in for Meta), each with its own token; every other
+/// company is handed to the stand-in, which sends nothing.
 async fn whatsapp_pass(
     pool: &PgPool,
     key: &backbone_core::actions::intake::FieldKey,
     stand_in: &backbone_plugin_whatsapp::outbound::StandIn,
 ) -> Result<bool, backbone_core::actions::ActionError> {
-    use backbone_plugin_whatsapp::outbound::{GraphSender, deliver_once, live_target};
-    if let Some(target) = live_target(pool, key).await? {
-        let base = std::env::var("META_GRAPH_BASE")
-            .unwrap_or_else(|_| crate::graph::DEFAULT_BASE.to_owned());
-        let base = format!("{}/{}", base.trim_end_matches('/'), target.phone_number_id);
-        if let Ok(graph) = crate::graph::GraphClient::new(&base, &target.token) {
-            return deliver_once(pool, key, &GraphSender::new(&graph)).await;
+    use backbone_plugin_whatsapp::outbound::{claim_next, live_target, send_and_finish};
+    let Some(claimed) = claim_next(pool).await? else {
+        return Ok(false);
+    };
+    let client = match live_target(pool, key, claimed.company).await? {
+        Some(target) => {
+            let base = std::env::var("META_GRAPH_BASE")
+                .unwrap_or_else(|_| crate::graph::DEFAULT_BASE.to_owned());
+            let base = format!("{}/{}", base.trim_end_matches('/'), target.phone_number_id);
+            crate::graph::GraphClient::new(&base, &target.token).ok()
         }
-    }
-    deliver_once(pool, key, stand_in).await
+        None => None,
+    };
+    let graph = client
+        .as_ref()
+        .map(|c| c as &dyn backbone_core::graph::Graph);
+    send_and_finish(pool, key, stand_in, graph, &claimed).await?;
+    Ok(true)
 }
 
 /// Open the file stores named by `FILES_DIR` (uploads are off when it is unset) and, every ten

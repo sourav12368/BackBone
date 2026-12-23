@@ -171,12 +171,19 @@ pub struct LiveTarget {
     pub token: zeroize::Zeroizing<String>,
 }
 
-/// The live target, if a company is switched to `live` and has a token. The token is opened
-/// here, in the worker, and nowhere else.
-pub async fn live_target(pool: &PgPool, key: &FieldKey) -> Result<Option<LiveTarget>, ActionError> {
+/// The live target of `company`, if it is switched to `live` and has a token. Always asked
+/// for the company of the message being sent, so one company's token can never carry
+/// another's messages. The token is opened here, in the worker, and nowhere else.
+pub async fn live_target(
+    pool: &PgPool,
+    key: &FieldKey,
+    company: Uuid,
+) -> Result<Option<LiveTarget>, ActionError> {
     let row = sqlx::query!(
         r#"SELECT company_id, phone_number_id, token_sealed AS "token_sealed!"
-           FROM whatsapp_setting WHERE mode='live' AND token_sealed IS NOT NULL LIMIT 1"#
+           FROM whatsapp_setting
+           WHERE company_id=$1 AND mode='live' AND token_sealed IS NOT NULL"#,
+        company
     )
     .fetch_optional(pool)
     .await?;
@@ -209,6 +216,7 @@ impl Validate for ClaimInput {
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct Claimed {
     pub id: Uuid,
+    pub company: Uuid,
     pub contact: Uuid,
     pub phone_sealed: Vec<u8>,
     pub body: String,
@@ -266,7 +274,7 @@ impl Action for Claim {
         .execute(&mut **tx)
         .await?;
         let row = sqlx::query!(
-            r#"SELECT m.id, m.contact_id, m.body, m.template_params, c.phone_sealed,
+            r#"SELECT m.id, m.company_id, m.contact_id, m.body, m.template_params, c.phone_sealed,
                       t.name AS "template_name?", t.language AS "template_language?",
                       s.mode AS "mode?"
                FROM whatsapp_message m
@@ -296,6 +304,7 @@ impl Action for Claim {
         Ok((
             Some(Claimed {
                 id: row.id,
+                company: row.company_id,
                 contact: row.contact_id,
                 phone_sealed: row.phone_sealed,
                 body: row.body,
@@ -441,6 +450,37 @@ pub async fn deliver_once<S: Sender>(
     )
     .await?;
     Ok(true)
+}
+
+/// Take the next message that is ready, if any. Pair with [`send_and_finish`], choosing the
+/// sender for `claimed.company`.
+pub async fn claim_next(pool: &PgPool) -> Result<Option<Claimed>, ActionError> {
+    run_system::<Claim>(pool, ClaimInput {}).await
+}
+
+/// Send one claimed message and record the outcome. `graph` is the Graph transport of the
+/// message's own company when it is live with a token; without one the stand-in is used,
+/// which sends nothing.
+pub async fn send_and_finish(
+    pool: &PgPool,
+    key: &FieldKey,
+    stand_in: &StandIn,
+    graph: Option<&dyn Graph>,
+    claimed: &Claimed,
+) -> Result<(), ActionError> {
+    let outcome = match graph {
+        Some(graph) => send_claimed(key, &GraphSender::new(graph), claimed).await,
+        None => send_claimed(key, stand_in, claimed).await,
+    };
+    run_system::<Finish>(
+        pool,
+        FinishInput {
+            id: claimed.id,
+            outcome,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn send_claimed<S: Sender>(key: &FieldKey, sender: &S, claimed: &Claimed) -> Outcome {

@@ -745,7 +745,7 @@ async fn a_live_company_with_a_token_sends_through_the_graph_seam(pool: PgPool) 
     let s = setup(&pool).await;
     let key = key();
     // No token yet: nothing to send through.
-    assert!(live_target(&pool, &key).await.unwrap().is_none());
+    assert!(live_target(&pool, &key, COMPANY).await.unwrap().is_none());
     let company = settings::company(&ctx(&pool, &ADMIN_HASH)).await.unwrap();
     settings::save(
         &ctx(&pool, &ADMIN_HASH),
@@ -764,7 +764,7 @@ async fn a_live_company_with_a_token_sends_through_the_graph_seam(pool: PgPool) 
     )
     .await
     .unwrap();
-    let target = live_target(&pool, &key).await.unwrap().unwrap();
+    let target = live_target(&pool, &key, COMPANY).await.unwrap().unwrap();
     assert_eq!(target.phone_number_id, NUMBER_ID);
     assert_eq!(&*target.token, "page-token-123");
 
@@ -908,5 +908,51 @@ async fn a_stop_after_queueing_stops_the_message_before_it_is_sent(pool: PgPool)
     assert_eq!(
         (status.as_str(), failure.as_deref()),
         ("failed", Some("suppressed"))
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn each_company_sends_with_its_own_token_only(pool: PgPool) {
+    use crate::outbound::live_target;
+    let _ = setup(&pool).await;
+    foreign_company(&pool).await;
+    let key = key();
+    let other = Uuid::from_u128(0xa2);
+    let live = |token: &'static str, hash: &'static [u8; 32], company: Uuid, id: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let key = self::key();
+            settings::save(
+                &ctx(&pool, hash),
+                &key,
+                company,
+                SaveInput {
+                    phone_number_id: id.into(),
+                    business_account_id: "200000000001".into(),
+                    token_sealed: None,
+                    verify_token_hash: None,
+                    intake_source: None,
+                    mode: "live".into(),
+                },
+                Some(token),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    live("token-one", &ADMIN_HASH, COMPANY, "100000000001").await;
+    // The second company has no live setting yet: it must not borrow the first one's token.
+    assert!(live_target(&pool, &key, other).await.unwrap().is_none());
+    live("token-two", &FOREIGN_HASH, other, "100000000002").await;
+    let one = live_target(&pool, &key, COMPANY).await.unwrap().unwrap();
+    let two = live_target(&pool, &key, other).await.unwrap().unwrap();
+    assert_eq!(
+        (one.token.to_string(), one.phone_number_id.as_str()),
+        ("token-one".to_owned(), "100000000001")
+    );
+    assert_eq!(
+        (two.token.to_string(), two.phone_number_id.as_str()),
+        ("token-two".to_owned(), "100000000002")
     );
 }

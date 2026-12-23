@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT company_id, phone_number_id, token_sealed AS \"token_sealed!\"\n           FROM whatsapp_setting WHERE mode='live' AND token_sealed IS NOT NULL LIMIT 1",
+  "query": "SELECT company_id, phone_number_id, token_sealed AS \"token_sealed!\"\n           FROM whatsapp_setting\n           WHERE company_id=$1 AND mode='live' AND token_sealed IS NOT NULL",
   "describe": {
     "columns": [
       {
@@ -38,7 +38,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -46,5 +48,5 @@
       true
     ]
   },
-  "hash": "633e479680e34c29af01e276c33ae794024d6631df7fc60c11cca0c28a8d700f"
+  "hash": "2e34ca7c7c7425b3710675b5865d3efbd0aa52fd2fac230658f48e457fda2885"
 }
