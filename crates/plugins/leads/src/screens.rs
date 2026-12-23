@@ -884,16 +884,35 @@ pub fn act<'a>(
                 .await?;
                 Ok(id.to_string())
             }
-            "stage_move" => run::<Move>(
-                ctx,
-                MoveInput {
-                    lead: f.id("lead")?,
-                    stage: f.id("stage")?,
-                    next_follow_up_on: f.some("next_follow_up_on")?.map(str::to_owned),
-                },
-            )
-            .await
-            .map(|status| status.to_string()),
+            "stage_move" => {
+                let date = f.some("next_follow_up_on")?.map(str::to_owned);
+                let moved = run::<Move>(
+                    ctx,
+                    MoveInput {
+                        lead: f.id("lead")?,
+                        stage: f.id("stage")?,
+                        next_follow_up_on: date.clone(),
+                    },
+                )
+                .await;
+                match moved {
+                    // The rule from BUILD.md: a lead that stays open needs a next follow-up,
+                    // and a closed one must not have one. Say which, in plain words.
+                    Err(ActionError::Invalid) => {
+                        let closes = queries::stage_is_closed(ctx, f.id("stage")?).await?;
+                        Err(match (closes, date.is_some()) {
+                            (Some(false), false) => {
+                                ActionError::Refused("leads-refuse-follow-up-required")
+                            }
+                            (Some(true), true) => {
+                                ActionError::Refused("leads-refuse-follow-up-on-closed")
+                            }
+                            _ => ActionError::Invalid,
+                        })
+                    }
+                    other => other.map(|status| status.to_string()),
+                }
+            }
             "followup_set" => {
                 run::<FollowUpSet>(
                     ctx,

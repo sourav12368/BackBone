@@ -320,7 +320,7 @@ fn plugin_failure(error: ActionError) -> StatusCode {
     match error {
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::PluginDisabled => StatusCode::NOT_FOUND,
-        ActionError::Invalid => StatusCode::BAD_REQUEST,
+        ActionError::Invalid | ActionError::Refused(_) => StatusCode::BAD_REQUEST,
         ActionError::Conflict => StatusCode::CONFLICT,
         _ => StatusCode::FORBIDDEN,
     }

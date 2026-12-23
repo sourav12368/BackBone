@@ -127,7 +127,10 @@ async fn a_person_can_add_move_log_reassign_and_merge_from_the_screens(pool: PgP
         &post(&[("lead", &a), ("stage", &open), ("next_follow_up_on", "")]),
     )
     .await;
-    assert!(matches!(refused, Err(ActionError::Invalid)));
+    assert!(matches!(
+        refused,
+        Err(ActionError::Refused("leads-refuse-follow-up-required"))
+    ));
     act(
         &c,
         "stage_move",
@@ -185,7 +188,10 @@ async fn a_person_can_add_move_log_reassign_and_merge_from_the_screens(pool: PgP
         ]),
     )
     .await;
-    assert!(matches!(with_date, Err(ActionError::Invalid)));
+    assert!(matches!(
+        with_date,
+        Err(ActionError::Refused("leads-refuse-follow-up-on-closed"))
+    ));
     act(
         &c,
         "stage_move",
