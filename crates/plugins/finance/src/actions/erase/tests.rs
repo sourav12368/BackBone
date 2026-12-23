@@ -285,3 +285,115 @@ async fn the_export_shows_what_is_held_and_respects_scope(pool: PgPool) {
     assert!(after["customer"]["email"].is_null());
     assert_eq!(after["emails"][0]["to"], "erased@erased.invalid");
 }
+
+async fn set_export_scope(pool: &PgPool, scope: &str) {
+    sqlx::query(
+        "UPDATE person_grant SET scope=$1 WHERE capability='finance.view' AND person_id=$2",
+    )
+    .bind(scope)
+    .bind(OWNER)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn security_export_estimates_require_document_scope(pool: PgPool) {
+    use crate::actions::estimate::Save;
+    use crate::actions::tests::{estimate, line};
+    fixture(&pool, "team").await;
+    let app = as_app(&pool).await;
+    let c = new_customer(&pool, &OWNER_HASH, "Sample").await;
+    let owner = ctx(&app, &OWNER_HASH);
+    for actor in [&OWNER_HASH, &MATE_HASH] {
+        run::<Save>(
+            &ctx(&pool, actor),
+            estimate(c, "GBP", vec![line("Work", 1000, 1000, 2000)]),
+        )
+        .await
+        .unwrap();
+    }
+    let team = customer_export(&owner, c).await.unwrap();
+    assert_eq!(team["estimates"].as_array().unwrap().len(), 2);
+    set_export_scope(&pool, "own").await;
+    assert!(matches!(
+        customer_export(&owner, c).await,
+        Err(ActionError::NotFound)
+    ));
+    set_export_scope(&pool, "team").await;
+    sqlx::query("UPDATE team SET archived=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        customer_export(&owner, c).await,
+        Err(ActionError::NotFound)
+    ));
+    set_export_scope(&pool, "all").await;
+    assert_eq!(customer_export(&owner, c).await.unwrap(), team);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn security_export_invoice_and_recipient_require_document_scope(pool: PgPool) {
+    fixture(&pool, "team").await;
+    let app = as_app(&pool).await;
+    let c = new_customer(&pool, &OWNER_HASH, "Sample").await;
+    // Keep the customer and estimate in scope so only the invoice can cause refusal.
+    let invoice = draft_invoice(&pool, &OWNER_HASH, c).await;
+    sqlx::query("UPDATE finance_invoice SET owner_id=$1 WHERE id=$2")
+        .bind(MATE)
+        .bind(invoice)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mate = ctx(&pool, &MATE_HASH);
+    run::<Issue>(&mate, issue(invoice, "2099-01-31"))
+        .await
+        .unwrap();
+    run::<Send>(&mate, SendInput { invoice, to: None })
+        .await
+        .unwrap();
+    let owner = ctx(&app, &OWNER_HASH);
+    let team = customer_export(&owner, c).await.unwrap();
+    assert_eq!(team["emails"][0]["to"], "bills@example.invalid");
+    assert_eq!(team["invoices"].as_array().unwrap().len(), 1);
+    set_export_scope(&pool, "own").await;
+    assert!(matches!(
+        customer_export(&owner, c).await,
+        Err(ActionError::NotFound)
+    ));
+    set_export_scope(&pool, "team").await;
+    sqlx::query("UPDATE team SET archived=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        customer_export(&owner, c).await,
+        Err(ActionError::NotFound)
+    ));
+    set_export_scope(&pool, "all").await;
+    assert_eq!(customer_export(&owner, c).await.unwrap(), team);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn security_export_preserves_the_section_cap(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let c = new_customer(&pool, &OWNER_HASH, "Sample").await;
+    let owner = ctx(&pool, &OWNER_HASH);
+    for rows in [10_000_i32, 1] {
+        sqlx::query(
+            "INSERT INTO finance_estimate
+             (id, created_by, company_id, owner_id, customer_id, currency, reverse_charge, net_minor, vat_minor, gross_minor)
+             SELECT gen_random_uuid(),$1,$2,$1,$3,'GBP',false,0,0,0 FROM generate_series(1,$4::int)"
+        ).bind(OWNER).bind(COMPANY).bind(c).bind(rows).execute(&pool).await.unwrap();
+        let export = customer_export(&owner, c).await;
+        if rows == 10_000 {
+            assert_eq!(
+                export.unwrap()["estimates"].as_array().unwrap().len(),
+                10_000
+            );
+        } else {
+            assert!(matches!(export, Err(ActionError::TooLarge)));
+        }
+    }
+}
