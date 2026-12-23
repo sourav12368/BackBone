@@ -4118,7 +4118,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         "No impact assessments recorded yet.",
         "8 processing activities recorded.",
         "No breaches recorded yet.",
-        "9 data types configured (0 in force).",
+        "15 data types configured (0 in force).",
         "No non-owner staff accounts are available to erase yet.",
         "You haven’t given consent for anything yet.",
     ] {
@@ -4365,7 +4365,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     assert_eq!(updated_status, StatusCode::OK);
     for needle in [
         "1 breaches recorded.",
-        "9 data types configured (1 in force).",
+        "15 data types configured (1 in force).",
         "4 non-owner staff accounts in the staff directory.",
         "1 currently under legal hold.",
         "1 active consent records (1 total).",
