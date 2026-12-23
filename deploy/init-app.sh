@@ -140,6 +140,14 @@ GRANT INSERT (id, created_by, company_id, plugin, kind, name, secret_sealed) ON 
 GRANT UPDATE (revoked_at, updated_at) ON intake_source TO app;
 GRANT SELECT (source_id, delivery_id, created_at) ON intake_delivery TO app;
 GRANT INSERT (source_id, delivery_id) ON intake_delivery TO app;
+-- Marketing permission and suppression (decision 0024). Permission rows are withdrawn, never
+-- deleted; suppression rows are permanent, so the app may only add them.
+REVOKE ALL ON marketing_permission, marketing_suppression FROM app;
+GRANT SELECT (id, company_id, contact_kind, contact_id, entity_kind, channel, identifier_hash, basis, source, notice_version, given_at, withdrawn_at) ON marketing_permission TO app;
+GRANT INSERT (id, created_by, company_id, contact_kind, contact_id, entity_kind, channel, identifier_hash, identifier_enc, basis, source, notice_version) ON marketing_permission TO app;
+GRANT UPDATE (withdrawn_at, updated_at) ON marketing_permission TO app;
+GRANT SELECT (id, company_id, channel, identifier_hash, reason, source, suppressed_at) ON marketing_suppression TO app;
+GRANT INSERT (id, created_by, company_id, channel, identifier_hash, reason, source) ON marketing_suppression TO app;
 GRANT DELETE ON intake_delivery TO app;
 REVOKE UPDATE (file_quota_bytes) ON company FROM app;
 GRANT SELECT (file_quota_bytes) ON company TO app;
@@ -438,6 +446,57 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, lead_id, kind, note, happened_on, erased_at, created_at) ON leads_contact TO app';
         EXECUTE 'GRANT INSERT (id, created_by, lead_id, kind, note, happened_on) ON leads_contact TO app';
         EXECUTE 'GRANT UPDATE (note, erased_at) ON leads_contact TO app';
+    END IF;
+END
+$$;
+
+-- Reports digests: the schedule is edited in place and a digest is built once per period, then
+-- only its status changes, and only through reports.digest_mark and the WhatsApp digest send.
+-- The app never deletes either, so DELETE is not granted.
+DO $$
+BEGIN
+    IF to_regclass('public.reports_digest_schedule') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON reports_digest_schedule FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, frequency, channel, send_at, enabled, created_at, updated_at) ON reports_digest_schedule TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, frequency, channel, send_at, enabled) ON reports_digest_schedule TO app';
+        EXECUTE 'GRANT UPDATE (frequency, channel, send_at, enabled, updated_at) ON reports_digest_schedule TO app';
+    END IF;
+    IF to_regclass('public.reports_digest') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON reports_digest FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, schedule_id, period_start, period_end, counts, body, status, sent_at, created_at, updated_at) ON reports_digest TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, schedule_id, period_start, period_end, counts, body, status) ON reports_digest TO app';
+        EXECUTE 'GRANT UPDATE (status, sent_at, updated_at) ON reports_digest TO app';
+    END IF;
+END
+$$;
+
+-- WhatsApp: the connection, templates, contacts and the conversation log. Nothing is deleted
+-- by the app. The access token and the numbers are sealed, and only the worker opens them.
+DO $$
+BEGIN
+    IF to_regclass('public.whatsapp_setting') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON whatsapp_setting FROM app';
+        EXECUTE 'GRANT SELECT (company_id, created_by, phone_number_id, business_account_id, token_sealed, verify_token_hash, intake_source_id, mode, created_at, updated_at) ON whatsapp_setting TO app';
+        EXECUTE 'GRANT INSERT (company_id, created_by, phone_number_id, business_account_id, token_sealed, verify_token_hash, intake_source_id, mode) ON whatsapp_setting TO app';
+        EXECUTE 'GRANT UPDATE (phone_number_id, business_account_id, token_sealed, verify_token_hash, intake_source_id, mode, updated_at) ON whatsapp_setting TO app';
+    END IF;
+    IF to_regclass('public.whatsapp_template') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON whatsapp_template FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, language, category, body, param_count, status, created_at, updated_at) ON whatsapp_template TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name, language, category, body, param_count, status) ON whatsapp_template TO app';
+        EXECUTE 'GRANT UPDATE (category, body, param_count, status, updated_at) ON whatsapp_template TO app';
+    END IF;
+    IF to_regclass('public.whatsapp_contact') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON whatsapp_contact FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, phone_hash, phone_sealed, phone_tail, display_name, person_id, lead_id, last_inbound_at, created_at, updated_at) ON whatsapp_contact TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, phone_hash, phone_sealed, phone_tail, display_name, person_id) ON whatsapp_contact TO app';
+        EXECUTE 'GRANT UPDATE (display_name, person_id, lead_id, last_inbound_at, updated_at) ON whatsapp_contact TO app';
+    END IF;
+    IF to_regclass('public.whatsapp_message') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON whatsapp_message FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, contact_id, direction, kind, template_id, body, template_params, provider_id, status, failure, attempts, next_attempt, lease_until, created_at, updated_at) ON whatsapp_message TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, contact_id, direction, kind, template_id, body, template_params, provider_id, status, next_attempt) ON whatsapp_message TO app';
+        EXECUTE 'GRANT UPDATE (status, provider_id, failure, attempts, next_attempt, lease_until, updated_at) ON whatsapp_message TO app';
     END IF;
 END
 $$;

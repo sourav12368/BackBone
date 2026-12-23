@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE whatsapp_setting SET\n                    phone_number_id=$2, business_account_id=$3,\n                    token_sealed=COALESCE($4, token_sealed),\n                    verify_token_hash=COALESCE($5, verify_token_hash),\n                    intake_source_id=$6, mode=$7, updated_at=now()\n                 WHERE company_id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "809c0aad1bdd5e1b8708ae8fcb0bb23c9f1bd9f3e2ba25fbb0e2f8a990ad94f2"
+}

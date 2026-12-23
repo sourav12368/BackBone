@@ -670,6 +670,52 @@ verify_task_projection_grants() {
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM my_work_task_projection;" >/dev/null
 }
 
+# True/false answers for a list of privilege checks, as "t|f|..." in the order given.
+privileges() {
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -At -c "SELECT $1;"
+}
+
+verify_marketing_grants() {
+    # Consent rows are withdrawn, never deleted; suppression is permanent (decision 0024).
+    test "$(privileges "has_table_privilege('app', 'marketing_permission', 'DELETE'),
+        has_table_privilege('app', 'marketing_permission', 'TRUNCATE'),
+        has_column_privilege('app', 'marketing_permission', 'identifier_hash', 'UPDATE'),
+        has_column_privilege('app', 'marketing_permission', 'withdrawn_at', 'UPDATE'),
+        has_table_privilege('app', 'marketing_suppression', 'DELETE'),
+        has_table_privilege('app', 'marketing_suppression', 'TRUNCATE'),
+        has_table_privilege('app', 'marketing_suppression', 'UPDATE'),
+        has_column_privilege('app', 'marketing_suppression', 'identifier_hash', 'UPDATE'),
+        has_column_privilege('app', 'marketing_suppression', 'reason', 'INSERT')")" = "f|f|f|t|f|f|f|f|t"
+}
+
+verify_whatsapp_grants() {
+    test "$(privileges "has_table_privilege('app', 'whatsapp_setting', 'DELETE'),
+        has_column_privilege('app', 'whatsapp_setting', 'company_id', 'UPDATE'),
+        has_column_privilege('app', 'whatsapp_setting', 'token_sealed', 'UPDATE'),
+        has_table_privilege('app', 'whatsapp_template', 'DELETE'),
+        has_column_privilege('app', 'whatsapp_template', 'name', 'UPDATE'),
+        has_column_privilege('app', 'whatsapp_template', 'status', 'UPDATE'),
+        has_table_privilege('app', 'whatsapp_contact', 'DELETE'),
+        has_column_privilege('app', 'whatsapp_contact', 'phone_hash', 'UPDATE'),
+        has_column_privilege('app', 'whatsapp_contact', 'phone_sealed', 'UPDATE'),
+        has_column_privilege('app', 'whatsapp_contact', 'last_inbound_at', 'UPDATE'),
+        has_table_privilege('app', 'whatsapp_message', 'DELETE'),
+        has_table_privilege('app', 'whatsapp_message', 'TRUNCATE'),
+        has_column_privilege('app', 'whatsapp_message', 'body', 'UPDATE'),
+        has_column_privilege('app', 'whatsapp_message', 'direction', 'UPDATE'),
+        has_column_privilege('app', 'whatsapp_message', 'status', 'UPDATE')")" = "f|f|t|f|f|t|f|f|f|t|f|f|f|f|t"
+}
+
+verify_reports_grants() {
+    test "$(privileges "has_table_privilege('app', 'reports_digest_schedule', 'DELETE'),
+        has_column_privilege('app', 'reports_digest_schedule', 'person_id', 'UPDATE'),
+        has_column_privilege('app', 'reports_digest_schedule', 'send_at', 'UPDATE'),
+        has_table_privilege('app', 'reports_digest', 'DELETE'),
+        has_column_privilege('app', 'reports_digest', 'body', 'UPDATE'),
+        has_column_privilege('app', 'reports_digest', 'counts', 'UPDATE'),
+        has_column_privilege('app', 'reports_digest', 'status', 'UPDATE')")" = "f|f|t|f|f|f|t"
+}
+
 apply_plugin_migrations() {
     while IFS= read -r migration; do
         "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f "$migration" >/dev/null
@@ -701,6 +747,13 @@ verify_leads_grants
 apply_plugin_migrations finance
 run_init_app
 verify_finance_grants
+verify_marketing_grants
+apply_plugin_migrations reports
+run_init_app
+verify_reports_grants
+apply_plugin_migrations whatsapp
+run_init_app
+verify_whatsapp_grants
 # The my_work migrations arrive step by step (0001 duties then 0002 projection upgrade).
 "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -f migrations/my_work/0001_duties.sql >/dev/null
 run_init_app
@@ -725,6 +778,9 @@ GRANT ALL ON payroll_pay_item, payroll_salary, payroll_run, payroll_run_input, p
 GRANT ALL ON intake_source, intake_delivery TO app;
 GRANT ALL ON leads_intake_target TO app;
 GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate, leads_contact TO app;
+GRANT ALL ON marketing_permission, marketing_suppression TO app;
+GRANT ALL ON reports_digest_schedule, reports_digest TO app;
+GRANT ALL ON whatsapp_setting, whatsapp_template, whatsapp_contact, whatsapp_message TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -740,6 +796,9 @@ verify_projects_grants
 verify_people_grants
 verify_payroll_grants
 verify_leads_grants
+verify_marketing_grants
+verify_reports_grants
+verify_whatsapp_grants
 verify_finance_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects, people, payroll, leads and finance grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects, people, payroll, leads, finance, marketing consent, reports and whatsapp grants on fresh install and upgrade."

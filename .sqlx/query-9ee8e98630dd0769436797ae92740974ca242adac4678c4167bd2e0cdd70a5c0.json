@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO reports_digest\n           (id, created_by, schedule_id, period_start, period_end, counts, body, status)\n         VALUES ($1,$2,$3,$4::text::date,$5::text::date,$6::text::jsonb,$7,$8)\n         ON CONFLICT (schedule_id, period_start) DO NOTHING\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "reports_digest",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9ee8e98630dd0769436797ae92740974ca242adac4678c4167bd2e0cdd70a5c0"
+}
