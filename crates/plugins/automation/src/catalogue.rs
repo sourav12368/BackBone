@@ -23,6 +23,9 @@ pub enum Step {
     /// Move the next follow-up of the lead the event is about, to some days after the run.
     /// Only for rules that start on a lead event, so there is a lead to move.
     SetLeadFollowUp { in_days: i64 },
+    /// Queue a payment reminder email for the invoice the event is about. Finance decides
+    /// whether it is due (overdue, unpaid, not asked too often); a "not yet" is a normal answer.
+    QueueInvoiceReminder,
 }
 
 /// What the catalogue knows about an entry, for the builder dropdown and for the checks.
@@ -38,7 +41,7 @@ pub struct Entry {
     pub emits: &'static [&'static str],
 }
 
-pub const ENTRIES: [Entry; 2] = [
+pub const ENTRIES: [Entry; 3] = [
     Entry {
         id: "create_task",
         label: "automation-step-create-task",
@@ -53,7 +56,17 @@ pub const ENTRIES: [Entry; 2] = [
         capability: "leads.edit",
         emits: &["followup.set"],
     },
+    Entry {
+        id: "queue_invoice_reminder",
+        label: "automation-step-queue-invoice-reminder",
+        call: "finance.reminder_queue",
+        capability: "finance.edit",
+        emits: &["invoice.reminder_queued"],
+    },
 ];
+
+/// Events whose subject is an invoice. `payment.received` is about a payment, so it is not here.
+pub const INVOICE_EVENTS: [&str; 2] = ["invoice.issued", "invoice.overdue"];
 
 /// Events whose subject is a lead, so a step that acts on "the lead" may start from them.
 pub const LEAD_EVENTS: [&str; 4] = [
@@ -68,6 +81,7 @@ impl Step {
         match self {
             Step::CreateTask { .. } => &ENTRIES[0],
             Step::SetLeadFollowUp { .. } => &ENTRIES[1],
+            Step::QueueInvoiceReminder => &ENTRIES[2],
         }
     }
 
@@ -98,6 +112,7 @@ impl Step {
                     Err(ActionError::Invalid)
                 }
             }
+            Step::QueueInvoiceReminder => Ok(()),
         }
     }
 
@@ -128,6 +143,10 @@ impl Step {
                 "lead": subject.filter(|s| !s.is_nil()).ok_or(ActionError::Invalid)?,
                 "next_follow_up_on": due_on,
             }),
+            Step::QueueInvoiceReminder => json!({
+                "invoice": subject.filter(|s| !s.is_nil()).ok_or(ActionError::Invalid)?,
+                "key": step_key(run, index),
+            }),
         })
     }
 
@@ -135,6 +154,7 @@ impl Step {
         match self {
             Step::CreateTask { due_in_days, .. } => *due_in_days,
             Step::SetLeadFollowUp { in_days } => *in_days,
+            Step::QueueInvoiceReminder => 0,
         }
     }
 }

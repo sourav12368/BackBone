@@ -80,16 +80,61 @@ fn stage_kind<'a, 'b>(_: &'a Access, input: Value, _: &'a mut Tx<'b>) -> CallFut
     })
 }
 
+/// Stands in for `finance.invoice_summary`: an invoice id ending in `NN` owes `NN` hundred, and
+/// one ending in `ff` is one the creator may not see.
+fn invoice_summary<'a, 'b>(_: &'a Access, input: Value, _: &'a mut Tx<'b>) -> CallFuture<'a> {
+    Box::pin(async move {
+        let invoice = input["invoice"]
+            .as_str()
+            .and_then(|k| k.parse::<Uuid>().ok())
+            .ok_or(ActionError::Invalid)?;
+        let low = (invoice.as_u128() & 0xff) as i64;
+        if low == 0xff {
+            return Err(ActionError::Denied);
+        }
+        Ok(CallOutput {
+            value: serde_json::json!({ "owing_minor": low * 100 }),
+            events: Vec::new(),
+        })
+    })
+}
+
+/// Stands in for `finance.reminder_queue`: records the invoice and key once, and refuses an
+/// invoice ending in `ee` as a paid one would be.
+fn reminder_queue<'a, 'b>(_: &'a Access, input: Value, tx: &'a mut Tx<'b>) -> CallFuture<'a> {
+    Box::pin(async move {
+        let invoice = input["invoice"]
+            .as_str()
+            .and_then(|k| k.parse::<Uuid>().ok());
+        let key = input["key"].as_str().and_then(|k| k.parse::<Uuid>().ok());
+        if invoice.is_some_and(|i| i.as_u128() & 0xff == 0xee) {
+            return Err(ActionError::Conflict);
+        }
+        sqlx::query("INSERT INTO stub_reminder (invoice, key) VALUES ($1,$2)")
+            .bind(invoice)
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+        Ok(CallOutput {
+            value: serde_json::json!({ "queued": true, "reason": "queued" }),
+            events: Vec::new(),
+        })
+    })
+}
+
 /// OWNER may edit rules and projects. MATE may only look at rules. Both are in one team.
 pub async fn fixture(pool: &PgPool) -> PgPool {
     crate::migrate(pool).await.unwrap();
     calls::register("projects.task_create_automated", create).unwrap();
     calls::register("leads.followup_set_automated", follow_up).unwrap();
     calls::register("leads.lead_stage_kind", stage_kind).unwrap();
+    calls::register("finance.invoice_summary", invoice_summary).unwrap();
+    calls::register("finance.reminder_queue", reminder_queue).unwrap();
     sqlx::raw_sql(
         r#"
         CREATE TABLE stub_task (id uuid PRIMARY KEY, title text, due_on date);
         CREATE TABLE stub_follow_up (lead uuid, due_on date);
+        CREATE TABLE stub_reminder (invoice uuid, key uuid);
         INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
         VALUES ('00000000-0000-0000-0000-0000000000a1','00000000-0000-0000-0000-000000000011','One','UTC','GBP',1,'GB');
         INSERT INTO person (id,company_id,created_by,name,email,status) VALUES
@@ -106,13 +151,16 @@ pub async fn fixture(pool: &PgPool) -> PgPool {
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','automation',true),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','projects',true),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','my_work',true),
-          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','leads',true);
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','leads',true),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','finance',true);
         INSERT INTO person_grant (id,created_by,person_id,capability,scope) VALUES
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','automation.view','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','automation.edit','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','projects.edit','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.edit','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','leads.view','all'),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','finance.edit','all'),
+          (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000011','finance.view','all'),
           (gen_random_uuid(),'00000000-0000-0000-0000-000000000011','00000000-0000-0000-0000-000000000012','automation.view','own');
         "#,
     )
@@ -120,7 +168,7 @@ pub async fn fixture(pool: &PgPool) -> PgPool {
     .await
     .unwrap();
     let app = as_app(pool).await;
-    sqlx::raw_sql("GRANT ALL ON stub_task, stub_follow_up TO app")
+    sqlx::raw_sql("GRANT ALL ON stub_task, stub_follow_up, stub_reminder TO app")
         .execute(pool)
         .await
         .unwrap();
