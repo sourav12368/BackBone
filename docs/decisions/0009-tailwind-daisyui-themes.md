@@ -1,8 +1,9 @@
 # 0009: Tailwind and daisyUI 5, one theme per brand
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-14
 - Decided by: Proposed by Claude, awaiting owner
+- Accepted by the owner on 2026-12-23 ("yes" to the coordinator's question about accepting the older proposed decisions)
 
 ## Context
 

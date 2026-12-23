@@ -1,8 +1,9 @@
 # 0025: Erasure is confirmed, justified, hold-aware and never rewrites history
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-14
 - Decided by: Owner direction (review notes)
+- Accepted by the owner on 2026-12-23 ("yes" to the coordinator's question about accepting the older proposed decisions)
 
 ## Context
 

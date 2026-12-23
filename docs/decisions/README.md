@@ -14,26 +14,26 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0006](0006-core-plus-plugins.md) | Core plus plugins, switched per company, role, person | Accepted |
 | [0007](0007-one-install-per-client.md) | One private install per client | Accepted |
 | [0008](0008-whatsapp-and-invoicing.md) | WhatsApp (official API) and invoicing plugins | Accepted |
-| [0009](0009-tailwind-daisyui-themes.md) | Tailwind and daisyUI 5, one theme per brand | Proposed |
+| [0009](0009-tailwind-daisyui-themes.md) | Tailwind and daisyUI 5, one theme per brand | Accepted |
 | [0010](0010-agent-builds-first-release.md) | One coding agent builds v1 end to end, audit afterwards | Accepted (see 0030 for single-writer rule) |
 | [0011](0011-uk-eu-market.md) | Sell to UK and EU companies | Accepted |
-| [0012](0012-advisor-log.md) | Record architecture consultations | Proposed |
-| [0013](0013-health-probes.md) | Separate liveness and database readiness | Proposed |
-| [0014](0014-install-access.md) | Serialise access changes during actions | Proposed |
-| [0015](0015-owner-enrolment.md) | Verify the first owner's authenticator during setup | Proposed |
-| [0016](0016-session-locks.md) | Recheck credentials before starting a session | Proposed |
-| [0017](0017-login-limits.md) | Limit sign-in attempts in memory | Proposed |
-| [0018](0018-scope-precedence.md) | Resolve role, group and personal grants | Proposed |
-| [0019](0019-plugin-state.md) | Enforce live plugin switches | Proposed |
-| [0020](0020-runtime-brand-kit.md) | Validate brand kits at startup | Proposed |
-| [0021](0021-regional-settings.md) | Keep regional preferences on the company | Proposed |
-| [0022](0022-password-reset.md) | Deliver single-use password codes through the worker | Proposed |
-| [0023](0023-reset-export-retention.md) | Limit reset exports and separate retention policy from enforcement | Proposed |
-| [0024](0024-marketing-permissions.md) | Marketing permission and suppression for leads, separate from staff consent | Proposed |
-| [0025](0025-erasure-safeguards.md) | Confirm, justify, hold-check and never rewrite history on erasure | Proposed |
-| [0026](0026-retention-typed-and-justified.md) | Type retention data types, rename the switch and keep justified history | Proposed |
-| [0027](0027-audit-references-only.md) | Audit log stores references, never personal values | Proposed |
-| [0028](0028-intro-video-in-repo.md) | Keep the intro video in docs/assets | Proposed |
+| [0012](0012-advisor-log.md) | Record architecture consultations | Accepted |
+| [0013](0013-health-probes.md) | Separate liveness and database readiness | Accepted |
+| [0014](0014-install-access.md) | Serialise access changes during actions | Accepted |
+| [0015](0015-owner-enrolment.md) | Verify the first owner's authenticator during setup | Accepted |
+| [0016](0016-session-locks.md) | Recheck credentials before starting a session | Accepted |
+| [0017](0017-login-limits.md) | Limit sign-in attempts in memory | Accepted |
+| [0018](0018-scope-precedence.md) | Resolve role, group and personal grants | Accepted |
+| [0019](0019-plugin-state.md) | Enforce live plugin switches | Accepted |
+| [0020](0020-runtime-brand-kit.md) | Validate brand kits at startup | Accepted |
+| [0021](0021-regional-settings.md) | Keep regional preferences on the company | Accepted |
+| [0022](0022-password-reset.md) | Deliver single-use password codes through the worker | Accepted |
+| [0023](0023-reset-export-retention.md) | Limit reset exports and separate retention policy from enforcement | Accepted |
+| [0024](0024-marketing-permissions.md) | Marketing permission and suppression for leads, separate from staff consent | Accepted |
+| [0025](0025-erasure-safeguards.md) | Confirm, justify, hold-check and never rewrite history on erasure | Accepted |
+| [0026](0026-retention-typed-and-justified.md) | Type retention data types, rename the switch and keep justified history | Accepted |
+| [0027](0027-audit-references-only.md) | Audit log stores references, never personal values | Accepted |
+| [0028](0028-intro-video-in-repo.md) | Keep the intro video in docs/assets | Accepted |
 | [0029](0029-admin-brand-settings.md) | Admin brand settings contract | Accepted |
 | [0030](0030-milestone-workflow.md) | Milestone branches, agent review roles and temporary local gate | Accepted |
 | [0031](0031-event-payloads.md) | Versioned task event references | Accepted |
