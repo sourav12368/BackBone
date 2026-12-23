@@ -20,7 +20,7 @@ control as written is not met; it needs a decision, listed in section 5).
 | Sessions: HTTP-only, SameSite=Strict, expiry, revocable, ended on deactivation | `http_tests` (`sign_in` asserts the session cookie is `__Host-`, Secure, HttpOnly, SameSite=Strict with no Domain; expired and revoked sessions, `the_signed_in_frame_needs_a_live_session`), `deactivation_revokes_every_session_and_audits_once` | Tested |
 | CSRF origin checks | `every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_origin` (core and plugin form and upload routes) | Tested |
 | Authorization: capability and scope | `a_signed_in_person_without_the_capability_is_refused_on_every_protected_route`, per-plugin refusal tests, `scripts/check-role-grants.sh` (least-privilege grants, fresh and upgrade) | Tested |
-| Authorization: **PostgreSQL RLS on pay and personal tables** | No `ROW LEVEL SECURITY` or `POLICY` exists in any migration. Pay and personal tables are protected by column-level grants to the `app` role and by the action layer, not by RLS | **Gap** |
+| Authorization: **PostgreSQL RLS on pay and personal tables** | Row-level security is enabled on the six pay tables and the eight people tables, with one `company_rows` policy each keyed on the transaction setting `app.company`, which `authorize_read` and `dispatch` bind. Tests as the restricted app role show other companies and unbound sessions see no rows (decision 0048, Proposed) | Met, pending owner acceptance of 0048 |
 | Data at rest: field encryption | `a_sealed_value_opens_only_for_its_purpose_and_id` (core `fields`), salary and bank tests in payroll (`salary_and_bank_details_are_entered_masked_and_never_shown_back`) | Tested |
 | Secrets (Meta, WhatsApp) | Meta app secret and web-form secrets are sealed (`intake` tests); WhatsApp is in M7 and not yet merged | Tested for what is merged |
 | Webhooks: signature before storing | `a_signed_post_files_a_lead_and_everything_else_is_refused`, flood and endpoint-limit tests in `app/src/intake/tests.rs`; Meta tests in `app/src/meta_leads` | Tested |
@@ -75,8 +75,8 @@ gave p95 653 ms at 200 clients, so the release build is what to deploy.
 
 ## 5. What needs a decision or the owner
 
-- **RLS** (section 1): decide to implement it (an ADR and migrations) or reword SECURITY.md to
-  say that column grants and the action layer are the control.
+- **RLS** (section 1): built as decision 0048 (Proposed) on the pay and people tables. The owner
+  accepts it or asks for changes.
 - **Lockout** (section 1): built as decision 0047 (Proposed): ten failures in 15 minutes lock a
   known account for 15 minutes, kept in the database. The owner accepts or changes the numbers.
 - Real HTTPS, HSTS, firewall and backup checks run only on a VM or in the Actions workflows.
