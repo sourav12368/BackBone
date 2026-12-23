@@ -96,6 +96,7 @@ pub fn routes(pool: PgPool, kit: Arc<backbone_core::brand::Kit>) -> io::Result<R
     let mut key = Zeroizing::new([0; 32]);
     let encoded = Zeroizing::new(std::env::var("FIELD_KEY").map_err(|_| invalid())?);
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    backbone_core::fields::install(&key).map_err(|_| invalid())?;
     build(pool, kit, origin, key)
 }
 
@@ -170,7 +171,6 @@ pub(crate) fn build(
         .route("/admin/gdpr", get(screens::gdpr_tools))
         .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
-        .route("/app/{id}/do/{action}", post(screens::plugin_do))
         .route("/app/{id}/download/{item}", get(screens::plugin_download))
         .route("/app/{id}/{*page}", get(screens::plugin_page))
         .route("/assets/board.js", get(board_js))
@@ -179,6 +179,11 @@ pub(crate) fn build(
         .route("/theme", post(switch_theme))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192));
+    // A posted screen form can carry a pasted file (a CSV import is up to 1 MiB, and form
+    // encoding can triple that), so these routes take more than the rest.
+    let screen_form_routes = Router::new()
+        .route("/app/{id}/do/{action}", post(screens::plugin_do))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024));
     let brand_routes = Router::new()
         .route(
             "/admin/brand",
@@ -192,6 +197,7 @@ pub(crate) fn build(
             backbone_core::upload::MAX_UPLOAD_BYTES as usize + 64 * 1024,
         ));
     Ok(regular
+        .merge(screen_form_routes)
         .merge(brand_routes)
         .merge(upload_routes)
         .with_state(Arc::new(Auth {
@@ -313,6 +319,7 @@ fn plugin_failure(error: ActionError) -> StatusCode {
         ActionError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         ActionError::PluginDisabled => StatusCode::NOT_FOUND,
         ActionError::Invalid => StatusCode::BAD_REQUEST,
+        ActionError::Conflict => StatusCode::CONFLICT,
         _ => StatusCode::FORBIDDEN,
     }
 }

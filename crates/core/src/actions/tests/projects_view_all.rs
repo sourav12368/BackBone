@@ -589,6 +589,7 @@ async fn verify_projects_view_all_refuses_live_revocation_disabled_plugin_and_no
         scope: Scope::All,
         session_id: None,
         consumer: None,
+        signed_source: None,
     };
     assert_eq!(
         forged.verify_projects_view_all(&mut tx).await,
@@ -599,6 +600,7 @@ async fn verify_projects_view_all_refuses_live_revocation_disabled_plugin_and_no
         scope: Scope::All,
         session_id: Some(Uuid::nil()),
         consumer: None,
+        signed_source: None,
     };
     assert_eq!(
         nil_session.verify_projects_view_all(&mut tx).await,
@@ -609,6 +611,7 @@ async fn verify_projects_view_all_refuses_live_revocation_disabled_plugin_and_no
         scope: Scope::All,
         session_id: Some(Uuid::now_v7()),
         consumer: None,
+        signed_source: None,
     };
     assert_eq!(
         nil_actor.verify_projects_view_all(&mut tx).await,

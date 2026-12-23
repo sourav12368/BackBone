@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, salary_enc, bank_account_enc, bank_sort_code_enc FROM payroll_salary\n             WHERE person_id=$1 AND company_id=$2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "payroll_salary",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "salary_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "payroll_salary",
+            "name": "salary_enc"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "bank_account_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "payroll_salary",
+            "name": "bank_account_enc"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "bank_sort_code_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "payroll_salary",
+            "name": "bank_sort_code_enc"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "c198914747e11499a61981539516634cf7377d42e9df03a08a2a07bafb752c6e"
+}

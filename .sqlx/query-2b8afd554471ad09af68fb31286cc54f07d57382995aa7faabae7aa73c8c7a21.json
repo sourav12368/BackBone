@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (e.end_date IS NULL OR e.end_date >= (now() AT TIME ZONE c.timezone)::date) AS \"current!\"\n           FROM people_employee e JOIN company c ON c.id = e.company_id\n           WHERE e.person_id=$1 AND e.company_id=$2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2b8afd554471ad09af68fb31286cc54f07d57382995aa7faabae7aa73c8c7a21"
+}

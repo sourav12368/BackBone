@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_pipeline SET last_assigned_to=$1, updated_at=now() WHERE id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "96a80424d2abc7ccb8786ee4afb61068f28adc14c10104d72c0a9d549ba14e47"
+}

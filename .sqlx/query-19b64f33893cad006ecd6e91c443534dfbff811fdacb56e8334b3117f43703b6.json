@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.name, b.allowance_days,\n                  COALESCE(SUM(r.days) FILTER (WHERE r.status = 'approved'), 0)::int AS \"taken!\",\n                  COALESCE(SUM(r.days) FILTER (WHERE r.status = 'pending'), 0)::int AS \"pending!\"\n           FROM people_leave_balance b\n           JOIN person me ON me.id = $1 AND me.company_id = b.company_id\n           JOIN people_leave_type t ON t.id = b.leave_type_id\n           LEFT JOIN people_leave_request r ON r.person_id = b.person_id\n             AND r.leave_type_id = b.leave_type_id AND extract(year FROM r.starts_on) = b.year\n           WHERE b.person_id = $2 AND b.year = $3\n           GROUP BY b.id, t.name ORDER BY lower(t.name), b.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people_leave_type",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "allowance_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "people_leave_balance",
+            "name": "allowance_days"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "taken!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "pending!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "19b64f33893cad006ecd6e91c443534dfbff811fdacb56e8334b3117f43703b6"
+}

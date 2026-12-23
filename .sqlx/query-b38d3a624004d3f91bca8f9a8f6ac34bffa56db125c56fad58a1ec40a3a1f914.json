@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT extract(year FROM now() AT TIME ZONE c.timezone)::int AS \"year!\"\n               FROM person me JOIN company c ON c.id = me.company_id WHERE me.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "year!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b38d3a624004d3f91bca8f9a8f6ac34bffa56db125c56fad58a1ec40a3a1f914"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE payroll_salary SET salary_enc=$2,\n                 bank_account_enc=COALESCE($3, bank_account_enc),\n                 bank_sort_code_enc=COALESCE($4, bank_sort_code_enc), updated_at=now()\n                 WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "82d8d2269e0267bfc77159ccc00002f31aeaef0ac790408d74544f7a5d1a95d1"
+}

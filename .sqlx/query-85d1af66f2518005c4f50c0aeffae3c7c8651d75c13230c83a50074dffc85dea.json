@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.id, l.workings_enc, p.name, r.period, c.name AS company, c.currency::text AS \"currency!\"\n           FROM payroll_run r\n           JOIN person me ON me.id=$1 AND me.company_id=r.company_id\n           JOIN company c ON c.id=r.company_id\n           JOIN payroll_run_line l ON l.run_id=r.id AND l.revision=r.revision AND l.person_id=$3\n           JOIN person p ON p.id=l.person_id\n           WHERE r.id=$2 AND ($4 OR r.status IN ('approved','locked'))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "payroll_run_line",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "workings_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "payroll_run_line",
+            "name": "workings_enc"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "period",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "period"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "company",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "company",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "currency!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "85d1af66f2518005c4f50c0aeffae3c7c8651d75c13230c83a50074dffc85dea"
+}

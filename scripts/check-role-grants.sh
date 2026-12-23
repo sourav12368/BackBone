@@ -130,6 +130,21 @@ expect_app_denied() {
     fi
 }
 
+# Like expect_app_denied, but for a refusal by a trigger or CHECK rather than a missing grant.
+expect_app_refused() {
+    local label=$1
+    local sql=$2
+    local err
+    if err=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username app --dbname postgres -c "$sql" 2>&1); then
+        echo "Expected refusal for $label, but query succeeded" >&2
+        exit 1
+    fi
+    if [[ "$err" != *"payroll run"* && "$err" != *"violates check constraint"* ]]; then
+        echo "Expected a payroll guard to refuse $label, got: $err" >&2
+        exit 1
+    fi
+}
+
 verify_scheduler_grants() {
     local id="00000000-0000-4000-8000-0000000000d1" subject="00000000-0000-4000-8000-0000000000d2"
     run_app_sql "INSERT INTO scheduler_delegation (id, created_by, company_id, delegator, plugin, subject, revision, project_id, assignee_id)
@@ -259,6 +274,91 @@ verify_finance_grants() {
         "INSERT INTO finance_reminder (id, created_by, invoice_id, key, email_id, created_at) VALUES (gen_random_uuid(), '$person_id', '$invoice_id', gen_random_uuid(), '$email_id', now());"
 }
 
+verify_intake_grants() {
+    local source_id="00000000-0000-4000-8000-000000000051"
+    run_app_sql "INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed)
+                 VALUES ('$source_id', '$person_id', '$company_id', 'leads', 'web_form', 'Website', '\\x00');" >/dev/null
+    run_app_sql "UPDATE intake_source SET revoked_at = now(), updated_at = now() WHERE id = '$source_id';" >/dev/null
+    run_app_sql "INSERT INTO intake_delivery (source_id, delivery_id) VALUES ('$source_id', 'sub-1');" >/dev/null
+    expect_app_denied "source DELETE" "DELETE FROM intake_source WHERE id = '$source_id';"
+    expect_app_denied "source TRUNCATE" "TRUNCATE intake_source;"
+    expect_app_denied "source UPDATE secret" "UPDATE intake_source SET secret_sealed = '\\x01' WHERE id = '$source_id';"
+    expect_app_denied "source UPDATE company" "UPDATE intake_source SET company_id = company_id WHERE id = '$source_id';"
+    expect_app_denied "source INSERT revoked" \
+        "INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at) VALUES (gen_random_uuid(), '$person_id', '$company_id', 'leads', 'web_form', 'x', '\\x00', now());"
+    expect_app_denied "delivery UPDATE" "UPDATE intake_delivery SET delivery_id = 'x';"
+    run_app_sql "DELETE FROM intake_delivery WHERE source_id = '$source_id';" >/dev/null
+    expect_app_denied "delivery TRUNCATE" "TRUNCATE intake_delivery;"
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<'SQL'
+DO $$
+BEGIN
+    IF to_regclass('public.leads_intake_target') IS NOT NULL THEN
+        DELETE FROM leads_intake_target;
+    END IF;
+    DELETE FROM intake_delivery;
+    DELETE FROM intake_source;
+END
+$$;
+SQL
+}
+
+verify_leads_grants() {
+    local pipeline_id="00000000-0000-4000-8000-000000000041" stage_id="00000000-0000-4000-8000-000000000042"
+    run_app_sql "INSERT INTO leads_pipeline (id, created_by, company_id, name)
+                 VALUES ('$pipeline_id', '$person_id', '$company_id', 'Weddings');" >/dev/null
+    run_app_sql "INSERT INTO leads_stage (id, created_by, pipeline_id, name, position, kind)
+                 VALUES ('$stage_id', '$person_id', '$pipeline_id', 'New', 1, 'open');" >/dev/null
+    run_app_sql "UPDATE leads_stage SET name = 'Enquiry', position = 1, updated_at = now() WHERE id = '$stage_id';" >/dev/null
+    run_app_sql "UPDATE leads_pipeline SET name = 'Weddings 2027', last_assigned_to = '$person_id', updated_at = now() WHERE id = '$pipeline_id';" >/dev/null
+    expect_app_denied "pipeline DELETE" "DELETE FROM leads_pipeline WHERE id = '$pipeline_id';"
+    expect_app_denied "pipeline TRUNCATE" "TRUNCATE leads_pipeline;"
+    expect_app_denied "pipeline UPDATE company" "UPDATE leads_pipeline SET company_id = company_id WHERE id = '$pipeline_id';"
+    expect_app_denied "stage UPDATE pipeline" "UPDATE leads_stage SET pipeline_id = pipeline_id WHERE id = '$stage_id';"
+    expect_app_denied "stage TRUNCATE" "TRUNCATE leads_stage;"
+    local source_id="00000000-0000-4000-8000-000000000043" lead_id="00000000-0000-4000-8000-000000000044"
+    run_app_sql "INSERT INTO leads_source (id, created_by, company_id, name) VALUES ('$source_id', '$person_id', '$company_id', 'Open day');" >/dev/null
+    run_app_sql "UPDATE leads_source SET name = 'Open evening', updated_at = now() WHERE id = '$source_id';" >/dev/null
+    run_app_sql "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, email_norm, next_follow_up_on)
+                 VALUES ('$lead_id', '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$source_id', '$person_id', 'Ann Example', 'Ann@Example.invalid', 'ann@example.invalid', '2027-01-15');" >/dev/null
+    run_app_sql "UPDATE leads_lead SET status = 'won', next_follow_up_on = NULL, updated_at = now() WHERE id = '$lead_id';" >/dev/null
+    expect_app_denied "lead INSERT merged" \
+        "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, owner_id, name, email_norm, status, merged_into) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$person_id', 'x', 'x@example.invalid', 'merged', '$lead_id');"
+    expect_app_denied "lead DELETE" "DELETE FROM leads_lead WHERE id = '$lead_id';"
+    expect_app_denied "lead TRUNCATE" "TRUNCATE leads_lead;"
+    expect_app_denied "lead UPDATE company" "UPDATE leads_lead SET company_id = company_id WHERE id = '$lead_id';"
+    expect_app_denied "lead UPDATE created_by" "UPDATE leads_lead SET created_by = created_by WHERE id = '$lead_id';"
+    expect_app_denied "source DELETE" "DELETE FROM leads_source WHERE id = '$source_id';"
+    expect_app_denied "source TRUNCATE" "TRUNCATE leads_source;"
+    local other_id="00000000-0000-4000-8000-000000000045"
+    run_app_sql "INSERT INTO leads_lead (id, created_by, company_id, pipeline_id, stage_id, owner_id, name, phone, phone_norm, next_follow_up_on)
+                 VALUES ('$other_id', '$person_id', '$company_id', '$pipeline_id', '$stage_id', '$person_id', 'Bob Example', '020 7946 0018', '02079460018', '2027-01-15');" >/dev/null
+    run_app_sql "INSERT INTO leads_duplicate (id, created_by, lead_id, other_id, matched_on)
+                 VALUES (gen_random_uuid(), '$person_id', '$other_id', '$lead_id', 'email');" >/dev/null
+    expect_app_denied "duplicate UPDATE" "UPDATE leads_duplicate SET matched_on = 'phone';"
+    expect_app_denied "duplicate DELETE" "DELETE FROM leads_duplicate;"
+    expect_app_denied "duplicate TRUNCATE" "TRUNCATE leads_duplicate;"
+    run_app_sql "INSERT INTO leads_contact (id, created_by, lead_id, kind, note, happened_on)
+                 VALUES (gen_random_uuid(), '$person_id', '$lead_id', 'call', 'Rang about the date', '2027-01-04');" >/dev/null
+    expect_app_denied "contact UPDATE lead" "UPDATE leads_contact SET lead_id = lead_id;"
+    expect_app_denied "contact UPDATE created_by" "UPDATE leads_contact SET created_by = created_by;"
+    run_app_sql "UPDATE leads_contact SET note = 'Erased', erased_at = now();" >/dev/null
+    run_app_sql "UPDATE leads_lead SET name = 'Erased lead', email = NULL, email_norm = NULL, erased_at = now() WHERE id = '$lead_id';" >/dev/null
+    expect_app_denied "contact DELETE" "DELETE FROM leads_contact;"
+    expect_app_denied "contact TRUNCATE" "TRUNCATE leads_contact;"
+    local target_source="00000000-0000-4000-8000-000000000052"
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        INSERT INTO intake_source (id, created_by, company_id, plugin, kind, name, secret_sealed)
+        VALUES ('$target_source', '$person_id', '$company_id', 'leads', 'web_form', 'Target', '\\x00');" >/dev/null
+    run_app_sql "INSERT INTO leads_intake_target (intake_source_id, created_by, pipeline_id) VALUES ('$target_source', '$person_id', '$pipeline_id');" >/dev/null
+    run_app_sql "UPDATE leads_intake_target SET lead_source_id = '$source_id', updated_at = now() WHERE intake_source_id = '$target_source';" >/dev/null
+    expect_app_denied "target DELETE" "DELETE FROM leads_intake_target;"
+    expect_app_denied "target TRUNCATE" "TRUNCATE leads_intake_target;"
+    expect_app_denied "target UPDATE source" "UPDATE leads_intake_target SET intake_source_id = intake_source_id;"
+    # The check runs again after the upgrade path; start that run from empty tables.
+    "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "
+        DELETE FROM leads_intake_target; DELETE FROM intake_source WHERE id = '$target_source'; DELETE FROM leads_contact; DELETE FROM leads_duplicate; DELETE FROM leads_lead; DELETE FROM leads_source; DELETE FROM leads_stage; DELETE FROM leads_pipeline;" >/dev/null
+}
+
 verify_projects_grants() {
     local project_id="00000000-0000-4000-8000-000000000031" member_id="00000000-0000-4000-8000-000000000032"
     run_app_sql "INSERT INTO projects_project (id, created_by, company_id, owner_id, name, starts_on)
@@ -328,6 +428,134 @@ verify_projects_grants() {
     expect_app_denied "attachment UPDATE task" "UPDATE projects_attachment SET task_id = task_id WHERE id = '$attachment_id';"
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_attachment; DELETE FROM file_object WHERE id = '$file_id';" >/dev/null
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM projects_time_log; DELETE FROM projects_comment; DELETE FROM projects_checklist_item; DELETE FROM projects_task; DELETE FROM projects_member; DELETE FROM projects_project;" >/dev/null
+}
+
+verify_people_grants() {
+    local emp="00000000-0000-4000-8000-000000000061" att="00000000-0000-4000-8000-000000000062"
+    local lt="00000000-0000-4000-8000-000000000063" hol="00000000-0000-4000-8000-000000000064"
+    local bal="00000000-0000-4000-8000-000000000065" req="00000000-0000-4000-8000-000000000066"
+    local link="00000000-0000-4000-8000-000000000067" doc="00000000-0000-4000-8000-000000000068"
+    local file="00000000-0000-4000-8000-000000000069"
+    run_app_sql "INSERT INTO people_employee (id, created_by, company_id, person_id, job_title, start_date)
+                 VALUES ('$emp', '$person_id', '$company_id', '$person_id', 'Clerk', '2027-01-04');" >/dev/null
+    run_app_sql "UPDATE people_employee SET job_title = 'Senior clerk', id_number_enc = decode('00', 'hex'), updated_at = now() WHERE id = '$emp';" >/dev/null
+    test "$(run_app_sql "SELECT job_title FROM people_employee WHERE id = '$emp' FOR UPDATE;")" = "Senior clerk"
+    expect_app_denied "employee DELETE" "DELETE FROM people_employee WHERE id = '$emp';"
+    expect_app_denied "employee TRUNCATE" "TRUNCATE people_employee;"
+    expect_app_denied "employee UPDATE person" "UPDATE people_employee SET person_id = person_id WHERE id = '$emp';"
+    expect_app_denied "employee UPDATE company" "UPDATE people_employee SET company_id = company_id WHERE id = '$emp';"
+    expect_app_denied "employee INSERT identity" \
+        "INSERT INTO people_employee (id, created_by, company_id, person_id, job_title, start_date, id_number_enc) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'x', '2027-01-04', decode('00', 'hex'));"
+    run_app_sql "INSERT INTO people_attendance (id, created_by, company_id, person_id, work_date, checked_in_at)
+                 VALUES ('$att', '$person_id', '$company_id', '$person_id', '2027-01-04', now());" >/dev/null
+    run_app_sql "UPDATE people_attendance SET checked_out_at = now() WHERE id = '$att';" >/dev/null
+    expect_app_denied "attendance UPDATE check-in" "UPDATE people_attendance SET checked_in_at = now() WHERE id = '$att';"
+    expect_app_denied "attendance DELETE" "DELETE FROM people_attendance WHERE id = '$att';"
+    expect_app_denied "attendance TRUNCATE" "TRUNCATE people_attendance;"
+    run_app_sql "INSERT INTO people_leave_type (id, created_by, company_id, name, paid, default_days)
+                 VALUES ('$lt', '$person_id', '$company_id', 'Annual', true, 25);" >/dev/null
+    run_app_sql "UPDATE people_leave_type SET name = 'Annual leave', default_days = 20, updated_at = now() WHERE id = '$lt';" >/dev/null
+    expect_app_denied "leave type DELETE" "DELETE FROM people_leave_type WHERE id = '$lt';"
+    expect_app_denied "leave type UPDATE company" "UPDATE people_leave_type SET company_id = company_id WHERE id = '$lt';"
+    run_app_sql "INSERT INTO people_holiday (id, created_by, company_id, country, on_date, name)
+                 VALUES ('$hol', '$person_id', '$company_id', 'GB', '2027-01-06', 'Midweek Day');" >/dev/null
+    expect_app_denied "holiday UPDATE" "UPDATE people_holiday SET name = 'x' WHERE id = '$hol';"
+    expect_app_denied "holiday TRUNCATE" "TRUNCATE people_holiday;"
+    run_app_sql "INSERT INTO people_leave_balance (id, created_by, company_id, person_id, leave_type_id, year, allowance_days)
+                 VALUES ('$bal', '$person_id', '$company_id', '$person_id', '$lt', 2027, 10);" >/dev/null
+    run_app_sql "UPDATE people_leave_balance SET allowance_days = 12, updated_at = now() WHERE id = '$bal';" >/dev/null
+    expect_app_denied "balance DELETE" "DELETE FROM people_leave_balance WHERE id = '$bal';"
+    expect_app_denied "balance UPDATE person" "UPDATE people_leave_balance SET person_id = person_id WHERE id = '$bal';"
+    run_app_sql "INSERT INTO people_leave_request (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days)
+                 VALUES ('$req', '$person_id', '$company_id', '$person_id', '$lt', '2027-01-04', '2027-01-08', 4);" >/dev/null
+    expect_app_denied "request INSERT status" \
+        "INSERT INTO people_leave_request (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days, status) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', '$lt', '2027-02-01', '2027-02-01', 1, 'approved');"
+    run_app_sql "UPDATE people_leave_request SET status = 'approved', decided_by = '$person_id', decided_at = now(), updated_at = now() WHERE id = '$req';" >/dev/null
+    expect_app_denied "request UPDATE days" "UPDATE people_leave_request SET days = 1 WHERE id = '$req';"
+    expect_app_denied "request DELETE" "DELETE FROM people_leave_request WHERE id = '$req';"
+    run_app_sql "INSERT INTO people_approval_link (id, created_by, company_id, request_id, approver_id, token_hash, expires_at)
+                 VALUES ('$link', '$person_id', '$company_id', '$req', '$person_id', decode(repeat('ab', 32), 'hex'), now() + interval '1 day');" >/dev/null
+    test "$(run_app_sql "WITH spent AS (UPDATE people_approval_link SET used_at = now(), used_by = '$person_id' WHERE token_hash = decode(repeat('ab', 32), 'hex') AND used_at IS NULL AND expires_at > now() RETURNING request_id) SELECT request_id FROM spent;")" = "$req"
+    expect_app_denied "link UPDATE token" "UPDATE people_approval_link SET token_hash = token_hash WHERE id = '$link';"
+    expect_app_denied "link UPDATE expiry" "UPDATE people_approval_link SET expires_at = now() + interval '9 days' WHERE id = '$link';"
+    expect_app_denied "link DELETE" "DELETE FROM people_approval_link WHERE id = '$link';"
+    run_app_sql "INSERT INTO file_object (id, created_by, company_id, size_bytes)
+                 VALUES ('$file', '$person_id', '$company_id', 10);" >/dev/null
+    run_app_sql "INSERT INTO people_document (id, created_by, company_id, person_id, file_id, kind, name)
+                 VALUES ('$doc', '$person_id', '$company_id', '$person_id', '$file', 'contract', 'contract.pdf');" >/dev/null
+    run_app_sql "UPDATE people_document SET unlinked_at = now(), unlinked_by = '$person_id' WHERE id = '$doc';" >/dev/null
+    expect_app_denied "document UPDATE name" "UPDATE people_document SET name = 'x' WHERE id = '$doc';"
+    expect_app_denied "document DELETE" "DELETE FROM people_document WHERE id = '$doc';"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM people_document; DELETE FROM file_object WHERE id = '$file'; DELETE FROM people_approval_link; DELETE FROM people_leave_request; DELETE FROM people_leave_balance; DELETE FROM people_holiday; DELETE FROM people_leave_type; DELETE FROM people_attendance; DELETE FROM people_employee;" >/dev/null
+}
+
+verify_payroll_grants() {
+    local item="00000000-0000-4000-8000-000000000071" sal="00000000-0000-4000-8000-000000000072"
+    local run="00000000-0000-4000-8000-000000000073" inp="00000000-0000-4000-8000-000000000074"
+    local line="00000000-0000-4000-8000-000000000075" exp="00000000-0000-4000-8000-000000000076"
+    local run2="00000000-0000-4000-8000-000000000077"
+    run_app_sql "INSERT INTO payroll_pay_item (id, created_by, company_id, name, label, kind, formula, position)
+                 VALUES ('$item', '$person_id', '$company_id', 'base', 'Base pay', 'earning', 'salary', 1);" >/dev/null
+    run_app_sql "UPDATE payroll_pay_item SET label = 'Basic pay', formula = 'salary * 1', active = true, updated_at = now() WHERE id = '$item';" >/dev/null
+    expect_app_denied "pay item DELETE" "DELETE FROM payroll_pay_item WHERE id = '$item';"
+    expect_app_denied "pay item UPDATE name" "UPDATE payroll_pay_item SET name = 'x' WHERE id = '$item';"
+    expect_app_denied "pay item UPDATE company" "UPDATE payroll_pay_item SET company_id = company_id WHERE id = '$item';"
+    run_app_sql "INSERT INTO payroll_salary (id, created_by, company_id, person_id, salary_enc)
+                 VALUES ('$sal', '$person_id', '$company_id', '$person_id', decode('00', 'hex'));" >/dev/null
+    run_app_sql "UPDATE payroll_salary SET salary_enc = decode('01', 'hex'), bank_account_enc = decode('02', 'hex'), updated_at = now() WHERE id = '$sal';" >/dev/null
+    expect_app_denied "salary DELETE" "DELETE FROM payroll_salary WHERE id = '$sal';"
+    expect_app_denied "salary TRUNCATE" "TRUNCATE payroll_salary;"
+    expect_app_denied "salary UPDATE person" "UPDATE payroll_salary SET person_id = person_id WHERE id = '$sal';"
+    run_app_sql "INSERT INTO payroll_run (id, created_by, company_id, period, preparers)
+                 VALUES ('$run', '$person_id', '$company_id', '2027-01', ARRAY['$person_id']::uuid[]);" >/dev/null
+    expect_app_denied "run INSERT status" \
+        "INSERT INTO payroll_run (id, created_by, company_id, period, preparers, status) VALUES (gen_random_uuid(), '$person_id', '$company_id', '2027-02', ARRAY['$person_id']::uuid[], 'locked');"
+    expect_app_denied "run UPDATE period" "UPDATE payroll_run SET period = '2027-03' WHERE id = '$run';"
+    expect_app_denied "run DELETE" "DELETE FROM payroll_run WHERE id = '$run';"
+    expect_app_denied "run TRUNCATE" "TRUNCATE payroll_run;"
+    run_app_sql "INSERT INTO payroll_run_input (id, created_by, company_id, run_id, person_id, name, value)
+                 VALUES ('$inp', '$person_id', '$company_id', '$run', '$person_id', 'overtime_hours', 4);" >/dev/null
+    run_app_sql "UPDATE payroll_run_input SET value = 5, updated_at = now() WHERE id = '$inp';" >/dev/null
+    expect_app_denied "input DELETE" "DELETE FROM payroll_run_input WHERE id = '$inp';"
+    expect_app_denied "input UPDATE name" "UPDATE payroll_run_input SET name = 'x' WHERE id = '$inp';"
+    run_app_sql "INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc)
+                 VALUES ('$line', '$person_id', '$company_id', '$run', '$person_id', 1, decode('00', 'hex'));" >/dev/null
+    expect_app_denied "line UPDATE" "UPDATE payroll_run_line SET workings_enc = decode('01', 'hex') WHERE id = '$line';"
+    expect_app_denied "line DELETE" "DELETE FROM payroll_run_line WHERE id = '$line';"
+    expect_app_denied "line TRUNCATE" "TRUNCATE payroll_run_line;"
+    # The approver must differ from the preparers, and a run only moves forward.
+    expect_app_refused "run skip review" "UPDATE payroll_run SET status = 'approved' WHERE id = '$run';"
+    run_app_sql "UPDATE payroll_run SET status = 'review', updated_at = now() WHERE id = '$run';" >/dev/null
+    expect_app_refused "run approve by preparer" \
+        "UPDATE payroll_run SET status = 'approved', approved_by = '$person_id' WHERE id = '$run';"
+    expect_app_refused "input change in review" "UPDATE payroll_run_input SET value = 6 WHERE id = '$inp';"
+    expect_app_refused "line INSERT in review" \
+        "INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$run', '$person_id', 2, decode('00', 'hex'));"
+    # A second person approves and locks; after that the database refuses every change.
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "UPDATE payroll_run SET status = 'approved', approved_by = '$person_id' WHERE id = '$run';" >/dev/null 2>&1 \
+        && { echo "CHECK payroll_run_approver should have refused the preparer" >&2; exit 1; }
+    local approver="00000000-0000-4000-8000-000000000078"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "INSERT INTO person (id, company_id, created_by, name, email, status) VALUES ('$approver', '$company_id', '$person_id', 'Approver', 'approver@example.invalid', 'active');" >/dev/null
+    run_app_sql "UPDATE payroll_run SET status = 'approved', approved_by = '$approver', approved_at = now() WHERE id = '$run';" >/dev/null
+    run_app_sql "UPDATE payroll_run SET status = 'locked', locked_by = '$approver', locked_at = now() WHERE id = '$run';" >/dev/null
+    expect_app_refused "locked run UPDATE" "UPDATE payroll_run SET line_count = 9 WHERE id = '$run';"
+    expect_app_refused "locked run UPDATE status" "UPDATE payroll_run SET status = 'draft' WHERE id = '$run';"
+    expect_app_refused "locked input UPDATE" "UPDATE payroll_run_input SET value = 7 WHERE id = '$inp';"
+    expect_app_refused "locked input INSERT" \
+        "INSERT INTO payroll_run_input (id, created_by, company_id, run_id, person_id, name, value) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$run', '$person_id', 'late', 1);"
+    expect_app_refused "locked line INSERT" \
+        "INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$run', '$person_id', 3, decode('00', 'hex'));"
+    # Even the database owner cannot change a locked run through ordinary statements.
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "UPDATE payroll_run SET line_count = 9 WHERE id = '$run';" >/dev/null 2>&1 \
+        && { echo "CHECK locked payroll run was changed by the owner" >&2; exit 1; }
+    run_app_sql "INSERT INTO payroll_export (id, created_by, company_id, run_id, format, row_count)
+                 VALUES ('$exp', '$person_id', '$company_id', '$run', 'provider_csv', 1);" >/dev/null
+    expect_app_denied "export UPDATE" "UPDATE payroll_export SET row_count = 2 WHERE id = '$exp';"
+    expect_app_denied "export DELETE" "DELETE FROM payroll_export WHERE id = '$exp';"
+    run_app_sql "INSERT INTO payroll_run (id, created_by, company_id, period, preparers)
+                 VALUES ('$run2', '$person_id', '$company_id', '2027-02', ARRAY['$person_id']::uuid[]);" >/dev/null
+    # Cleanup bypasses the guard triggers, which only the database owner may do.
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "SET session_replication_role = replica; DELETE FROM payroll_export; DELETE FROM payroll_run_line; DELETE FROM payroll_run_input; DELETE FROM payroll_run; DELETE FROM payroll_salary; DELETE FROM payroll_pay_item; DELETE FROM person WHERE id = '$approver';" >/dev/null
 }
 
 verify_duty_grants() {
@@ -453,10 +681,22 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_intake_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
 run_init_app
 verify_projects_grants
+# The people migrations arrive with a later run too.
+apply_plugin_migrations people
+run_init_app
+verify_people_grants
+# The payroll migrations arrive with a later run too.
+apply_plugin_migrations payroll
+run_init_app
+verify_payroll_grants
+apply_plugin_migrations leads
+run_init_app
+verify_leads_grants
 # The finance migrations arrive later too (0003 adds the recurring templates).
 apply_plugin_migrations finance
 run_init_app
@@ -480,6 +720,11 @@ verify_disposable_connection
 GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON finance_recurring, finance_recurring_line TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
+GRANT ALL ON people_employee, people_attendance, people_leave_type, people_holiday, people_leave_balance, people_leave_request, people_approval_link, people_document TO app;
+GRANT ALL ON payroll_pay_item, payroll_salary, payroll_run, payroll_run_input, payroll_run_line, payroll_export TO app;
+GRANT ALL ON intake_source, intake_delivery TO app;
+GRANT ALL ON leads_intake_target TO app;
+GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate, leads_contact TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -487,10 +732,14 @@ run_init_app
 verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
+verify_intake_grants
 verify_duty_grants
 verify_occurrence_grants
 verify_task_projection_grants
 verify_projects_grants
+verify_people_grants
+verify_payroll_grants
+verify_leads_grants
 verify_finance_grants
 
-echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object projects and finance recurring grants on fresh install and upgrade."
+echo "Verified least-privilege role_deny, my_work duty, my_work task projection, scheduler delegation, file object, projects, people, payroll, leads and finance grants on fresh install and upgrade."

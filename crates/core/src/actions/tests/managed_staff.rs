@@ -570,6 +570,7 @@ async fn managed_staff_refuses_revocation_own_scope_disabled_plugin_and_bad_auth
         scope: Scope::Team,
         session_id: None,
         consumer: None,
+        signed_source: None,
     };
     assert_eq!(
         bad_actor.managed_staff(&[STAFF1], &mut tx).await,
@@ -580,6 +581,7 @@ async fn managed_staff_refuses_revocation_own_scope_disabled_plugin_and_bad_auth
         scope: Scope::Own,
         session_id: None,
         consumer: None,
+        signed_source: None,
     };
     assert_eq!(
         own_scope.managed_staff(&[STAFF1], &mut tx).await,
