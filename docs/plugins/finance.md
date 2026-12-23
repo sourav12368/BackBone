@@ -76,13 +76,13 @@ A recurring template (`finance_recurring` and `finance_recurring_line`) says wha
 
 Customer names, emails and addresses, the `bill_to` copy on invoices and the addresses in `finance_invoice_email` are personal data when the customer is a person.
 
-**Kept for tax law (legal obligation).** Issued invoices and credit records, with their numbers, amounts and the `bill_to` copy taken when they were issued, cannot be erased on request. This is a legal-obligation retention; the period is the owner's decision (open question in issue #373) and the retention category is not yet in core's closed set (decision 0026), so nothing deletes them on a timer.
+**Kept for tax law (legal obligation).** Issued invoices and credit records, with their numbers, amounts and the `bill_to` copy taken when they were issued, cannot be erased on request. Manual retention clean-up after an owner-saved, in-force period is built under proposed [decision 0049](../decisions/0049-finance-and-payroll-retention.md) (`finance.retention_purge` and `/app/finance/retention`); periods stay unset and out of force until the owner saves them (issue #373).
 
 **Erased on request.** `finance.customer_erase` (capability `finance.edit`, scope over the customer's owner; input `{customer, confirm_name}` where `confirm_name` is the customer's current name typed again) clears the customer's name (to "Erased customer" and a piece of the id), email, address and VAT number, sets `erased_at`, pauses the customer's recurring templates, fails any email still waiting (`finance.erased`), and replaces every address on that customer's invoice emails with `erased@erased.invalid`. It returns how many issued invoices were kept and how many addresses were cleared, writes the event `customer.erased` and one audit entry, and repeating it changes nothing. An erased customer cannot be edited, given new estimates or recurring templates, or have a draft issued. Draft invoices and estimates are kept; their free-text notes are not scanned, so a note that names a person must be edited by hand. The customer page has the button, behind a typed confirmation.
 
-**Seeing the data.** `queries::customer_export` returns everything held about one customer as JSON (the record, estimates, invoices with bill-to copy, and email addresses), in the caller's scope, for a request to see their data.
+**Seeing the data.** `queries::customer_export` returns everything held about one customer as JSON (the record, estimates, invoices with bill-to copy, and email addresses), in one authorized, company-scoped transaction with a 10,000-row cap per section (`action.too_large` if exceeded), for a request to see their data.
 
-**Not built, needs the owner.** Periods and a scheduled clean-up for: issued invoices and credit records after the legal period; sent-email addresses; customers with no invoices; old drafts and estimates. See issue #373 for the recommendation.
+**Still waiting on the owner.** Confirming retention periods for `finance_invoices`, `finance_email_addresses`, `finance_unused_customers` and `finance_drafts`, accepting or rejecting ADR 0049, and deciding whether any scheduled clean-up should ever exist. See issue #373.
 
 ## Numbering safety
 

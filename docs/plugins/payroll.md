@@ -96,5 +96,5 @@ Payroll keeps three kinds of record that outlive a pay run: the calculation line
 
 - Run lines, inputs and export records are kept for the period the client's accountant or law requires for pay records, then erased together with the run's payslip workings. The period is the client's choice and is not set by this software; the processing register holds a placeholder that is not in force until the owner reviews it.
 - Rows of a locked run are never edited or deleted before that period ends (the lock triggers refuse it); expiry is an audited erasure action, not a database delete by hand.
-- Saving a retention rule does not delete anything (docs/SECURITY.md). Scheduled enforcement for these tables is not built; it needs the retention types for payroll added to the closed set in core (a core change in its own PR) once the owner picks the periods.
+- Saving a retention rule does not delete anything (docs/SECURITY.md). Manual retention erasure for `payroll_runs` and `payroll_exports` is built under proposed [decision 0049](../decisions/0049-finance-and-payroll-retention.md) (`payroll.retention_purge` and `/app/payroll/retention`); both rules stay out of force until the owner saves a period. No scheduled enforcement exists.
 - Audit entries hold opaque ids only and stay.

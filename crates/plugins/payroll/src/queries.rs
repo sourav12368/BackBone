@@ -145,8 +145,13 @@ pub async fn payslip(ctx: &Ctx<'_>, run: Uuid, person: Uuid) -> Result<Payslip, 
     })
 }
 
-/// The payslip as a PDF with its workings, under the same scope as [`payslip`].
-pub async fn payslip_pdf(ctx: &Ctx<'_>, run: Uuid, person: Uuid) -> Result<Vec<u8>, ActionError> {
+/// The payslip as a PDF with its workings alongside its period, read in one authorized
+/// transaction so the period and PDF always come from the same snapshot and single decrypt.
+pub async fn payslip_pdf_with_period(
+    ctx: &Ctx<'_>,
+    run: Uuid,
+    person: Uuid,
+) -> Result<(String, Vec<u8>), ActionError> {
     let slip = payslip(ctx, run, person).await?;
     let lines = pdf::payslip_lines(
         &slip.company,
@@ -155,7 +160,15 @@ pub async fn payslip_pdf(ctx: &Ctx<'_>, run: Uuid, person: Uuid) -> Result<Vec<u
         &slip.currency,
         &slip.workings,
     );
-    pdf::render(&format!("Payslip {}", slip.period), &lines)
+    let pdf = pdf::render(&format!("Payslip {}", slip.period), &lines)?;
+    Ok((slip.period, pdf))
+}
+
+/// The payslip as a PDF with its workings, under the same scope as [`payslip`].
+pub async fn payslip_pdf(ctx: &Ctx<'_>, run: Uuid, person: Uuid) -> Result<Vec<u8>, ActionError> {
+    payslip_pdf_with_period(ctx, run, person)
+        .await
+        .map(|(_, pdf)| pdf)
 }
 
 /// Whether the caller holds `capability` at all, for deciding which buttons to offer. It is
@@ -333,6 +346,64 @@ pub async fn staff_pay(ctx: &Ctx<'_>) -> Result<Vec<StaffPay>, ActionError> {
             bank_sort_code_set: r.bank_sort_code_set,
         })
         .collect())
+}
+
+/// The caller's identity, `payroll.view` scope and button hints for the home screen,
+/// fetched in one authorized transaction.
+pub struct HomeAccess {
+    pub actor: Uuid,
+    pub view_scope: Scope,
+    pub can_settings: bool,
+    pub can_run: bool,
+    pub can_setup: bool,
+}
+
+pub async fn home_access(ctx: &Ctx<'_>) -> Result<HomeAccess, ActionError> {
+    let mut tx = ctx.pool.begin().await?;
+    let access = authorize_read(ctx, "payroll", "payroll.view", &mut tx).await?;
+    let (superadmin, settings_scope, can_run, can_setup): (bool, Option<String>, bool, bool) =
+        sqlx::query_as(
+            "SELECT
+                EXISTS (
+                    SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                    WHERE pr.person_id = $1 AND r.superadmin
+                ),
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = $1 AND c.capability = 'admin.settings' AND c.scope = 'off'
+                ) THEN 'off'
+                ELSE (
+                    SELECT c.scope FROM person_capability c
+                    WHERE c.person_id = $1 AND c.capability = 'admin.settings'
+                    ORDER BY CASE c.scope WHEN 'all' THEN 1 WHEN 'team' THEN 2 ELSE 3 END
+                    LIMIT 1
+                ) END,
+                EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = $1 AND c.capability = 'payroll.run' AND c.scope <> 'off'
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = $1 AND c.capability = 'payroll.run' AND c.scope = 'off'
+                ),
+                EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = $1 AND c.capability = 'payroll.setup' AND c.scope <> 'off'
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM person_capability c
+                    WHERE c.person_id = $1 AND c.capability = 'payroll.setup' AND c.scope = 'off'
+                )",
+        )
+        .bind(access.actor)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(HomeAccess {
+        actor: access.actor,
+        view_scope: access.scope,
+        can_settings: superadmin || settings_scope.as_deref() == Some("all"),
+        can_run: superadmin || can_run,
+        can_setup: superadmin || can_setup,
+    })
 }
 
 /// The scope of the caller's `payroll.view` grant: `All` sees every run, anything narrower

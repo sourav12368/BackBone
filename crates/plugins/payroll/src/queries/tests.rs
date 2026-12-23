@@ -47,6 +47,18 @@ async fn an_all_scope_viewer_sees_every_payslip_with_its_workings_in_the_pdf(poo
     ] {
         assert!(words.contains(expected), "missing {expected:?} in\n{words}");
     }
+    let (period, pdf_with_period) = payslip_pdf_with_period(&boss, id, MATE).await.unwrap();
+    assert_eq!(period, "2027-01");
+    assert!(pdf_with_period.starts_with(b"%PDF-"));
+    let home = home_access(&boss).await.unwrap();
+    assert_eq!(home.actor, OWNER);
+    assert!(home.view_scope == Scope::All);
+    assert!(home.can_run && home.can_setup && !home.can_settings);
+    grant(&pool, OWNER, "admin.settings", "team").await;
+    assert!(!home_access(&boss).await.unwrap().can_settings);
+    revoke(&pool, OWNER, "admin.settings").await;
+    grant(&pool, OWNER, "admin.settings", "all").await;
+    assert!(home_access(&boss).await.unwrap().can_settings);
     let pdf = payslip_pdf(&boss, id, MATE).await.unwrap();
     assert!(pdf.starts_with(b"%PDF-"));
     assert!(pdf.len() > 500);

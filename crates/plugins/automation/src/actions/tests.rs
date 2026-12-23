@@ -463,6 +463,53 @@ async fn people_see_only_the_rules_and_runs_their_scope_covers(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_filtering_runs_before_history_limit(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let owner_rule = save(&app, draft(on("task.overdue"), &["Owner"]), true)
+        .await
+        .unwrap();
+    let mate_rule = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO automation_rule (id,created_by,company_id,name,enabled,trigger_event,conditions,steps)
+         VALUES ($1,$2,$3,'Mate rule',true,'task.overdue','[]'::jsonb,$4)",
+    )
+    .bind(mate_rule)
+    .bind(MATE)
+    .bind(COMPANY)
+    .bind(serde_json::json!([{"action":"create_task","project":PROJECT,"assignee":MATE,"title":"Mate","due_in_days":1}]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mate_run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO automation_run (id,created_by,company_id,rule_id,trigger_key,status,created_at)
+         VALUES ($1,$2,$3,$4,'mate-old','succeeded',now()-interval '2 hours')",
+    )
+    .bind(mate_run)
+    .bind(MATE)
+    .bind(COMPANY)
+    .bind(mate_rule)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO automation_run (id,created_by,company_id,rule_id,trigger_key,status,created_at)
+         SELECT gen_random_uuid(),$1,$2,$3,'owner-' || g,'succeeded',now()-make_interval(secs => g)
+         FROM generate_series(1, 105) g",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(owner_rule)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Even with >100 newer owner runs, MATE still sees their own run.
+    let mate_history = queries::run_history(&ctx(&app, &MATE_HASH)).await.unwrap();
+    assert_eq!(mate_history.len(), 1);
+    assert_eq!(mate_history[0].id, mate_run);
+}
+
 fn lead_rule(days: i64) -> Draft {
     Draft {
         name: "Follow up".into(),

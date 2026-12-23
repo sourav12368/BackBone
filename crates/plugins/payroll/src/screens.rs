@@ -87,9 +87,10 @@ fn button(action: &'static str, back: &str, run: Uuid, submit: &'static str) -> 
 }
 
 async fn home(ctx: &Ctx<'_>, page: usize) -> Result<Screen, ActionError> {
-    let all = queries::view_scope(ctx).await? == Scope::All;
+    let access = queries::home_access(ctx).await?;
+    let all = access.view_scope == Scope::All;
     let runs = queries::list_runs(ctx).await?;
-    let me = backbone_core::actions::current_person(ctx).await?;
+    let me = access.actor;
     let more = runs.len() > (page + 1) * PAGE;
     let rows = runs
         .into_iter()
@@ -129,16 +130,16 @@ async fn home(ctx: &Ctx<'_>, page: usize) -> Result<Screen, ActionError> {
         vec!["payroll-col-month", "payroll-col-status"]
     };
     let mut blocks = vec![Block::Text("payroll-home-intro")];
-    if holds(ctx, "admin.settings").await {
+    if access.can_settings {
         blocks.push(link("retention-review", "retention"));
     }
-    if holds(ctx, "payroll.run").await {
+    if access.can_run {
         blocks.push(link("payroll-nav-new-run", "runs/new"));
     }
     if all {
         blocks.push(link("payroll-nav-items", "items"));
     }
-    if holds(ctx, "payroll.setup").await {
+    if access.can_setup {
         blocks.push(link("payroll-nav-pay", "pay"));
     }
     blocks.push(Block::Table {
@@ -909,6 +910,7 @@ pub fn act<'a>(
                     Erasable::from_slug(post.one("data_type")?).ok_or(ActionError::Invalid)?;
                 let count = post
                     .one("confirm_count")?
+                    .trim()
                     .parse()
                     .map_err(|_| ActionError::Invalid)?;
                 purge(
@@ -1018,8 +1020,7 @@ fn download<'a>(ctx: &'a Ctx<'a>, id: &'a str) -> DownloadFuture<'a> {
             Some(("slip", rest)) => {
                 let (run_id, person) = rest.split_once('_').ok_or(ActionError::NotFound)?;
                 let (run_id, person) = (id_of(run_id)?, id_of(person)?);
-                let pdf = queries::payslip_pdf(ctx, run_id, person).await?;
-                let period = queries::payslip(ctx, run_id, person).await?.period;
+                let (period, pdf) = queries::payslip_pdf_with_period(ctx, run_id, person).await?;
                 (format!("payslip-{period}.pdf"), "application/pdf", pdf)
             }
             Some(("csv", rest)) => {

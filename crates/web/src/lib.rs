@@ -1,5 +1,6 @@
 use axum::{
     Router,
+    body::Bytes,
     http::{HeaderValue, StatusCode},
     response::Response,
     routing::get,
@@ -7,14 +8,12 @@ use axum::{
 #[cfg(test)]
 mod http_tests;
 mod sessions;
-#[cfg(test)]
-use axum::body::Bytes;
 use axum::http::header;
 use backbone_core::brand::Kit;
 pub use sessions::shell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-fn stylesheet(bytes: Vec<u8>) -> Response {
+fn stylesheet(bytes: Bytes) -> Response {
     use axum::response::IntoResponse;
     (
         [
@@ -26,9 +25,27 @@ fn stylesheet(bytes: Vec<u8>) -> Response {
         .into_response()
 }
 
+async fn app_css() -> Result<Response, StatusCode> {
+    static CACHED: OnceLock<Bytes> = OnceLock::new();
+    if let Some(bytes) = CACHED.get() {
+        return Ok(stylesheet(bytes.clone()));
+    }
+    let path = if cfg!(debug_assertions) {
+        "crates/web/assets/dist/app.css"
+    } else {
+        "assets/app.css"
+    };
+    let loaded = tokio::fs::read(path)
+        .await
+        .map(Bytes::from)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = CACHED.get_or_init(|| loaded).clone();
+    Ok(stylesheet(bytes))
+}
+
 #[test]
 fn compiled_stylesheet_has_a_finite_cache_lifetime() {
-    let response = stylesheet(b"body {}".to_vec());
+    let response = stylesheet(Bytes::from_static(b"body {}"));
     assert_eq!(
         response.headers()[header::CACHE_CONTROL],
         "public, max-age=3600"
@@ -119,20 +136,7 @@ pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
     Ok(harden(
         liveness()
             .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
-            .route(
-                "/assets/app.css",
-                get(async || {
-                    let path = if cfg!(debug_assertions) {
-                        "crates/web/assets/dist/app.css"
-                    } else {
-                        "assets/app.css"
-                    };
-                    let bytes = tokio::fs::read(path)
-                        .await
-                        .map_err(|_| StatusCode::NOT_FOUND)?;
-                    Ok::<_, StatusCode>(stylesheet(bytes))
-                }),
-            )
+            .route("/assets/app.css", get(app_css))
             .route(
                 "/readyz",
                 get(move || async move {

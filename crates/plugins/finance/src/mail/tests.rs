@@ -280,6 +280,36 @@ async fn queue_send_and_pdf_work_with_the_least_privilege_app_role(pool: PgPool)
             .unwrap()
             .starts_with(b"%PDF")
     );
+    // An issued invoice older than 200 newer invoices is still downloadable by id.
+    let customer: Uuid = sqlx::query_scalar("SELECT customer_id FROM finance_invoice WHERE id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO finance_invoice (id,created_by,company_id,owner_id,customer_id,kind,status,currency,
+            reverse_charge,net_minor,vat_minor,gross_minor,created_at)
+         SELECT gen_random_uuid(),$1,$2,$1,$3,'invoice','draft','GBP',false,0,0,0,now()+make_interval(secs => g)
+         FROM generate_series(1, 205) g",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(customer)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (number, again) =
+        crate::queries::invoice_pdf_with_number(&ctx(&app, &OWNER_HASH), id, &kit())
+            .await
+            .unwrap();
+    assert_eq!(number, "INV-000001");
+    assert!(again.starts_with(b"%PDF"));
+    crate::set_kit(kit());
+    let file = (crate::screens::FILE_HOOKS.download)(&ctx(&app, &OWNER_HASH), &id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(file.name, "INV-000001");
+    assert!(file.size_bytes > 2_000);
     // The address may be cleared (erasure on request, `finance.customer_erase`) but the row
     // cannot be deleted or moved to another invoice.
     for sql in [

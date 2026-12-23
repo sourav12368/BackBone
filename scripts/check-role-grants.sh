@@ -311,6 +311,26 @@ verify_finance_grants() {
     expect_app_denied "retention history DELETE" "DELETE FROM finance_retention_run;"
     expect_app_denied "retention history UPDATE" "UPDATE finance_retention_run SET reason='changed';"
     test "$(run_app_sql "SELECT has_table_privilege('finance_retention_run','INSERT');")" = t
+    local run_rec_id
+    run_rec_id=$(run_app_sql "SELECT gen_random_uuid();")
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "INSERT INTO retention_rule (id, created_by, data_type, retention_days, in_force, enabled)
+        VALUES (gen_random_uuid(), '$person_id', 'finance_drafts', 36500, false, false)
+        ON CONFLICT (data_type) DO NOTHING;" >/dev/null
+    run_app_sql "INSERT INTO finance_retention_run (id, created_by, company_id, data_type, cut_off, record_count, reason)
+                 VALUES ('$run_rec_id', '$person_id', '$company_id', 'finance_drafts', current_date - 365, 0, 'Synthetic guard check');" >/dev/null
+    expect_app_error "retention history invalid category" "finance_retention_run_data_type_check" \
+        "INSERT INTO finance_retention_run (id, created_by, company_id, data_type, cut_off, record_count, reason)
+         VALUES (gen_random_uuid(), '$person_id', '$company_id', 'sessions', current_date - 365, 0, 'Wrong category');"
+    if "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c \
+        "UPDATE finance_retention_run SET reason = 'rewritten' WHERE id = '$run_rec_id';" >/dev/null 2>&1; then
+        echo "Expected finance_retention_run_guard to block UPDATE" >&2
+        exit 1
+    fi
+    if "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c \
+        "DELETE FROM finance_retention_run WHERE id = '$run_rec_id';" >/dev/null 2>&1; then
+        echo "Expected finance_retention_run_guard to block DELETE" >&2
+        exit 1
+    fi
     expect_app_denied "reminder TRUNCATE" "TRUNCATE finance_reminder;"
     # Erasure: the customer's own columns and the email address may be cleared; nothing else.
     run_app_sql "UPDATE finance_customer SET name = 'Erased customer ' || left(id::text, 8), email = NULL, address = '', vat_number = NULL, erased_at = now(), updated_at = now() WHERE id = '$customer_id';" >/dev/null

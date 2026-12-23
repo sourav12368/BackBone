@@ -271,6 +271,117 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../../migrations/core")]
+    async fn db_guards_block_run_tampering_and_invoices_with_newer_credits(pool: sqlx::PgPool) {
+        fixture(&pool, "all").await;
+        let customer = new_customer(&pool, &OWNER_HASH, "Guarded").await;
+        let invoice = draft_invoice(&pool, &OWNER_HASH, customer).await;
+        sqlx::query(
+            "UPDATE finance_invoice SET status='issued',number='G-1',issued_on=current_date-500 WHERE id=$1",
+        )
+        .bind(invoice)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO finance_invoice(id,created_by,company_id,owner_id,customer_id,kind,status,credits_invoice_id,number,currency,reverse_charge,issued_on,net_minor,vat_minor,gross_minor)
+             SELECT gen_random_uuid(),created_by,company_id,owner_id,customer_id,'credit','issued',id,'G-C1',currency,reverse_charge,current_date-30,0,0,0
+             FROM finance_invoice WHERE id=$1",
+        )
+        .bind(invoice)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO finance_payment(id,created_by,invoice_id,paid_on,amount_minor,method,reference)
+             VALUES (gen_random_uuid(),$1,$2,current_date-490,100,'bank','ref')",
+        )
+        .bind(OWNER)
+        .bind(invoice)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO retention_rule(id,created_by,data_type,retention_days,in_force,enabled)
+             VALUES(gen_random_uuid(),$1,'finance_invoices',365,true,true),
+                   (gen_random_uuid(),$1,'finance_drafts',365,false,false),
+                   (gen_random_uuid(),$1,'sessions',365,false,false)
+             ON CONFLICT(data_type) DO UPDATE SET in_force=EXCLUDED.in_force,enabled=EXCLUDED.enabled,retention_days=EXCLUDED.retention_days",
+        )
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.finance_purge',$1,true)")
+            .bind(COMPANY.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("DELETE FROM finance_payment WHERE invoice_id=$1")
+                .bind(invoice)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.finance_purge',$1,true)")
+            .bind(COMPANY.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("DELETE FROM finance_invoice WHERE id=$1")
+                .bind(invoice)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        let bad_type = sqlx::query(
+            "INSERT INTO finance_retention_run(id,created_by,company_id,data_type,cut_off,record_count,reason)
+             VALUES (gen_random_uuid(),$1,$2,'sessions',current_date-365,0,'Wrong category')",
+        )
+        .bind(OWNER)
+        .bind(COMPANY)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            bad_type
+                .to_string()
+                .contains("finance_retention_run_data_type_check"),
+            "{bad_type}"
+        );
+        let run_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO finance_retention_run(id,created_by,company_id,data_type,cut_off,record_count,reason)
+             VALUES ($1,$2,$3,'finance_drafts',current_date-365,0,'Recorded cleanup')",
+        )
+        .bind(run_id)
+        .bind(OWNER)
+        .bind(COMPANY)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            sqlx::query("UPDATE finance_retention_run SET reason='Tampered' WHERE id=$1")
+                .bind(run_id)
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("DELETE FROM finance_retention_run WHERE id=$1")
+                .bind(run_id)
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+    }
+
+    #[sqlx::test(migrations = "../../../migrations/core")]
     async fn clear_only_old_settled_addresses_and_unreferenced_customers(pool: sqlx::PgPool) {
         fixture(&pool, "all").await;
         let used = new_customer(&pool, &OWNER_HASH, "Current").await;
@@ -293,8 +404,14 @@ mod tests {
             let form = vec![
                 ("data_type".into(), kind.as_str().into()),
                 ("reason".into(), "Test confirmation".into()),
-                ("confirm_count".into(), "1".into()),
+                ("confirm_count".into(), " 1 ".into()),
             ];
+            let mut extra = form.clone();
+            extra.push(("unexpected".into(), "nope".into()));
+            assert_eq!(
+                crate::screens::act(&owner, "retention_purge", &extra).await,
+                Err(ActionError::Invalid)
+            );
             crate::screens::act(&owner, "retention_purge", &form)
                 .await
                 .unwrap();

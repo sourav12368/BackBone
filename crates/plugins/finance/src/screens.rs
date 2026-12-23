@@ -970,9 +970,16 @@ pub fn act<'a>(
         match name {
             "retention_purge" => {
                 use crate::actions::retention::{Input, Outcome, purge};
+                if !form
+                    .iter()
+                    .all(|(k, _)| matches!(k.as_str(), "data_type" | "confirm_count" | "reason"))
+                {
+                    return Err(ActionError::Invalid);
+                }
                 let data_type =
                     backbone_core::actions::retention::DataType::try_from(field("data_type")?)?;
                 let confirm_count = field("confirm_count")?
+                    .trim()
                     .parse()
                     .map_err(|_| ActionError::Invalid)?;
                 match purge(
@@ -1123,35 +1130,28 @@ fn upload<'a>(
 }
 
 /// The PDF of an issued invoice, by invoice id. Rendered per request through the same
-/// scoped query as everything else, written to a private temporary file that is unlinked as
-/// soon as it is open, so nothing stays on disk.
+/// authorized query as everything else, written to a private temporary file that is unlinked
+/// immediately after opening, so nothing stays on disk even if writing fails.
 fn download<'a>(ctx: &'a Ctx<'a>, id: &'a str) -> DownloadFuture<'a> {
     Box::pin(async move {
-        use std::io::Write;
+        use std::io::{Seek, Write};
         let invoice: Uuid = id.parse().map_err(|_| ActionError::NotFound)?;
         let kit = crate::kit().ok_or(ActionError::Storage)?;
-        let number = list_invoices(ctx, InvoiceFilter::default())
-            .await?
-            .into_iter()
-            .find(|r| r.id == invoice)
-            .and_then(|r| r.number)
-            .ok_or(ActionError::NotFound)?;
-        let pdf = crate::queries::invoice_pdf(ctx, invoice, kit).await?;
+        let (number, pdf) = crate::queries::invoice_pdf_with_number(ctx, invoice, kit).await?;
         let path = std::env::temp_dir().join(format!("finance-{}.pdf", Uuid::now_v7()));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut out = options.open(&path).map_err(|_| ActionError::Storage)?;
-        out.write_all(&pdf).map_err(|_| ActionError::Storage)?;
-        drop(out);
-        let file = std::fs::File::open(&path).map_err(|_| ActionError::Storage);
+        let mut file = options.open(&path).map_err(|_| ActionError::Storage)?;
         let _ = std::fs::remove_file(&path);
+        file.write_all(&pdf).map_err(|_| ActionError::Storage)?;
+        file.rewind().map_err(|_| ActionError::Storage)?;
         Ok(DownloadFile {
             name: number,
             content_type: "application/pdf",
             size_bytes: pdf.len() as u64,
-            file: file?,
+            file,
         })
     })
 }

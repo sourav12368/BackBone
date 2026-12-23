@@ -136,38 +136,63 @@ pub async fn dashboard(ctx: &Ctx<'_>) -> Result<Dashboard, ActionError> {
 async fn dashboard_for(access: &Access, tx: &mut Tx<'_>) -> Result<Dashboard, ActionError> {
     let company = access.company_id(tx).await?;
     let days = local_days(tx, company).await?;
-    let today = count_events(
-        tx,
-        company,
-        access.actor,
-        access.scope,
-        &days.today,
-        &days.today,
+    let widest_from = if days.week_from < days.month_from {
+        &days.week_from
+    } else {
+        &days.month_from
+    };
+    let kinds: Vec<String> = KINDS.iter().map(|(k, _)| (*k).to_owned()).collect();
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT e.kind,
+                count(*) FILTER (
+                    WHERE e.created_at >= ($4::text::date)::timestamp AT TIME ZONE c.timezone
+                      AND e.created_at < (($4::text::date + 1)::timestamp AT TIME ZONE c.timezone)
+                ),
+                count(*) FILTER (
+                    WHERE e.created_at >= ($5::text::date)::timestamp AT TIME ZONE c.timezone
+                      AND e.created_at < (($4::text::date + 1)::timestamp AT TIME ZONE c.timezone)
+                ),
+                count(*) FILTER (
+                    WHERE e.created_at >= ($6::text::date)::timestamp AT TIME ZONE c.timezone
+                      AND e.created_at < (($4::text::date + 1)::timestamp AT TIME ZONE c.timezone)
+                )
+         FROM event e
+         JOIN person p ON p.id = e.created_by AND p.company_id = $1
+         JOIN company c ON c.id = $1
+         WHERE e.kind = ANY($2)
+           AND e.created_at >= ($7::text::date)::timestamp AT TIME ZONE c.timezone
+           AND e.created_at < (($4::text::date + 1)::timestamp AT TIME ZONE c.timezone)
+           AND ($3 = 'all' OR e.created_by = $8
+                OR ($3 = 'team' AND e.created_by IN (
+                    SELECT b.person_id FROM active_team_member a
+                    JOIN active_team_member b USING (team_id)
+                    WHERE a.person_id = $8)))
+         GROUP BY e.kind",
     )
+    .bind(company)
+    .bind(&kinds)
+    .bind(scope_name(access.scope))
+    .bind(&days.today)
+    .bind(&days.week_from)
+    .bind(&days.month_from)
+    .bind(widest_from)
+    .bind(access.actor)
+    .fetch_all(&mut **tx)
     .await?;
-    let week = count_events(
-        tx,
-        company,
-        access.actor,
-        access.scope,
-        &days.week_from,
-        &days.today,
-    )
-    .await?;
-    let month = count_events(
-        tx,
-        company,
-        access.actor,
-        access.scope,
-        &days.month_from,
-        &days.today,
-    )
-    .await?;
+    let collect = |pick: fn(&(String, i64, i64, i64)) -> i64| {
+        KINDS
+            .iter()
+            .map(|(kind, _)| Count {
+                kind,
+                total: rows.iter().find(|r| r.0 == *kind).map_or(0, pick),
+            })
+            .collect()
+    };
     Ok(Dashboard {
         scope: scope_name(access.scope),
-        today,
-        week,
-        month,
+        today: collect(|r| r.1),
+        week: collect(|r| r.2),
+        month: collect(|r| r.3),
     })
 }
 
