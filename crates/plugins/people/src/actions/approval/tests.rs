@@ -282,3 +282,78 @@ async fn issuing_is_refused_outside_scope_for_bad_input_and_decided_requests(poo
         Err(ActionError::Conflict)
     );
 }
+
+async fn queued(pool: &PgPool) -> Vec<(Uuid, String, String)> {
+    sqlx::query_as("SELECT recipient_id, template, state FROM outbox_message ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn issuing_queues_one_sealed_email_for_the_approver_only(pool: PgPool) {
+    let request = setup(&pool).await;
+    let issued = run::<Issue>(&ctx(&pool, &OWNER_HASH), issue(request, MATE))
+        .await
+        .unwrap();
+    assert_eq!(
+        queued(&pool).await,
+        vec![(MATE, "approval_link".to_owned(), "queued".to_owned())]
+    );
+    // The token and the address are nowhere in the row, in readable form.
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM outbox_message WHERE outbox_message::text LIKE '%'||$1||'%'
+                    OR outbox_message::text LIKE '%example.invalid%'
+                    OR outbox_message::text LIKE '%Mate%')
+              + (SELECT count(*) FROM event WHERE event::text LIKE '%'||$1||'%'
+                    OR event::text LIKE '%example.invalid%')
+              + (SELECT count(*) FROM audit_entry WHERE audit_entry::text LIKE '%'||$1||'%'
+                    OR audit_entry::text LIKE '%example.invalid%')",
+    )
+    .bind(&issued.token)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT payload_enc FROM outbox_message")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !sealed
+            .windows(issued.token.len())
+            .any(|w| w == issued.token.as_bytes())
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_refused_issue_queues_nothing_and_a_failed_queue_leaves_no_link(pool: PgPool) {
+    let request = setup(&pool).await;
+    let base = event_audit_counts(&pool).await;
+    let c = ctx(&pool, &OWNER_HASH);
+    // Refused before anything is written.
+    assert_eq!(
+        run::<Issue>(&c, issue(request, OUTSIDER)).await,
+        Err(ActionError::Invalid)
+    );
+    let mut zero = issue(request, MATE);
+    zero.valid_hours = 0;
+    assert_eq!(run::<Issue>(&c, zero).await, Err(ActionError::Invalid));
+    // The link is written first, then the message fails (no address): both roll back.
+    sqlx::query("UPDATE person SET email='' WHERE id=$1")
+        .bind(MATE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run::<Issue>(&c, issue(request, MATE)).await,
+        Err(ActionError::Invalid)
+    );
+    assert!(queued(&pool).await.is_empty());
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM people_approval_link")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 0);
+    assert_eq!(event_audit_counts(&pool).await, base);
+}

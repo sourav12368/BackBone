@@ -7,13 +7,14 @@
 //! look the same: `NotFound`.
 use super::leave::{Decision, apply_decision, check_decidable};
 use super::*;
+use backbone_core::actions::outbox::Template;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const TOKEN_BYTES: usize = 32;
 const MAX_HOURS: u16 = 24 * 7;
 
-fn hash(token: &str) -> Result<[u8; 32], ActionError> {
+pub(crate) fn hash(token: &str) -> Result<[u8; 32], ActionError> {
     let mut bytes = [0u8; TOKEN_BYTES];
     hex::decode_to_slice(token, &mut bytes).map_err(|_| ActionError::Invalid)?;
     Ok(Sha256::digest(bytes).into())
@@ -56,8 +57,8 @@ impl std::fmt::Debug for Issued {
     }
 }
 
-/// Makes a link for one approver to decide one pending request. The issuer must be able to
-/// decide that request themselves.
+/// Makes a link for one approver to decide one pending request and queues the email that
+/// delivers it. The issuer must be able to decide that request themselves.
 pub struct Issue;
 
 impl Action for Issue {
@@ -106,11 +107,21 @@ impl Action for Issue {
         )
         .execute(&mut **tx)
         .await?;
-        Ok((
-            Issued {
-                link,
-                token: hex::encode(bytes),
+        // The email goes into the same transaction, so the link and its message commit or roll
+        // back together (decision 0045). An approver with no usable address refuses the issue.
+        // The token is lower-case hex, so it always passes the outbox's path check.
+        let token = hex::encode(bytes);
+        backbone_core::actions::outbox::queue(
+            access,
+            tx,
+            input.approver,
+            &Template::ApprovalLink {
+                path_with_token: format!("/app/people/approve/{token}"),
             },
+        )
+        .await?;
+        Ok((
+            Issued { link, token },
             vec![Event {
                 kind: "approval_link.issued",
                 subject: link,
