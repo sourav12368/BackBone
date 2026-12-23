@@ -4,6 +4,57 @@ Measured on `milestone/M8` plus PR 408, from a cloud container with 4 shared cor
 restricted `app` database role. Nothing here replaces the independent assessment (#214), which
 needs the owner.
 
+## Offline reconciliation against BUILD.md (#215)
+
+The original measurements below predate the follow-up. The local comparison starts
+at `662897b` and includes #431, #432 with core migration 0030 and the payroll
+export from `53101b0`. No live service or release was tested.
+
+| Milestone | Verdict and remaining evidence |
+| --- | --- |
+| M0 | Local workspace builds. Hosted CI remains unverified. |
+| M1 | Built. Owner sign-off withheld. Keep #90 open for the export design. |
+| M2 | Admin journey audited. Retention rules can now be saved. Invitation acceptance and activation are missing. |
+| M3 | Built. Picker and duty grant changes covered locally. |
+| M4 | Built with stand-in Graph coverage. Live lead delivery unverified. |
+| M5 | Built. Payroll removal tested locally. Periods await owner approval. |
+| M6 | Built. Manual finance removal tested locally. Keep #373 and the batch event decision open. |
+| M7 | Built. Digest uses the outgoing queue. Confirm STOP languages, templates, Meta and relay delivery. |
+| M8 | Built. Assignee preservation covered locally. Await review of the combined changes. |
+| M9 | Unproven. Run installer, release, upgrade, recovery, scanner, proxy and monitoring drills on an isolated host. |
+| M10 | Partial. Recheck browser performance after favicon and CSS cache changes. The earlier 496 ms p95 misses the 300 ms target. Repeat with 200 clients on a representative server and complete independent assessment. |
+
+### Proxy boundary (#83 and #84)
+
+The HTTP test `sign_in_and_reset_use_the_socket_peer_until_proxy_trust_is_configured`
+varies the forwarded header and socket peer independently. Only the socket peer
+separates the buckets. A shared proxy can therefore throttle unrelated users.
+Process counters are lost on restart. The database account lockout in 0047 survives.
+Keep both issues open until a trusted forwarding boundary is specified and tested
+through Caddy. Do not trust an arbitrary client header.
+
+### Candidate issue reconciliation
+
+Check current titles and acceptance evidence before closing anything. Candidates from
+the saved inventory are M3 #136, #142–143, #145–146, #259, #329, #335–336,
+#360–361, M4 #147–158, #160–163 and #370–372, M5 #164–177, M6 #178–186,
+M7 #187–197, M8 #198–205 and M10 #208–213. Check #160–163 individually.
+Review #118 and draft #384 for supersession. Leave #278 for the owner.
+
+Keep #43, #80–88, #90, #206–207, #214–215 and #373 open. The lease,
+erasure and PDF tests passed 20 consecutive local repetitions. That evidence
+alone does not establish root cause for #287, #306 or #332.
+
+### Proposed follow-up for review against main
+
+**Complete the digest queue and add manual finance and payroll retention**
+
+Review the local changes since `662897b` against the current base before publication.
+Check the two core migration numbers, app-role grants, refusal paths, confirmation
+counts and audit entries. Include the local test results with the review. Decision
+0049 is proposed. No periods are activated by this change. Confirm owner policy,
+branding and sign-off separately. No deployment or release approval is implied.
+
 ## 1. SECURITY.md controls and what checks them (#208)
 
 Status: **Tested** (an executable check runs in the local gate), **CI only** (needs Docker or a

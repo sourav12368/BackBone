@@ -102,6 +102,23 @@ Setup creates one owner. Defaults are en-GB, Europe/London, GBP and Monday. For 
 
 Password reset email requires both `SMTP_RELAY` and `SMTP_FROM`. Without a relay the worker only cleans up expired or inactive requests. See [relay configuration](docs/decisions/0022-password-reset.md#relay-configuration).
 
+## Sign in and set up an employee
+
+### Open an existing account
+
+1. Open the company site at `/sign-in`. Check the domain before entering your work email and password.
+2. Enter the current six-digit code from your authenticator and choose **Sign in**. If you just used that code during setup, wait for a fresh one.
+3. The browser opens regional settings. If your role cannot open that page, go to `/menu` and choose **My Work** (`/app/my_work`). The menu depends on your role and enabled plugins.
+4. For a forgotten password, open `/password-reset` and request a code. Email delivery needs a configured relay. Use the emailed code within 15 minutes, a fresh authenticator code and a new password of 15–256 characters. Contact your administrator if you lost the authenticator.
+
+### Prepare access and a staff profile
+
+1. As an administrator, open `/admin/people`, choose **Invite a staff member**, enter a name and work email and select **Send invite**.
+2. **Stop if the person is Invited.** This build records an invitation only. It has no invitation delivery, acceptance or activation flow. The following steps require an active account with sign-in already set up. Creating a staff profile does not create credentials.
+3. For an active account, check role assignments at `/admin/roles`. Keep access within the employee's duties. Check their visible menu in the read-only view at `/admin/view-as`.
+4. With People editing access, open **People → Staff → Add a staff profile** (`/app/people/staff/new`). Choose an active person in your scope who has no profile yet. Check job title, manager, country and first day, then choose **Save profile**. Have the responsible manager check the leave balance before the first request.
+5. The employee signs in with their own account. Open **My Work** for assigned tasks. Where enabled, use **Attendance** to check in and out and **Leave** to request time off. If an item is missing, ask the administrator to check the profile, role scope and plugin.
+
 ## Why Backbone
 
 | Company need | What works today |

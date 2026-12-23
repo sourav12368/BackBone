@@ -16,6 +16,10 @@ Reviewed 8632509 (`milestone/M8`, which contains M4) on 2026-12-23 against the M
 
 Lead erasure and export exist (`crates/plugins/leads/src/erase.rs`). Marketing permission is separate from staff consent (decision 0024). Intake delivery records are purged by hand for a number of days, at least seven, never on a timer (#418, owner's decision of 23 Dec).
 
+## Local follow-up since the audit
+
+Connect Meta now masks the app secret (`leads/src/screens.rs`). A live provider check still needs a test account.
+
 ## Findings
 
 | Severity | State | Evidence and fix |

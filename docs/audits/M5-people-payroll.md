@@ -15,6 +15,10 @@ Reviewed 8632509 (`milestone/M8`, which contains M5) on 2026-12-23 against the M
 | Leave approvals, holidays by country, attendance | Pass | `people/src/actions/leave` tests (e.g. `leave/tests.rs:288`), `settings/tests.rs:109`. |
 | Payslip preview PDF with workings, CSV export | Pass | `crates/plugins/payroll/src/queries/tests.rs:21` (PDF with workings); CSV cells are neutralised against spreadsheet formulas in `core::csv`. |
 
+## Local follow-up since the audit
+
+The missing-balance message landed in #428. Manual payroll retention is implemented locally under proposed decision 0049. No period was approved. Leave retention remains separate.
+
 ## Findings
 
 | Severity | State | Evidence and fix |
