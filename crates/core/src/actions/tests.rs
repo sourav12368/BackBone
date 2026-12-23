@@ -839,6 +839,56 @@ async fn person_erasure_refuses_a_target_in_another_company(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
+async fn finance_and_payroll_retention_rules_start_out_of_force_until_saved(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.settings','all'
+         FROM role WHERE name='Manager'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Nothing is in force and nothing is deletable until a period is saved.
+    let mut tx = pool.begin().await.unwrap();
+    for kind in [
+        retention::DataType::FinanceInvoices,
+        retention::DataType::PayrollRuns,
+        retention::DataType::PayrollExports,
+    ] {
+        assert_eq!(
+            retention::in_force_days(&mut tx, kind).await,
+            Err(ActionError::Conflict),
+            "{kind}"
+        );
+    }
+    tx.rollback().await.unwrap();
+
+    retention::save(
+        &ctx,
+        retention::RetentionInput {
+            data_type: retention::DataType::FinanceInvoices,
+            retention_days: 2192,
+            in_force: true,
+            justification: "Confirmed with the accountant".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        retention::in_force_days(&mut tx, retention::DataType::FinanceInvoices).await,
+        Ok(2192)
+    );
+    assert_eq!(
+        retention::in_force_days(&mut tx, retention::DataType::PayrollRuns).await,
+        Err(ActionError::Conflict)
+    );
+    tx.rollback().await.unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
 async fn retention_rules_save_update_list_history_and_audit(pool: PgPool) {
     let ctx = fixture(&pool).await;
     sqlx::query(
