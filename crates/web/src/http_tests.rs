@@ -1255,6 +1255,19 @@ async fn post_text(
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
+/// Wait out the end of a 30 second step so a fresh code stays valid for the request.
+async fn settle_step() {
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 30
+        > 24
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 async fn clear_step_up(pool: &PgPool, email: &str) {
     sqlx::query(
         "UPDATE totp SET last_totp_step = 0
@@ -1264,6 +1277,7 @@ async fn clear_step_up(pool: &PgPool, email: &str) {
     .execute(pool)
     .await
     .unwrap();
+    settle_step().await;
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -1272,6 +1286,7 @@ async fn people_management_lifecycle_safeguards_and_history_preservation(pool: P
 
     let app = app(&pool);
     let owner = testing::install_owner(&pool, KEY).await;
+    settle_step().await;
     let cookie = sign_in(&app, &owner, None).await;
     let owner_id: uuid::Uuid =
         sqlx::query_scalar("SELECT id FROM person WHERE email = 'owner@example.invalid'")

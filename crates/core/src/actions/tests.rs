@@ -62,8 +62,22 @@ fn current_code(secret: &[u8]) -> String {
         .unwrap()
 }
 
+/// Wait out the end of a 30 second step so a code stays valid for the whole check.
+async fn settle_step() {
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 30
+        > 24
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// Erase as the fixture admin with a fresh, unused authenticator code.
 async fn erase_stepped_up(ctx: &Ctx<'_>, input: erase::EraseInput) -> Result<(), ActionError> {
+    settle_step().await;
     seal_seed(ctx.pool, ACTOR, STEP_UP_SECRET).await;
     erase::erase(ctx, &STEP_UP_KEY, input, &current_code(STEP_UP_SECRET)).await
 }
@@ -2611,6 +2625,7 @@ async fn erasure_needs_a_fresh_authenticator_code_from_the_caller(pool: PgPool) 
     let ctx = fixture(&pool).await;
     grant(&pool).await;
     seal_seed(&pool, ACTOR, STEP_UP_SECRET).await;
+    settle_step().await;
     let input = || erase_input(TARGET, "2@example.invalid", "Employee left");
     let code = current_code(STEP_UP_SECRET);
     let wrong = if code == "000000" { "000001" } else { "000000" };

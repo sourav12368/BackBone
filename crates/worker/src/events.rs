@@ -1000,15 +1000,15 @@ mod tests {
         .await
         .unwrap();
 
-        // Simulate crash on `leads` AFTER recording receipt: claim with 1.5s lease, record
-        // receipt directly via `run_consumer`, then let lease expire before `ack`.
+        // Simulate crash on `leads` AFTER recording receipt: claim with a long lease, record
+        // receipt directly via `run_consumer`, then expire the lease before `ack`.
         let leads_claim = deliveries::claim(
             &app,
             ClaimInput {
                 company_id: COMPANY,
                 subscribers: Some(vec!["leads".into()]),
                 limit: Some(1),
-                lease_ttl_ms: Some(1500),
+                lease_ttl_ms: Some(60_000),
             },
         )
         .await
@@ -1025,7 +1025,15 @@ mod tests {
         .await
         .unwrap();
         assert!(!first_receipt.duplicate);
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        sqlx::query(
+            "UPDATE event_delivery
+             SET lease_expires_at = clock_timestamp() - interval '1 second'
+             WHERE id = $1",
+        )
+        .bind(leads_claim[0].id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let duplicate_seen = Arc::new(AtomicUsize::new(0));
         let dup_clone = duplicate_seen.clone();

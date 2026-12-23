@@ -280,6 +280,21 @@ fn assert_safe_pdf_bytes(pdf: &[u8]) {
     }
 }
 
+#[test]
+fn pdf_safety_scan_distinguishes_font_subset_names_from_action_keys() {
+    let safe = b"%PDF-1.7\n1 0 obj\n<< /Type /Font /BaseFont /JSVIHK+DejaVuSans >>\nendobj\n\
+                 2 0 obj\n<< /Type /Font /BaseFont /JSUATZ+LiberationSans >>\nendobj\n";
+    assert_safe_pdf_bytes(safe);
+    for unsafe_pdf in [
+        b"%PDF-1.7\n1 0 obj\n<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\n"
+            .as_slice(),
+        b"%PDF-1.7\n1 0 obj\n<< /OpenAction << /S /JavaScript /JS(app.alert(1)) >> >>\nendobj\n"
+            .as_slice(),
+    ] {
+        assert!(std::panic::catch_unwind(|| assert_safe_pdf_bytes(unsafe_pdf)).is_err());
+    }
+}
+
 async fn grant_settings(pool: &PgPool, scope: &str) {
     sqlx::query(
         "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
