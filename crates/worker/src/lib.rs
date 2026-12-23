@@ -63,15 +63,19 @@ impl Template {
             .map_err(|_| invalid())
     }
     fn queued_message(&self, email: &str, queued: &Queued, origin: &str) -> io::Result<Message> {
-        let Queued::ApprovalLink { path_with_token } = queued;
+        let (subject, body) = match queued {
+            Queued::ApprovalLink { path_with_token } => (
+                self.approval_subject.as_str(),
+                format!("{}\r\n\r\n{origin}{path_with_token}", self.approval_body),
+            ),
+            // Already written by the plugin that queued it; sent as it is.
+            Queued::Rendered { subject, body } => (subject.as_str(), body.clone()),
+        };
         Message::builder()
             .from(self.from.clone())
             .to(Mailbox::new(None, email.parse().map_err(|_| invalid())?))
-            .subject(&self.approval_subject)
-            .body(format!(
-                "{}\r\n\r\n{origin}{path_with_token}",
-                self.approval_body
-            ))
+            .subject(subject)
+            .body(body)
             .map_err(|_| invalid())
     }
 }
@@ -106,7 +110,12 @@ async fn deliver_queued<T: AsyncTransport + Sync>(
     let Some(delivery) = outbox::claim(pool).await? else {
         return Ok(false);
     };
-    let code = match (public_origin(origin), &delivery.template) {
+    // Only a message that carries a link needs the site address.
+    let origin = match &delivery.template {
+        Queued::ApprovalLink { .. } => public_origin(origin),
+        Queued::Rendered { .. } => Some(""),
+    };
+    let code = match (origin, &delivery.template) {
         (None, _) => Some("origin_config"),
         (Some(origin), queued) => match template.queued_message(&delivery.email, queued, origin) {
             Err(_) => Some("message_invalid"),
@@ -553,5 +562,48 @@ mod tests {
             message_state(&pool).await,
             ("failed".into(), 0, Some("recipient_inactive".into()))
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn a_rendered_message_is_sent_as_written_without_a_site_address(pool: PgPool) {
+        let link = outbox_fixture(&pool).await;
+        sqlx::query("DELETE FROM outbox_message WHERE id=$1")
+            .bind(link)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let id = uuid::Uuid::now_v7();
+        let sealed = backbone_core::fields::seal(
+            "outbox_message",
+            "payload_enc",
+            id,
+            b"Weekly summary\nTasks added: 2\r\nNew leads: 0",
+        )
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO outbox_message (id,created_by,company_id,recipient_id,template,payload_enc)
+             VALUES ($1,'00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',
+                     '00000000-0000-0000-0000-000000000001','rendered',$2)",
+        )
+        .bind(id)
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let template = Template::new("sender@example.invalid").unwrap();
+        let sink = lettre::transport::stub::AsyncStubTransport::new_ok();
+        // The site address is unset: only link messages need it.
+        assert!(deliver_queued(&pool, &template, &sink, "").await.unwrap());
+        let messages = sink.messages().await;
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].1.contains("To: approver@example.invalid"));
+        assert!(messages[0].1.contains("Subject: Weekly summary"));
+        assert!(messages[0].1.contains("Tasks added: 2"));
+        assert_eq!(message_state(&pool).await, ("sent".into(), 1, None));
+        let blank: bool = sqlx::query_scalar("SELECT payload_enc='\\x'::bytea FROM outbox_message")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(blank);
     }
 }

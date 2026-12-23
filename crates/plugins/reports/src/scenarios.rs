@@ -1,17 +1,17 @@
 //! The milestone criterion: the daily digest arrives with correct counts. Each action also
 //! has an allowed, a refused and an audit test.
 use crate::actions::{
-    BuildDueInput, BuildInput, DigestBuild, DigestBuildDue, DigestMark, DigestSchedule,
-    DigestWhatsappSend, MarkInput, Outcome, ScheduleInput, WhatsappInput,
+    BuildDueInput, BuildInput, DigestBuild, DigestBuildDue, DigestEmailQueue, DigestMark,
+    DigestSchedule, DigestWhatsappSend, EmailQueueInput, MarkInput, Outcome, ScheduleInput,
+    WhatsappInput,
 };
 use crate::deliver::{self, Digest};
 use crate::queries::{dashboard, my_schedules};
 use crate::testing::*;
+use backbone_core::actions::outbox::{self, Template};
 use backbone_core::actions::{ActionError, run, run_system};
 use backbone_core::brand::Kit;
 use backbone_core::calls::{self, CallFuture, CallOutput};
-use lettre::message::Mailbox;
-use lettre::transport::stub::AsyncStubTransport;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -521,7 +521,6 @@ fn sample() -> Digest {
             .map(|(i, (kind, _))| ((*kind).to_owned(), if i == 0 { 2 } else { 0 }))
             .chain([("project.created".to_owned(), 7)])
             .collect(),
-        email: "o@example.invalid".into(),
     }
 }
 
@@ -543,14 +542,29 @@ fn the_email_says_counts_in_plain_words_with_the_kits_name() {
     assert!(body.ends_with(
         "This summary shows counts only. You can change when it arrives under Reports."
     ));
+    // The longest digest (a monthly one naming every kind) fits what the outgoing queue takes.
+    let mut longest = sample();
+    longest.frequency = "monthly".into();
+    longest.period_start = "2027-01-01".into();
+    longest.period_end = "2027-01-31".into();
+    let (subject, body) = deliver::render_email(&kit, &longest).unwrap();
+    assert!(subject.len() <= outbox::MAX_SUBJECT && body.len() <= outbox::MAX_BODY);
     let mut empty = sample();
     empty.counts.clear();
     let (_, body) = deliver::render_email(&kit, &empty).unwrap();
     assert!(body.contains("Nothing was recorded in this period."));
 }
 
+async fn outbox_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM outbox_message")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[sqlx::test(migrations = "../../../migrations/core")]
-async fn the_daily_digest_arrives_by_email_with_the_right_counts(pool: PgPool) {
+async fn the_daily_digest_is_queued_once_as_the_text_the_person_will_read(pool: PgPool) {
+    backbone_core::fields::install_test_key();
     fixture(&pool, "own").await;
     foreign_company(&pool).await;
     seed(&pool).await;
@@ -558,45 +572,87 @@ async fn the_daily_digest_arrives_by_email_with_the_right_counts(pool: PgPool) {
     let (_, digest) = build_for_owner(&pool).await;
     let due = deliver::due_digests(&app, 10).await.unwrap();
     assert_eq!(due.len(), 1);
-    assert_eq!(
-        (due[0].id, due[0].person, due[0].email.as_str()),
-        (digest, OWNER, "o@example.invalid")
-    );
+    assert_eq!((due[0].id, due[0].person), (digest, OWNER));
     let kit = kit();
-    let from: Mailbox = "Reports <reports@example.invalid>".parse().unwrap();
-    let transport = AsyncStubTransport::new_ok();
-    assert!(
-        deliver::send_email(&app, &transport, &from, &kit, &due[0])
-            .await
-            .unwrap()
-    );
-    let sent = transport.messages().await;
-    assert_eq!(sent.len(), 1);
     assert_eq!(
-        sent[0]
-            .0
-            .to()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        ["o@example.invalid"]
+        deliver::deliver_emails(&app, &kit).await.unwrap(),
+        deliver::Pass {
+            handed_over: 1,
+            sent: 0,
+            failed: 0
+        }
     );
-    assert!(sent[0].1.contains("Tasks added: 2"));
-    assert!(sent[0].1.contains("New leads: 0"));
-    let status: (String, bool) =
-        sqlx::query_as("SELECT status, sent_at IS NOT NULL FROM reports_digest")
+    // One digest, one queued message, and the digest says so honestly.
+    assert_eq!(outbox_count(&pool).await, 1);
+    let row: (String, Option<Uuid>, bool) =
+        sqlx::query_as("SELECT status, outbox_message_id, sent_at IS NOT NULL FROM reports_digest")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(status, ("sent".to_owned(), true));
-    // Marked by the system with an audit entry and the event.
+    let message: Uuid = sqlx::query_scalar("SELECT id FROM outbox_message")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row, ("handed_over".to_owned(), Some(message), false));
+    // Nothing is due any more, so a repeat pass queues nothing and settles nothing.
+    assert!(deliver::due_digests(&pool, 10).await.unwrap().is_empty());
+    assert_eq!(
+        deliver::deliver_queued(&app, &kit).await.unwrap(),
+        deliver::Pass::default()
+    );
+    assert_eq!(outbox_count(&pool).await, 1);
+    // The audit entry names the system and the digest, never the text.
     let audit: Vec<(String, Option<Uuid>, Uuid)> = sqlx::query_as(
-        "SELECT actor_kind,actor,subject FROM audit_entry WHERE action='reports.digest_mark'",
+        "SELECT actor_kind,actor,subject FROM audit_entry WHERE action='reports.digest_email_queue'",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(audit, [("system".to_owned(), None, digest)]);
+    // The worker's claim sees what the recipient will see: kit words and counts only, sent to
+    // the address on the person's record at that moment.
+    sqlx::query("UPDATE person SET email='new@example.invalid' WHERE id=$1")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let delivery = outbox::claim(&app).await.unwrap().unwrap();
+    assert_eq!(delivery.email.as_str(), "new@example.invalid");
+    let Template::Rendered { subject, body } = &delivery.template else {
+        panic!("a digest is queued as rendered text");
+    };
+    assert_eq!(
+        subject,
+        &format!(
+            "{}: your daily summary for {}",
+            kit.name, due[0].period_start
+        )
+    );
+    assert!(body.contains("Tasks added: 2\r\n"));
+    assert!(body.contains("New leads: 0\r\n"));
+    assert!(body.contains(&kit.name));
+    assert!(!body.contains("project") && !body.contains("example.invalid"));
+    // Still handed over while the worker has not finished.
+    assert_eq!(
+        deliver::settle_emails(&app).await.unwrap(),
+        deliver::Pass::default()
+    );
+    assert_eq!(status_of(&pool, digest).await, "handed_over");
+    outbox::finish_sent(&app, delivery).await.unwrap();
+    assert_eq!(
+        deliver::deliver_queued(&app, &kit).await.unwrap(),
+        deliver::Pass {
+            handed_over: 0,
+            sent: 1,
+            failed: 0
+        }
+    );
+    let row: (String, bool) =
+        sqlx::query_as("SELECT status, sent_at IS NOT NULL FROM reports_digest")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("sent".to_owned(), true));
     let events: i64 =
         sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='digest.sent' AND subject=$1")
             .bind(digest)
@@ -604,43 +660,176 @@ async fn the_daily_digest_arrives_by_email_with_the_right_counts(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(events, 1);
-    // Sent once: nothing is due, and marking again does nothing.
-    assert!(deliver::due_digests(&pool, 10).await.unwrap().is_empty());
+    // Settled once: marking again does nothing, and nothing new is queued.
     assert!(!deliver::mark(&app, digest, Outcome::Sent).await.unwrap());
+    assert_eq!(outbox_count(&pool).await, 1);
 }
 
 #[sqlx::test(migrations = "../../../migrations/core")]
-async fn a_failed_send_is_recorded_and_not_retried(pool: PgPool) {
+async fn a_person_who_is_no_longer_active_gets_nothing(pool: PgPool) {
+    backbone_core::fields::install_test_key();
     fixture(&pool, "own").await;
-    let app = as_app(&pool).await;
     seed(&pool).await;
+    let app = as_app(&pool).await;
     let (_, digest) = build_for_owner(&pool).await;
-    let due = deliver::due_digests(&app, 10).await.unwrap();
-    let from: Mailbox = "Reports <reports@example.invalid>".parse().unwrap();
-    let transport = AsyncStubTransport::new_error();
-    assert!(
-        !deliver::send_email(&app, &transport, &from, &kit(), &due[0])
-            .await
-            .unwrap()
-    );
-    let status: String = sqlx::query_scalar("SELECT status FROM reports_digest WHERE id=$1")
-        .bind(digest)
-        .fetch_one(&pool)
+    sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
+        .bind(OWNER)
+        .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(status, "failed");
-    assert!(deliver::due_digests(&pool, 10).await.unwrap().is_empty());
+    assert!(deliver::due_digests(&app, 10).await.unwrap().is_empty());
+    assert_eq!(
+        deliver::deliver_queued(&app, &kit()).await.unwrap(),
+        deliver::Pass::default()
+    );
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(status_of(&pool, digest).await, "queued");
+    // Even handed straight to the action, the queue refuses and nothing changes.
+    let input = EmailQueueInput {
+        digest,
+        subject: "Summary".into(),
+        body: "Counts".into(),
+    };
+    assert_eq!(
+        run_system::<DigestEmailQueue>(&app, input).await,
+        Err(ActionError::Invalid)
+    );
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(status_of(&pool, digest).await, "queued");
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_refused_hand_over_rolls_the_digest_back_and_is_then_marked_failed(pool: PgPool) {
+    backbone_core::fields::install_test_key();
+    fixture(&pool, "own").await;
+    seed(&pool).await;
+    let app = as_app(&pool).await;
+    let (_, digest) = build_for_owner(&pool).await;
+    let mut input = EmailQueueInput {
+        digest,
+        subject: "Summary".into(),
+        body: "Counts".into(),
+    };
+    // Text the queue refuses (a control character in the subject, a body over the limit): no
+    // message, and the digest is exactly as it was.
+    for (subject, body) in [
+        ("Sum\nmary".to_owned(), "Counts".to_owned()),
+        ("Summary".to_owned(), "x".repeat(outbox::MAX_BODY + 1)),
+    ] {
+        input.subject = subject;
+        input.body = body;
+        assert_eq!(
+            run_system::<DigestEmailQueue>(&app, input.clone()).await,
+            Err(ActionError::Invalid)
+        );
+        assert_eq!(outbox_count(&pool).await, 0);
+        assert_eq!(status_of(&pool, digest).await, "queued");
+    }
+    // A person with no address cannot be mailed: the pass marks the digest failed once.
+    sqlx::query("UPDATE person SET email='' WHERE id=$1")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        deliver::deliver_emails(&app, &kit()).await.unwrap(),
+        deliver::Pass {
+            handed_over: 0,
+            sent: 0,
+            failed: 1
+        }
+    );
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(status_of(&pool, digest).await, "failed");
+    assert_eq!(
+        deliver::deliver_emails(&app, &kit()).await.unwrap(),
+        deliver::Pass::default()
+    );
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn a_message_the_queue_gives_up_on_marks_the_digest_failed(pool: PgPool) {
+    backbone_core::fields::install_test_key();
+    fixture(&pool, "own").await;
+    seed(&pool).await;
+    let app = as_app(&pool).await;
+    let (_, digest) = build_for_owner(&pool).await;
+    let kit = kit();
+    deliver::deliver_emails(&app, &kit).await.unwrap();
+    // The person leaves before the worker sends: the queue fails the message unsent.
+    sqlx::query("UPDATE person SET status='inactive' WHERE id=$1")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(outbox::claim(&app).await.unwrap().is_none());
+    assert_eq!(
+        deliver::settle_emails(&app).await.unwrap(),
+        deliver::Pass {
+            handed_over: 0,
+            sent: 0,
+            failed: 1
+        }
+    );
+    assert_eq!(status_of(&pool, digest).await, "failed");
     let sent: i64 = sqlx::query_scalar("SELECT count(*) FROM event WHERE kind='digest.sent'")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(sent, 0);
-    let audits: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_entry WHERE action='reports.digest_mark' AND actor_kind='system'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_entry WHERE action='reports.digest_mark' AND actor_kind='system'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(audits, 1);
+    // Not retried: nothing new is queued.
+    assert_eq!(
+        deliver::deliver_queued(&app, &kit).await.unwrap(),
+        deliver::Pass::default()
+    );
+    assert_eq!(outbox_count(&pool).await, 1);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn the_email_queue_action_is_for_the_system_only_and_while_the_plugin_is_on(pool: PgPool) {
+    backbone_core::fields::install_test_key();
+    fixture(&pool, "all").await;
+    seed(&pool).await;
+    let (_, digest) = build_for_owner(&pool).await;
+    let input = EmailQueueInput {
+        digest,
+        subject: "Summary".into(),
+        body: "Counts".into(),
+    };
+    assert_eq!(
+        run::<DigestEmailQueue>(&ctx(&pool, &OWNER_HASH), input.clone()).await,
+        Err(ActionError::Denied)
+    );
+    // A WhatsApp digest is not an email one.
+    let whatsapp = queue_whatsapp(&pool, "daily").await;
+    let mut other = input.clone();
+    other.digest = whatsapp;
+    assert_eq!(
+        run_system::<DigestEmailQueue>(&pool, other).await,
+        Err(ActionError::NotFound)
+    );
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='reports'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_system::<DigestEmailQueue>(&pool, input.clone()).await,
+        Err(ActionError::PluginDisabled)
+    );
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert!(
+        serde_json::from_str::<EmailQueueInput>(
+            r#"{"digest":"00000000-0000-0000-0000-000000000001","subject":"s","body":"b","to":"x"}"#
+        )
+        .is_err()
+    );
 }
 
 fn fake_digest_send<'a>(
@@ -742,14 +931,17 @@ async fn a_whatsapp_digest_goes_through_the_whatsapp_call_only_when_it_allows_it
         Err(ActionError::Denied)
     );
     assert_eq!(status_of(&pool, refused).await, "queued");
-    // The delivery pass marks the refused one failed and sends nothing by email.
-    let transport = AsyncStubTransport::new_ok();
-    let from: Mailbox = "Reports <reports@example.invalid>".parse().unwrap();
-    let pass = deliver::deliver_queued(&app, &transport, &from, &kit())
-        .await
-        .unwrap();
-    assert_eq!(pass, deliver::Pass { sent: 0, failed: 1 });
-    assert!(transport.messages().await.is_empty());
+    // The delivery pass marks the refused one failed and queues no email.
+    let pass = deliver::deliver_queued(&app, &kit()).await.unwrap();
+    assert_eq!(
+        pass,
+        deliver::Pass {
+            handed_over: 0,
+            sent: 0,
+            failed: 1
+        }
+    );
+    assert_eq!(outbox_count(&pool).await, 0);
     assert_eq!(status_of(&pool, refused).await, "failed");
 }
 
