@@ -1,33 +1,33 @@
 //! Field-level encryption for sensitive columns such as salary, bank and ID numbers
-//! (docs/SECURITY.md). The key comes from `FIELD_KEY` in the environment and is never stored
-//! in the database. Each value is sealed with XChaCha20-Poly1305 and bound to its table,
-//! column and row, so a ciphertext copied to another row or column fails to open.
+//! (docs/SECURITY.md). These functions are a thin layer over the install's one `FieldKey`
+//! (`actions::intake`), the only cipher code in the system. The key comes from `FIELD_KEY` in
+//! the environment and is never stored in the database. A value is bound to its table, column
+//! and row (purpose `{table}.{column}`, id = row), so a ciphertext copied to another row or
+//! column fails to open.
 //!
 //! A sealed value is `nonce (24 bytes) || ciphertext+tag`. Plaintext never leaves this
 //! module except as the `Zeroizing` buffer `open` returns.
 use crate::actions::ActionError;
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore},
-};
-use std::sync::OnceLock;
+use crate::actions::intake::{self, FieldKey};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const NONCE: usize = 24;
 /// A sealed value never holds more plaintext than this.
 pub const MAX_PLAIN: usize = 1024;
 
-static KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
-
-/// Install the key once at start-up. A second call with the same key is fine; a different
-/// key is refused, so a running process can never mix two keys.
+/// Install the key once at start-up. Installing the same key again is fine; a different key is
+/// refused, so a running process can never mix two keys.
 pub fn install(key: &[u8; 32]) -> Result<(), ActionError> {
-    let stored = KEY.get_or_init(|| Zeroizing::new(*key));
-    if stored.as_slice() == key.as_slice() {
-        Ok(())
-    } else {
-        Err(ActionError::Invalid)
+    let given = FieldKey::from_hex(&hex::encode(key))?;
+    match intake::installed_field_key() {
+        Some(stored) if stored.hmac("fields.install", b"") == given.hmac("fields.install", b"") => {
+            Ok(())
+        }
+        Some(_) => Err(ActionError::Invalid),
+        None => {
+            intake::install_field_key(given);
+            Ok(())
+        }
     }
 }
 
@@ -39,17 +39,12 @@ pub fn install_from_env() -> Result<(), ActionError> {
     install(&key)
 }
 
-fn cipher() -> Result<XChaCha20Poly1305, ActionError> {
-    let key = KEY.get().ok_or(ActionError::Storage)?;
-    Ok(XChaCha20Poly1305::new(key.as_slice().into()))
+fn key() -> Result<&'static FieldKey, ActionError> {
+    intake::installed_field_key().ok_or(ActionError::Storage)
 }
 
-/// Associated data. The layout `{purpose}:{id}` with purpose `{table}.{column}` is the same
-/// one `FieldKey::seal` in `actions::intake` uses on `milestone/M4`, so values sealed by either
-/// open with the other. When M4 merges, this module keeps its public functions and holds a
-/// `FieldKey` inside instead of its own cipher code.
-fn context(table: &str, column: &str, row: Uuid) -> String {
-    format!("{table}.{column}:{row}")
+fn purpose(table: &str, column: &str) -> String {
+    format!("{table}.{column}")
 }
 
 /// Encrypt `plain` for one column of one row.
@@ -57,20 +52,7 @@ pub fn seal(table: &str, column: &str, row: Uuid, plain: &[u8]) -> Result<Vec<u8
     if plain.len() > MAX_PLAIN {
         return Err(ActionError::TooLarge);
     }
-    let mut nonce = [0u8; NONCE];
-    OsRng.fill_bytes(&mut nonce);
-    let sealed = cipher()?
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: plain,
-                aad: context(table, column, row).as_bytes(),
-            },
-        )
-        .map_err(|_| ActionError::Storage)?;
-    let mut out = nonce.to_vec();
-    out.extend(sealed);
-    Ok(out)
+    key()?.seal(&purpose(table, column), row, plain)
 }
 
 /// Decrypt a value sealed for exactly this table, column and row.
@@ -80,17 +62,7 @@ pub fn open(
     row: Uuid,
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, ActionError> {
-    let (nonce, body) = sealed.split_at_checked(NONCE).ok_or(ActionError::Denied)?;
-    cipher()?
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: body,
-                aad: context(table, column, row).as_bytes(),
-            },
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| ActionError::Denied)
+    key()?.open(&purpose(table, column), row, sealed)
 }
 
 /// Seal a text value.
@@ -111,17 +83,9 @@ pub fn open_text(
         .map_err(|_| ActionError::Denied)
 }
 
-/// A keyed hash of `bytes` for one purpose, for matching a value without storing it. Same
-/// construction as `FieldKey::hmac` on `milestone/M4`: HMAC-SHA256 over purpose, a zero byte, then bytes.
+/// A keyed hash of `bytes` for one purpose, for matching a value without storing it.
 pub fn hmac(purpose: &str, bytes: &[u8]) -> Result<[u8; 32], ActionError> {
-    use hmac::{Hmac, Mac};
-    let key = KEY.get().ok_or(ActionError::Storage)?;
-    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_slice())
-        .map_err(|_| ActionError::Storage)?;
-    mac.update(purpose.as_bytes());
-    mac.update(&[0]);
-    mac.update(bytes);
-    Ok(mac.finalize().into_bytes().into())
+    Ok(key()?.hmac(purpose, bytes))
 }
 
 /// Install a fixed key for tests in any crate. Never call from the app.
