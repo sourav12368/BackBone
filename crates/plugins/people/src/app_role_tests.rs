@@ -186,3 +186,49 @@ async fn the_whole_flow_runs_with_the_apps_least_privilege_grants(pool: PgPool) 
     .await
     .unwrap();
 }
+
+/// Decision 0048: the app role sees personal rows only for the company bound to the transaction.
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn row_security_hides_personal_rows_from_other_companies_and_unbound_sessions(pool: PgPool) {
+    fixture(&pool, "all").await;
+    let app = as_app(&pool).await;
+    let boss = ctx(&app, &OWNER_HASH);
+    run::<employee::Save>(
+        &boss,
+        employee::EmployeeInput {
+            person: OWNER,
+            job_title: "Clerk".into(),
+            manager: None,
+            country: Some("GB".into()),
+            start_date: "2026-02-02".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let count = |setting: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut tx = app.begin().await.unwrap();
+            if let Some(value) = setting {
+                sqlx::query("SELECT set_config('app.company', $1, true)")
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM people_employee")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count(None).await, 0, "nothing bound shows no rows");
+    assert_eq!(count(Some("")).await, 0);
+    assert_eq!(
+        count(Some("00000000-0000-0000-0000-0000000000b2")).await,
+        0,
+        "another company's setting shows no rows"
+    );
+    assert_eq!(count(Some("00000000-0000-0000-0000-0000000000a1")).await, 1);
+}

@@ -442,6 +442,8 @@ verify_projects_grants() {
 }
 
 verify_people_grants() {
+    # Row-level security (decision 0048): the app role sees only the company named here.
+    export PGOPTIONS="-c app.company=$company_id"
     local emp="00000000-0000-4000-8000-000000000061" att="00000000-0000-4000-8000-000000000062"
     local lt="00000000-0000-4000-8000-000000000063" hol="00000000-0000-4000-8000-000000000064"
     local bal="00000000-0000-4000-8000-000000000065" req="00000000-0000-4000-8000-000000000066"
@@ -498,6 +500,7 @@ verify_people_grants() {
     expect_app_denied "document UPDATE name" "UPDATE people_document SET name = 'x' WHERE id = '$doc';"
     expect_app_denied "document DELETE" "DELETE FROM people_document WHERE id = '$doc';"
     "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM people_document; DELETE FROM file_object WHERE id = '$file'; DELETE FROM people_approval_link; DELETE FROM people_leave_request; DELETE FROM people_leave_balance; DELETE FROM people_holiday; DELETE FROM people_leave_type; DELETE FROM people_attendance; DELETE FROM people_employee;" >/dev/null
+    unset PGOPTIONS
 }
 
 verify_payroll_grants() {

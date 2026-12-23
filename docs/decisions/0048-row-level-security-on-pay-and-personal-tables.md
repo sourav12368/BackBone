@@ -13,7 +13,7 @@ rows.
 
 ## Decision
 
-- Each pay table (and, in a later change, each people table) has `ENABLE ROW LEVEL SECURITY` and
+- Each pay table and each people table has `ENABLE ROW LEVEL SECURITY` and
   one policy, `company_rows`, that allows a row only when `company_id` equals the transaction
   setting `app.company`. With nothing set, no row is visible and no write is allowed.
 - `core::actions` sets `app.company` with `set_config(..., true)` (this transaction only) right
@@ -30,4 +30,6 @@ rows.
   `row_security_hides_pay_rows_from_other_companies_and_unbound_sessions` checks the policy.
 - This is a second layer. The capability and scope checks stay the first.
 - Single-company installs gain no new visibility rules, only the safety net.
-- Not yet covered: the people tables (next change).
+- The people tables (employee, attendance, leave types, holidays, balances, requests,
+  approval links, documents) are covered the same way. People has no event listeners, and its
+  approval links are decided inside a signed-in session, so every path binds the company.
