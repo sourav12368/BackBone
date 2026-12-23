@@ -411,9 +411,9 @@ async fn setup_page(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
                 "whatsapp-setup-account-id",
                 FieldKind::Text(account),
             ),
-            text("token", "whatsapp-setup-token"),
-            text("verify_token", "whatsapp-setup-verify"),
-            text("app_secret", "whatsapp-setup-secret"),
+            field("token", "whatsapp-setup-token", FieldKind::Secret),
+            field("verify_token", "whatsapp-setup-verify", FieldKind::Secret),
+            field("app_secret", "whatsapp-setup-secret", FieldKind::Secret),
             field(
                 "mode",
                 "whatsapp-setup-mode",

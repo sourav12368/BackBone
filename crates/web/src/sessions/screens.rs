@@ -2003,6 +2003,10 @@ fn document(
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <input class="input input-bordered w-full" type="text" name=name value=value.clone() maxlength="120"/>{help}</label>
                             }.into_any(),
+                            FieldKind::Secret=>view!{
+                                <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
+                                    <input class="input input-bordered w-full" type="password" name=name value="" autocomplete="new-password" maxlength="400"/>{help}</label>
+                            }.into_any(),
                             FieldKind::Paste(value)=>view!{
                                 <label class="grid gap-1"><span class="font-semibold">{t(field.label)}</span>
                                     <textarea class="textarea textarea-bordered w-full font-mono" rows="8" name=name>{value.clone()}</textarea>{help}</label>
@@ -6646,6 +6650,12 @@ async fn every_screen_renders_with_every_label_present() {
                                 label: "my-work-duty-go-ahead",
                                 help: Some("my-work-duty-go-ahead-help"),
                                 kind: backbone_core::screens::FieldKind::Check(true),
+                            },
+                            backbone_core::screens::FormField {
+                                name: "secret",
+                                label: "my-work-duty-title",
+                                help: None,
+                                kind: backbone_core::screens::FieldKind::Secret,
                             },
                         ],
                     },

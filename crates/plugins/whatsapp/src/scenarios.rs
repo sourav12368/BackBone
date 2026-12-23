@@ -840,3 +840,28 @@ async fn a_live_company_with_a_token_sends_through_the_graph_seam(pool: PgPool) 
         .unwrap();
     assert_eq!(status, "queued");
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn secrets_on_the_setup_screen_are_password_fields_with_no_saved_value(pool: PgPool) {
+    use backbone_core::screens::{Block, FieldKind};
+    fixture(&pool).await;
+    let ctx = ctx(&pool, &ADMIN_HASH);
+    let screen = crate::screens::screen(&ctx, "setup").await.unwrap();
+    let fields: Vec<_> = screen
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Form {
+                action: "settings_save",
+                fields,
+                ..
+            } => Some(fields),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for name in ["token", "verify_token", "app_secret"] {
+        let field = fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(field.kind, FieldKind::Secret, "{name}");
+    }
+}
