@@ -7,6 +7,8 @@ mod graph;
 mod intake;
 #[cfg(test)]
 mod lead_follow_up_tests;
+#[cfg(test)]
+mod log_labels_tests;
 mod meta_leads;
 #[cfg(test)]
 mod overdue_flow_tests;

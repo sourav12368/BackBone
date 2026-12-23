@@ -228,6 +228,12 @@ async fn sign_in(app: &Router, owner: &testing::Owner, cookie: Option<&str>) -> 
         let (status, headers) = send(app, post("/sign-in", cookie, vec![ORIGIN], &body)).await;
         if status.is_success() || status.is_redirection() {
             let set = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+            // The session cookie is host-locked, script-proof and never sent cross-site.
+            assert!(set.starts_with("__Host-session="), "{set}");
+            for flag in ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"] {
+                assert!(set.contains(flag), "session cookie lacks {flag}: {set}");
+            }
+            assert!(!set.contains("Domain="), "{set}");
             return set.split(';').next().unwrap().to_owned();
         }
         assert!(
