@@ -2459,13 +2459,6 @@ async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &s
     }
 }
 
-/// A page name inside a plugin that is safe to put in a redirect: letters, digits, `-`, `_`
-/// and single `/`.
-
-/// `POST /app/{id}/do/{action}`: a form posted by a plugin screen, such as a board move.
-/// Same-origin and session are checked here, the plugin switch by `plugins::route`, and the
-/// plugin's own action decides everything else. A script asks for JSON and gets the new
-/// column; a plain form gets a redirect back to the page it came from.
 /// A page of a plugin, as a redirect target: letters, digits, `-`, `_` and `/` only, no `//`.
 fn is_safe_page(value: &str) -> bool {
     !value.is_empty()
@@ -2475,6 +2468,10 @@ fn is_safe_page(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_'))
 }
 
+/// `POST /app/{id}/do/{action}`: a form posted by a plugin screen, such as a board move.
+/// Same-origin and session are checked here, the plugin switch by `plugins::route`, and the
+/// plugin's own action decides everything else. A script asks for JSON and gets the new
+/// column; a plain form gets a redirect back to the page it came from.
 pub(super) async fn plugin_do(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
