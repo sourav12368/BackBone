@@ -271,8 +271,18 @@ async fn a_signed_in_person_without_the_capability_is_refused_on_every_protected
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = send(&app, get("/admin/brand", Some(&cookie))).await;
+    let (status, _, page) = send_bytes(&app, get("/admin/brand", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
+    // The strict content security policy refuses inline scripts, so a page carries none, and its
+    // title is plain text.
+    let page = String::from_utf8_lossy(&page);
+    assert!(!page.contains("<script nonce"), "{page}");
+    assert!(
+        !page.contains("<!>") || !page.contains("<title>") || {
+            let title = &page[page.find("<title>").unwrap()..page.find("</title>").unwrap()];
+            !title.contains("<!")
+        }
+    );
     let (status, _) = send(&app, get("/admin/people", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = send(&app, get("/admin/activity", Some(&cookie))).await;
@@ -4643,6 +4653,7 @@ fn board_action<'a>(
                     ("card-1", "doing" | "done") => Ok(column.clone()),
                     ("card-1", _) => Err(ActionError::Invalid),
                     ("locked", _) => Err(ActionError::Denied),
+                    ("twin", _) => Err(ActionError::Conflict),
                     _ => Err(ActionError::NotFound),
                 }
             }
@@ -4738,6 +4749,7 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
         ("task=card-1&to=nowhere", StatusCode::BAD_REQUEST),
         ("task=locked&to=doing", StatusCode::FORBIDDEN),
         ("task=gone&to=doing", StatusCode::NOT_FOUND),
+        ("task=twin&to=doing", StatusCode::CONFLICT),
         ("to=doing", StatusCode::BAD_REQUEST),
     ] {
         let (status, _) = send(
@@ -4746,6 +4758,34 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
         )
         .await;
         assert_eq!(status, wanted, "{body}");
+    }
+    // A refused form says what was wrong, and only a real refusal says there is no access. A
+    // signed-in person is offered the menu, not sign-in.
+    for (body, wanted, said) in [
+        (
+            "task=card-1&to=nowhere",
+            StatusCode::BAD_REQUEST,
+            "nothing was saved",
+        ),
+        ("task=twin&to=doing", StatusCode::CONFLICT, "already exists"),
+        (
+            "task=locked&to=doing",
+            StatusCode::FORBIDDEN,
+            "don’t have access",
+        ),
+    ] {
+        let (status, _, page) =
+            send_bytes(&router, post(uri, Some(&cookie), vec![ORIGIN], body)).await;
+        let page = String::from_utf8_lossy(&page);
+        assert_eq!(status, wanted, "{body}");
+        assert!(page.contains(said), "{body}: {page}");
+        assert!(
+            page.contains("Back to menu") && !page.contains("Sign in"),
+            "{body}: {page}"
+        );
+        if wanted != StatusCode::FORBIDDEN {
+            assert!(!page.contains("don’t have access"), "{body}");
+        }
     }
     let (status, _) = send(
         &router,
@@ -4943,16 +4983,15 @@ async fn plugin_uploads_are_checked_before_the_plugin_sees_them_and_downloads_ca
         StatusCode::NOT_FOUND
     );
     let text = multipart_body(b, &[("task", "t1")], Some(("a.png", b"just some text")));
-    assert_eq!(
-        up(vec![ORIGIN], Some(cookie), text).await.0,
-        StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
+    // Refusals say in plain words what went wrong.
+    let (status, _, page) = up(vec![ORIGIN], Some(cookie), text).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(String::from_utf8_lossy(&page).contains("Use a PDF, PNG or JPEG"));
     let big = [&png[..8], &vec![0u8; 10 * 1024 * 1024][..]].concat();
     let too_big = multipart_body(b, &[("task", "t1")], Some(("big.png", &big)));
-    assert_eq!(
-        up(vec![ORIGIN], Some(cookie), too_big).await.0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    let (status, _, page) = up(vec![ORIGIN], Some(cookie), too_big).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(String::from_utf8_lossy(&page).contains("That file is too large"));
     assert_eq!(count(), before);
     assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 0);
     // The plugin's own refusal is passed on, and the staged bytes are still discarded.
