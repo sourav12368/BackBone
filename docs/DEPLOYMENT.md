@@ -168,7 +168,9 @@ Nightly encrypted database and file backups copied off the server; 30 daily and 
    mount. Escrow the password separately. Run `restic init` once on an empty
    repository. Never initialise a replacement after an access failure.
 3. Mount only the install's `brand/` and `files/` under `INSTALL_DATA`
-   (absolute path). Keep all keys outside both. Freeze file writes while
+   (absolute path). Attachments are readable only by the app user, so
+   `deploy/install.sh` gives its backup job `CAP_DAC_READ_SEARCH` and no other
+   added right. Keep all keys outside both. Freeze file writes while
    capturing the database and files. Set private `PGHOST`, `PGUSER` and
    `PGPASSFILE` for a complete dump of the postgres database. Schedule
    `deploy/backup.sh backup` nightly and before every update. Schedule

@@ -19,7 +19,8 @@ case $job in
         python3 credentials.py check "$cfg/keys"
         args=(recovery bash /ops/backup.sh drill)
         if [[ $job == backup ]]; then
-            args=(-v "$cfg/mounts/db:/run/db-pass:ro" -v "$PWD/start.sh:/start:ro"
+            # start.sh drops root before the backup itself runs.
+            args=(--user 0:0 -v "$cfg/mounts/db:/run/db-pass:ro" -v "$PWD/start.sh:/start:ro"
                   -v "$data/brand:/client/brand:ro" -v "$data/files:/client/files:ro"
                   recovery sh /start backup)
         fi

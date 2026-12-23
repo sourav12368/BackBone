@@ -30,13 +30,20 @@ openssl pkeyutl -sign -rawin -inkey "$dir/key" -in "$dir/manifest" -out "$dir/si
 echo 'tampered' >> "$dir/manifest"
 if upgrade; then exit 1; fi
 sed -i '$d' "$dir/manifest"
+# Attachments are private to the app user. The backup must still hold them.
+install -o 65532 -g 65532 -m 0600 /dev/null /var/lib/install/files/drill-attachment
+last_backup() { cat /var/lib/install/backup.json; }
 # The fixture repository is empty. Require backup success before migration.
 if upgrade; then exit 1; fi
-grep -q '"stage":"upload"' /var/lib/install/backup.json
+last_backup
+last_backup | grep '"stage":"upload"' >/dev/null
 test "$(db "SELECT count(*) FROM information_schema.columns WHERE table_name='retention_rule' AND column_name='in_force'")" = 0
 docker run --rm -v /etc/install/mounts/repository:/password:ro -v /var/lib/install/test-store:/store \
     install-recovery:local restic --password-file /password -r /store init >/dev/null
-upgrade
+if ! upgrade; then last_backup; exit 1; fi
+docker run --rm -v /etc/install/mounts/repository:/password:ro -v /var/lib/install/test-store:/store \
+    install-recovery:local restic --no-lock --password-file /password -r /store ls latest \
+    | grep '/files/drill-attachment$' >/dev/null
 test "$(cat /var/lib/install/active)" = green
 test "$(db 'SELECT count(*) FROM retention_rule WHERE enabled IS DISTINCT FROM in_force')" = 0
 docker restart private-install-edge-1 >/dev/null
