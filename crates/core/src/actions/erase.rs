@@ -220,6 +220,10 @@ impl Action for Erase {
             .bind(target)
             .execute(&mut **tx)
             .await?;
+        sqlx::query("DELETE FROM sign_in_lock WHERE person_id=$1")
+            .bind(target)
+            .execute(&mut **tx)
+            .await?;
         sqlx::query("DELETE FROM session WHERE person_id=$1")
             .bind(target)
             .execute(&mut **tx)

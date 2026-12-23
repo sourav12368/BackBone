@@ -744,6 +744,128 @@ mod tests {
         assert_eq!(counts, (0, 3, 3));
     }
 
+    /// Decision 0047: ten failed sign-ins in a window lock a known account for a while, the lock
+    /// is in the database (so a restart keeps it), a locked account refuses even the right
+    /// credentials, an unknown address leaves no trace, and the lock ends and clears itself.
+    #[sqlx::test(migrations = "../../migrations/core")]
+    async fn ten_failed_sign_ins_lock_the_account_until_the_lock_expires(pool: PgPool) {
+        let _slot = TEST_HASH_SLOTS.acquire().await.unwrap();
+        use crate::actions::sessions::sign_in;
+        let (actor, mut input, password, secret) = prepared();
+        input.step = 0;
+        dispatch::<Install>(&pool, Authority::Install(actor), input)
+            .await
+            .unwrap();
+        let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, secret.to_vec()).unwrap();
+        let email = "owner@example.invalid";
+        let key = [23; 32];
+        let good_code = || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            totp.generate(now)
+        };
+        let failures = || async {
+            sqlx::query_scalar::<_, i32>("SELECT failures FROM sign_in_lock")
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+        };
+        // An unknown address records nothing.
+        let unknown = sign_in(
+            &pool,
+            &key,
+            "nobody@example.invalid",
+            Zeroizing::new("whatever-pass".to_owned()),
+            Zeroizing::new("000000".to_owned()),
+        )
+        .await;
+        assert!(matches!(unknown, Err(ActionError::Denied)));
+        assert_eq!(failures().await, None);
+        // Nine wrong passwords and one wrong code count; the account is then locked.
+        for _ in 0..9 {
+            let wrong = sign_in(
+                &pool,
+                &key,
+                email,
+                Zeroizing::new("not-the-password".to_owned()),
+                Zeroizing::new(good_code()),
+            )
+            .await;
+            assert!(matches!(wrong, Err(ActionError::Denied)));
+        }
+        assert_eq!(failures().await, Some(9));
+        let wrong_code = sign_in(
+            &pool,
+            &key,
+            email,
+            password.clone(),
+            Zeroizing::new("000000".to_owned()),
+        )
+        .await;
+        assert!(matches!(wrong_code, Err(ActionError::Denied)));
+        assert_eq!(failures().await, Some(10));
+        let until: bool = sqlx::query_scalar("SELECT locked_until > now() FROM sign_in_lock")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(until);
+        // The right password and code are refused while it lasts, and the answer is the same.
+        let locked = sign_in(
+            &pool,
+            &key,
+            email,
+            password.clone(),
+            Zeroizing::new(good_code()),
+        )
+        .await;
+        assert!(matches!(locked, Err(ActionError::Denied)));
+        let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM session")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(sessions, 0);
+        // The lock runs out; the right credentials work and the counters clear.
+        sqlx::query(
+            "UPDATE sign_in_lock SET locked_until = now() - interval '1 second', window_started_at = now() - interval '1 hour'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let token = loop {
+            let before = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                / 30;
+            let result = sign_in(
+                &pool,
+                &key,
+                email,
+                password.clone(),
+                Zeroizing::new(good_code()),
+            )
+            .await;
+            let after = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                / 30;
+            if result.is_err() && before != after {
+                continue;
+            }
+            break result.unwrap();
+        };
+        assert!(!token.is_empty());
+        assert_eq!(failures().await, Some(0));
+        let still: bool = sqlx::query_scalar("SELECT locked_until IS NOT NULL FROM sign_in_lock")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!still);
+    }
+
     #[sqlx::test(migrations = "../../migrations/core")]
     async fn reset_is_single_use_and_revokes_sessions(pool: PgPool) {
         let _slot = TEST_HASH_SLOTS.acquire().await.unwrap();
