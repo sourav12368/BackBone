@@ -286,6 +286,9 @@ fn pdf_safety_scan_distinguishes_font_subset_names_from_action_keys() {
                  2 0 obj\n<< /Type /Font /BaseFont /JSUATZ+LiberationSans >>\nendobj\n";
     assert_safe_pdf_bytes(safe);
     for unsafe_pdf in [
+        // Isolate the key so an earlier /JavaScript match cannot hide a regression.
+        b"%PDF-1.7\n1 0 obj\n<< /JS (sample) >>\nendobj\n".as_slice(),
+        b"%PDF-1.7\n1 0 obj\n<< /JS(sample) >>\nendobj\n".as_slice(),
         b"%PDF-1.7\n1 0 obj\n<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\n"
             .as_slice(),
         b"%PDF-1.7\n1 0 obj\n<< /OpenAction << /S /JavaScript /JS(app.alert(1)) >> >>\nendobj\n"
