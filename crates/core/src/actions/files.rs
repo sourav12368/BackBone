@@ -293,6 +293,49 @@ pub async fn expire_all_reserved(
     Ok(released.rows_affected())
 }
 
+/// Maintenance with no person: deletes object files that no file row needs. A file is needed
+/// only while its row is `quarantined` or `ready` under that key; bytes whose row is failed or
+/// missing (a move that was never published) are removed. Files changed in the last
+/// `min_age_secs` are left alone, so a move that is about to be published is never touched.
+/// Returns how many were removed.
+pub async fn sweep_orphan_objects(
+    pool: &sqlx::PgPool,
+    objects: &crate::upload::PrivateObjectDir,
+    min_age_secs: u64,
+) -> Result<u64, ActionError> {
+    if min_age_secs < 60 {
+        return Err(ActionError::Invalid);
+    }
+    let now = std::time::SystemTime::now();
+    let old: Vec<crate::upload::ObjectKey> = objects
+        .list()
+        .map_err(|_| ActionError::Storage)?
+        .into_iter()
+        .filter(|(_, changed)| {
+            now.duration_since(*changed)
+                .is_ok_and(|age| age.as_secs() >= min_age_secs)
+        })
+        .map(|(key, _)| key)
+        .collect();
+    let names: Vec<String> = old.iter().map(|key| key.as_str().to_owned()).collect();
+    let needed: std::collections::HashSet<String> = sqlx::query_scalar!(
+        r#"SELECT storage_key AS "storage_key!" FROM file_object
+           WHERE storage_key = ANY($1) AND state IN ('quarantined', 'ready')"#,
+        &names
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let mut removed = 0;
+    for key in old {
+        if !needed.contains(key.as_str()) && objects.remove(&key).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// The file's metadata, or `NotFound` whether it is missing or belongs to another company.
 pub async fn info(access: &Access, tx: &mut Tx<'_>, id: Uuid) -> Result<FileInfo, ActionError> {
     session_only(access)?;
