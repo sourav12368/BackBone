@@ -15,7 +15,7 @@
 | Sign-in | Argon2id; rate limit and lockout (ten failures in 15 minutes lock the account for 15 minutes, kept in the database, decision 0047); TOTP required for owner, admins and anyone who sees pay; passkeys later |
 | Sessions | Server-side, HTTP-only, SameSite=Strict cookies; expiry; revocable from Admin; all ended on deactivation |
 | CSRF | Same-site cookies plus origin checks on every state-changing request |
-| Authorization | Capability + scope checks in every action and read; PostgreSQL RLS on pay and personal tables (pay and people tables; decision 0048, Proposed) |
+| Authorization | Capability + scope checks in every action and read; PostgreSQL RLS on pay and personal tables (pay and people tables; decision 0048, accepted) |
 | Data at rest | Field-level encryption for salary, bank, ID numbers, phone numbers; key outside the databaseSealed values use `backbone_core::fields` (XChaCha20-Poly1305, random nonce). Associated data is `{table}.{column}:{row id}`, so a value cannot be moved to another row or column; it also cannot be mistaken for an authenticator seed, whose context is `totp.seed:{person}`. The key is the same `FIELD_KEY`. |
 | Secrets | Meta/WhatsApp credentials, when introduced, must be encrypted and decrypted only by their worker. M1 reset mail uses a private implicit-TLS relay (`SMTP_RELAY`) and sender (`SMTP_FROM`) with no SMTP login; only worker code reads these settings. Web and worker currently share one app process/container, the `app` DB role and `FIELD_KEY`, so this is not OS-process, DB-role or key isolation. |
 | Webhooks | Meta and WhatsApp signatures verified before anything is stored; source tokens for web forms |

@@ -15,12 +15,12 @@ control as written is not met; it needs a decision, listed in section 5).
 | Transport: strict CSP, secure headers | `every_response_carries_the_baseline_headers` (web), `scripts/check-proxy.py` | Tested; HSTS and TLS: CI only |
 | Sign-in: Argon2id | `core/src/actions/sessions.rs` hashes with `Argon2::default()` (Argon2id in the `argon2` crate); the sign-in and reset tests exercise it | Tested |
 | Sign-in: rate limit | `Attempts` unit tests in `web/src/sessions.rs` (8 per account and 60 per address a minute), ADR 0017 | Tested |
-| Sign-in: lockout | `ten_failed_sign_ins_lock_the_account_until_the_lock_expires` (core), `verify_sign_in_lock_grants` in `scripts/check-role-grants.sh`; decision 0047 (Proposed) | Tested |
+| Sign-in: lockout | `ten_failed_sign_ins_lock_the_account_until_the_lock_expires` (core), `verify_sign_in_lock_grants` in `scripts/check-role-grants.sh`; decision 0047 (accepted) | Tested |
 | Sign-in: TOTP | Every sign-in joins `totp`; password reset needs a code | Tested (stricter than written: everyone, not only owner, admins and pay viewers) |
 | Sessions: HTTP-only, SameSite=Strict, expiry, revocable, ended on deactivation | `http_tests` (`sign_in` asserts the session cookie is `__Host-`, Secure, HttpOnly, SameSite=Strict with no Domain; expired and revoked sessions, `the_signed_in_frame_needs_a_live_session`), `deactivation_revokes_every_session_and_audits_once` | Tested |
 | CSRF origin checks | `every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_origin` (core and plugin form and upload routes) | Tested |
 | Authorization: capability and scope | `a_signed_in_person_without_the_capability_is_refused_on_every_protected_route`, per-plugin refusal tests, `scripts/check-role-grants.sh` (least-privilege grants, fresh and upgrade) | Tested |
-| Authorization: **PostgreSQL RLS on pay and personal tables** | Row-level security is enabled on the six pay tables and the eight people tables, with one `company_rows` policy each keyed on the transaction setting `app.company`, which `authorize_read` and `dispatch` bind. Tests as the restricted app role show other companies and unbound sessions see no rows (decision 0048, Proposed) | Met, pending owner acceptance of 0048 |
+| Authorization: **PostgreSQL RLS on pay and personal tables** | Row-level security is enabled on the six pay tables and the eight people tables, with one `company_rows` policy each keyed on the transaction setting `app.company`, which `authorize_read` and `dispatch` bind. Tests as the restricted app role show other companies and unbound sessions see no rows (decision 0048, accepted) | Met, pending owner acceptance of 0048 |
 | Data at rest: field encryption | `a_sealed_value_opens_only_for_its_purpose_and_id` (core `fields`), salary and bank tests in payroll (`salary_and_bank_details_are_entered_masked_and_never_shown_back`) | Tested |
 | Secrets (Meta, WhatsApp) | Meta app secret and web-form secrets are sealed (`intake` tests); WhatsApp is in M7 and not yet merged | Tested for what is merged |
 | Webhooks: signature before storing | `a_signed_post_files_a_lead_and_everything_else_is_refused`, flood and endpoint-limit tests in `app/src/intake/tests.rs`; Meta tests in `app/src/meta_leads` | Tested |
@@ -75,10 +75,12 @@ gave p95 653 ms at 200 clients, so the release build is what to deploy.
 
 ## 5. What needs a decision or the owner
 
-- **RLS** (section 1): built as decision 0048 (Proposed) on the pay and people tables. The owner
-  accepts it or asks for changes.
-- **Lockout** (section 1): built as decision 0047 (Proposed): ten failures in 15 minutes lock a
-  known account for 15 minutes, kept in the database. The owner accepts or changes the numbers.
+- **RLS** (section 1): built as decision 0048 on the pay and people tables, accepted by the owner
+  on 2026-12-23. Nothing left to decide.
+- **Lockout** (section 1): built as decision 0047, accepted by the owner on 2026-12-23: ten
+  failures in 15 minutes lock a known account for 15 minutes, kept in the database.
 - Real HTTPS, HSTS, firewall and backup checks run only on a VM or in the Actions workflows.
 - Independent assessment (#214), the server, production secrets and the offsite backup target
   are the owner's.
+
+`scripts/check-browser-post.cjs` posts an empty form from a real browser and fails on a 403 or on an `Origin` other than the page's own. It would have caught the `Referrer-Policy: no-referrer` regression fixed in PR 414.
