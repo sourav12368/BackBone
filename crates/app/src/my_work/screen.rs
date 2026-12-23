@@ -39,17 +39,31 @@ async fn titles(
     Ok(rows.into_iter().map(|r| (r.id, r.title)).collect())
 }
 
-async fn names(ctx: &Ctx<'_>, people: Vec<Uuid>) -> Result<HashMap<Uuid, String>, ActionError> {
+pub(super) async fn names(
+    ctx: &Ctx<'_>,
+    people: Vec<Uuid>,
+) -> Result<HashMap<Uuid, String>, ActionError> {
     if people.is_empty() {
         return Ok(HashMap::new());
     }
+    // A manager's grant or team membership may have changed since grouping.
+    let mut tx = ctx.pool.begin().await?;
+    let access = backbone_core::actions::authorize_read(
+        ctx,
+        backbone_plugin_my_work::ID,
+        "my_work.team",
+        &mut tx,
+    )
+    .await?;
+    let people = access.managed_staff(&people, &mut tx).await?;
     let rows = sqlx::query!(
         "SELECT id, name FROM person
          WHERE id = ANY($1) AND status = 'active' AND anonymized_at IS NULL",
         &people
     )
-    .fetch_all(ctx.pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
