@@ -118,7 +118,7 @@ fn req(caller: &str, name: &str) -> Req {
 
 #[test]
 fn only_the_listed_calls_can_be_registered() {
-    assert_eq!(CALLS.len(), 2);
+    assert_eq!(CALLS.len(), 4);
     assert!(register("projects.destination_check", stub).is_ok());
     assert!(register("projects.task_create_scheduled", stub).is_ok());
     for name in ["projects.other", "my_work.duty_occurrence", "nothing", ""] {

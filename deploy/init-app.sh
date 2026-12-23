@@ -263,6 +263,16 @@ BEGIN
         EXECUTE 'REVOKE ALL ON finance_invoice_email FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, invoice_id, to_address, status, attempts, sent_at, error_code, message_id, created_at) ON finance_invoice_email TO app';
         EXECUTE 'GRANT INSERT (id, created_by, invoice_id, to_address) ON finance_invoice_email TO app';
+    END IF;
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'finance_invoice_email' AND column_name = 'kind') THEN
+        EXECUTE 'GRANT SELECT (kind), INSERT (kind) ON finance_invoice_email TO app';
+    END IF;
+    IF to_regclass('public.finance_reminder') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_reminder FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, invoice_id, key, email_id, created_at) ON finance_reminder TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, invoice_id, key, email_id) ON finance_reminder TO app';
+    END IF;
+    IF to_regclass('public.finance_invoice_email') IS NOT NULL THEN
         EXECUTE 'GRANT UPDATE (status, attempts, sent_at, error_code, message_id) ON finance_invoice_email TO app';
     END IF;
     IF to_regclass('public.finance_invoice_overdue') IS NOT NULL THEN

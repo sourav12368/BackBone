@@ -15,6 +15,14 @@ use uuid::Uuid;
 /// Rows settled by one call, so a long queue never holds a job forever.
 const BATCH: usize = 100;
 
+/// What goes into one message besides the invoice itself.
+pub(crate) struct Parts<'a> {
+    pub pdf: Vec<u8>,
+    pub message_id: &'a str,
+    /// `Some(amount still owing)` makes it a payment reminder.
+    pub owing: Option<i64>,
+}
+
 /// Build the message: plain words, the PDF attached, and a message id we keep.
 pub(crate) fn build_message(
     from: &Mailbox,
@@ -22,13 +30,19 @@ pub(crate) fn build_message(
     doc: &InvoiceDoc,
     brand: &str,
     kit: &Kit,
-    pdf: Vec<u8>,
-    message_id: &str,
+    parts: Parts<'_>,
 ) -> Result<Message, ActionError> {
+    let Parts {
+        pdf,
+        message_id,
+        owing,
+    } = parts;
     let text = |key: &str| {
         let number = one_line(&doc.number);
         let brand = one_line(brand);
         let total = money(doc.gross_minor, doc.currency);
+        let owing = money(owing.unwrap_or(0), doc.currency);
+        let due = one_line(&doc.due_on);
         kit.text_with(
             key,
             &[
@@ -36,12 +50,19 @@ pub(crate) fn build_message(
                 ("number", &number),
                 ("brand", &brand),
                 ("total", &total),
+                ("owing", &owing),
+                ("due", &due),
             ],
         )
         .map_err(|_| ActionError::Storage)
     };
-    let subject = text("finance-email-subject")?;
-    let body = text("finance-email-body")?.replace('\n', "\r\n");
+    let (subject_key, body_key) = if owing.is_some() {
+        ("finance-reminder-subject", "finance-reminder-body")
+    } else {
+        ("finance-email-subject", "finance-email-body")
+    };
+    let subject = text(subject_key)?;
+    let body = text(body_key)?.replace('\n', "\r\n");
     let to: Address = to.parse().map_err(|_| ActionError::Invalid)?;
     let pdf_type = ContentType::parse("application/pdf").map_err(|_| ActionError::Storage)?;
     let filename = format!(
@@ -80,13 +101,15 @@ where
     let mut sent = 0;
     for _ in 0..BATCH {
         let mut tx = pool.begin().await?;
-        let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
-            "SELECT id, invoice_id, to_address FROM finance_invoice_email
+        let row: Option<(Uuid, Uuid, String, String)> = sqlx::query_as(
+            "SELECT id, invoice_id, to_address, kind FROM finance_invoice_email
              WHERE status='queued' ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((id, invoice, to)) = row else { break };
+        let Some((id, invoice, to, kind)) = row else {
+            break;
+        };
         let message_id = format!("<{}@{}>", Uuid::now_v7(), from.email.domain());
         let outcome: Result<(), &'static str> = async {
             let company = invoice_company(pool, invoice)
@@ -98,12 +121,40 @@ where
             let brand = brand_for(&mut tx, company, kit)
                 .await
                 .map_err(|_| "finance.mail_invoice")?;
+            // A reminder says what is still owing now, and is dropped if it was paid since.
+            let owing = if kind == "reminder" {
+                let owing: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT {} FROM finance_invoice i WHERE i.id = $1",
+                    crate::queries::BALANCE
+                )))
+                .bind(invoice)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| "finance.mail_invoice")?;
+                if owing <= 0 {
+                    return Err("finance.mail_settled");
+                }
+                Some(owing)
+            } else {
+                None
+            };
             let name = brand.name.clone();
             let pdf = render(doc.clone(), brand)
                 .await
                 .map_err(|_| "finance.mail_render")?;
-            let message = build_message(&from, &to, &doc, &name, kit, pdf, &message_id)
-                .map_err(|_| "finance.mail_address")?;
+            let message = build_message(
+                &from,
+                &to,
+                &doc,
+                &name,
+                kit,
+                Parts {
+                    pdf,
+                    message_id: &message_id,
+                    owing,
+                },
+            )
+            .map_err(|_| "finance.mail_address")?;
             transport
                 .send(message)
                 .await
