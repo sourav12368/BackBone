@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO people_attendance (id, created_by, company_id, person_id, work_date, checked_in_at)\n             SELECT $1, $2, $3, $2, (clock_timestamp() AT TIME ZONE c.timezone)::date, clock_timestamp()\n             FROM company c WHERE c.id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f5d2caf65e9d5941cfc77115006eee0dfe36ce112d5072bfbee12a8e180b1ad6"
+}

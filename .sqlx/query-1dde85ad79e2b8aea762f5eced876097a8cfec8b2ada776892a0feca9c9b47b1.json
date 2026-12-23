@@ -1,0 +1,102 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.period, r.status, r.line_count, r.gross_total, r.deduction_total, r.net_total\n           FROM payroll_run r JOIN person me ON me.id=$1 AND me.company_id=r.company_id\n           WHERE $2 OR (r.status IN ('approved','locked') AND EXISTS (\n                 SELECT 1 FROM payroll_run_line l\n                 WHERE l.run_id=r.id AND l.revision=r.revision AND l.person_id=$1))\n           ORDER BY r.period DESC LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "period",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "period"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "line_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "line_count"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "gross_total",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "gross_total"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "deduction_total",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "deduction_total"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "net_total",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "payroll_run",
+            "name": "net_total"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1dde85ad79e2b8aea762f5eced876097a8cfec8b2ada776892a0feca9c9b47b1"
+}

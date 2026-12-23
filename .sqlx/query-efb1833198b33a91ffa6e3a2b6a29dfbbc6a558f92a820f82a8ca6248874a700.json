@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE people_approval_link SET used_at=clock_timestamp(), used_by=$3\n             WHERE token_hash=$1 AND company_id=$2 AND approver_id=$3\n               AND used_at IS NULL AND expires_at > clock_timestamp()\n             RETURNING request_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "request_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_approval_link",
+            "name": "request_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "efb1833198b33a91ffa6e3a2b6a29dfbbc6a558f92a820f82a8ca6248874a700"
+}

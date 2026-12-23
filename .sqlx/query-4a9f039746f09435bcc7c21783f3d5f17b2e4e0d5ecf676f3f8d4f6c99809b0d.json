@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM people_holiday WHERE id=$1 AND company_id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a9f039746f09435bcc7c21783f3d5f17b2e4e0d5ecf676f3f8d4f6c99809b0d"
+}

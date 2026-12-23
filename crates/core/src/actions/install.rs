@@ -322,6 +322,18 @@ async fn seed_processing_register(
         },
     ];
 
+    // Intake delivery records have a rule but no register entry of their own: they hold only
+    // an opaque delivery id and a time. The rule stays out of force until the owner sets it.
+    sqlx::query(
+        "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
+         VALUES ($1,$2,'intake_deliveries',36500,false)
+         ON CONFLICT (data_type) DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(actor)
+    .execute(&mut **tx)
+    .await?;
+
     for seed in seeds {
         sqlx::query(
             "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
@@ -654,7 +666,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(seeded, (8, 8, 8));
+        assert_eq!(seeded, (8, 8, 9));
     }
 
     #[sqlx::test(migrations = "../../migrations/core")]

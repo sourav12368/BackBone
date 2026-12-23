@@ -120,7 +120,16 @@ async fn lead_follow_ups(ctx: &Ctx<'_>) -> Result<Vec<Block>, ActionError> {
             head: vec!["my-work-col-lead", "my-work-col-due"],
             rows: rows
                 .into_iter()
-                .map(|r| vec![Cell::Text(r.name), Cell::Text(r.due_on)])
+                .map(|r| {
+                    vec![
+                        Cell::LinkTo {
+                            text: r.name,
+                            plugin: "leads",
+                            to: format!("lead/{}", r.lead),
+                        },
+                        Cell::Text(r.due_on),
+                    ]
+                })
                 .collect(),
             empty: "my-work-empty",
         },

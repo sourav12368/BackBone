@@ -68,8 +68,10 @@ async fn leads_shown(pool: &PgPool, hash: &'static [u8; 32]) -> Vec<String> {
             return rows
                 .into_iter()
                 .filter_map(|mut row| match row.remove(0) {
-                    Cell::Text(name) => Some(name),
-                    Cell::Label(_) | Cell::Link { .. } | Cell::LinkTo { .. } => None,
+                    Cell::Text(name)
+                    | Cell::Link { text: name, .. }
+                    | Cell::LinkTo { text: name, .. } => Some(name),
+                    Cell::Label(_) => None,
                 })
                 .collect();
         }
@@ -110,7 +112,7 @@ async fn a_meta_lead_reaches_its_owners_my_work_and_follows_a_reassignment(pool:
         source,
         body,
         &signature,
-        async |_id: &str| {
+        async |_id: String| {
             Some(serde_json::json!({"field_data": [
                 {"name": "full_name", "values": ["Ann Example"]},
                 {"name": "email", "values": ["ann@example.invalid"]}]}))

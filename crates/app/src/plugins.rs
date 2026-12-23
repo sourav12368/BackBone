@@ -53,6 +53,37 @@ pub fn register_screens() {
         backbone::my_work::screen::screen,
     );
     backbone_core::screens::register(
+        backbone_plugin_finance::ID,
+        backbone_plugin_finance::screens::screen,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_finance::ID,
+        backbone_plugin_finance::screens::act,
+    );
+    backbone_core::screens::register_files(
+        backbone_plugin_finance::ID,
+        backbone_plugin_finance::screens::FILE_HOOKS,
+    );
+    if let Ok(kit) = backbone_web::load_kit() {
+        backbone_plugin_finance::set_kit(kit);
+    }
+    backbone_core::screens::register(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::screen,
+    );
+    backbone_core::screens::register(
+        backbone_plugin_payroll::ID,
+        backbone_plugin_payroll::screens::screen,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_payroll::ID,
+        backbone_plugin_payroll::screens::act,
+    );
+    backbone_core::screens::register_files(
+        backbone_plugin_payroll::ID,
+        backbone_plugin_payroll::screens::FILE_HOOKS,
+    );
+    backbone_core::screens::register(
         backbone_plugin_leads::ID,
         backbone_plugin_leads::screens::screen,
     );
@@ -63,6 +94,10 @@ pub fn register_screens() {
     backbone_core::screens::register_actions(
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::act,
+    );
+    backbone_core::screens::register_actions(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::act,
     );
     backbone_core::screens::register_actions(
         backbone_plugin_my_work::ID,
@@ -77,11 +112,17 @@ pub fn register_screens() {
         backbone_plugin_projects::ID,
         backbone_plugin_projects::screens::FILE_HOOKS,
     );
+    backbone_core::screens::register_files(
+        backbone_plugin_people::ID,
+        backbone_plugin_people::screens::FILE_HOOKS,
+    );
 }
 
 /// Hand each linked plugin's cross-plugin calls to core (decision 0041). Call once at start-up.
 pub fn register_calls() -> std::io::Result<()> {
     backbone_plugin_projects::calls::register()
+        .map_err(|_| std::io::Error::other("calls.register"))?;
+    backbone_plugin_finance::calls::register()
         .map_err(|_| std::io::Error::other("calls.register"))?;
     backbone_plugin_leads::calls::register().map_err(|_| std::io::Error::other("calls.register"))
 }
@@ -189,6 +230,40 @@ pub fn start_scheduler(pool: PgPool) {
     });
 }
 
+/// Send queued finance emails every 30 seconds, when `SMTP_RELAY` and `SMTP_FROM` are set
+/// (the same settings as password-reset mail). Without them nothing is sent and queued rows
+/// wait. A failed pass is reported by code only and tried again on the next tick.
+pub fn start_finance_mail(pool: PgPool) {
+    use lettre::{AsyncSmtpTransport, Tokio1Executor, message::Mailbox};
+    let host = std::env::var("SMTP_RELAY").unwrap_or_default();
+    let from = std::env::var("SMTP_FROM").unwrap_or_default();
+    let (Ok(from), false, Ok(kit)) = (
+        from.parse::<Mailbox>(),
+        host.is_empty(),
+        backbone_web::load_kit(),
+    ) else {
+        return;
+    };
+    let Ok(builder) = AsyncSmtpTransport::<Tokio1Executor>::relay(&host) else {
+        eprintln!("finance.mail_config");
+        return;
+    };
+    let relay = builder
+        .timeout(Some(std::time::Duration::from_secs(10)))
+        .build();
+    tokio::spawn(async move {
+        loop {
+            if backbone_plugin_finance::mail::deliver_queued(&pool, &relay, from.clone(), &kit)
+                .await
+                .is_err()
+            {
+                eprintln!("finance.mail_pass_failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +291,15 @@ mod tests {
                 "automation"
             ]
         );
+    }
+
+    #[test]
+    fn payroll_screens_actions_and_downloads_are_registered() {
+        register_screens();
+        let id = backbone_plugin_payroll::ID;
+        assert!(backbone_core::screens::lookup(id).is_some());
+        assert!(backbone_core::screens::lookup_actions(id).is_some());
+        assert!(backbone_core::screens::lookup_files(id).is_some());
     }
 
     #[test]

@@ -11,14 +11,14 @@ use backbone_worker::events::{WorkerConfig, poll_once};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const OWNER: Uuid = Uuid::from_u128(0x11);
-const MATE: Uuid = Uuid::from_u128(0x12);
+pub(crate) const OWNER: Uuid = Uuid::from_u128(0x11);
+pub(crate) const MATE: Uuid = Uuid::from_u128(0x12);
 const PEER: Uuid = Uuid::from_u128(0x13);
-static OWNER_HASH: [u8; 32] = [0x11; 32];
-static MATE_HASH: [u8; 32] = [0x12; 32];
+pub(crate) static OWNER_HASH: [u8; 32] = [0x11; 32];
+pub(crate) static MATE_HASH: [u8; 32] = [0x12; 32];
 static PEER_HASH: [u8; 32] = [0x13; 32];
 
-async fn setup(pool: &PgPool) {
+pub(crate) async fn setup(pool: &PgPool) {
     migrate_all(pool).await.unwrap();
     sqlx::raw_sql(
         r#"
@@ -50,7 +50,7 @@ async fn setup(pool: &PgPool) {
     .unwrap();
 }
 
-fn ctx<'a>(pool: &'a PgPool, hash: &'static [u8; 32]) -> Ctx<'a> {
+pub(crate) fn ctx<'a>(pool: &'a PgPool, hash: &'static [u8; 32]) -> Ctx<'a> {
     Ctx {
         pool,
         session_hash: hash,
