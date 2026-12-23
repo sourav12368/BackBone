@@ -5,7 +5,7 @@ use crate::totals::Currency;
 use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
 use backbone_core::brand::Kit;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use uuid::Uuid;
 
 type PdfRow = (
@@ -160,10 +160,10 @@ pub async fn invoice_pdf(
 }
 
 /// The company that owns an invoice, for the delivery job, which has no session.
-pub(crate) async fn invoice_company(pool: &PgPool, invoice: Uuid) -> Result<Uuid, ActionError> {
+pub(crate) async fn invoice_company(tx: &mut Tx<'_>, invoice: Uuid) -> Result<Uuid, ActionError> {
     sqlx::query_scalar("SELECT company_id FROM finance_invoice WHERE id=$1")
         .bind(invoice)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::NotFound)
 }
