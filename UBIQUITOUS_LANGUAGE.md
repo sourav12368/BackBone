@@ -22,6 +22,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Erasure` | Erasure | Irreversibly anonymising one person's account after a second confirmation and a recorded reason |
 | `AuditEntry` | Activity | A permanent record of who did what, when |
 | `BrandKit` | Branding | The `brand/` folder: name, logos, tokens, wording |
+| `OutgoingMessage` | Outgoing message | One email waiting in the shared queue for the worker to send. Its address is read from the person at send time, and its text is kept only until it is sent |
 
 ## Work
 

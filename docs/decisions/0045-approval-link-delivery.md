@@ -1,8 +1,8 @@
 # 0045: Deliver approval links and show one-time results
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-22
-- Decided by: Proposed by Claude (people plugin build)
+- Decided by: the owner, 23 Dec 2026 ("Yes to all" on the coordinator's list: email approval links through one shared outgoing queue)
 
 ## Context
 
@@ -15,14 +15,20 @@ The People screens avoid the second gap for identity numbers by making the revea
 
 ## Decision
 
-Proposed, for the owner to choose:
+**Option A: a generic outbox in core.** Add `outbox_message` (company, recipient person, template key from a closed set, sealed payload, state, attempts, lease, next attempt, error code) and keep password reset working unchanged beside it. Plugins queue a message from inside their own action's transaction through `core::actions::outbox::queue`, so the link and its email commit together or not at all. The worker renders templates from its Fluent file; the link is `{PUBLIC_ORIGIN}/app/people/approve/{token}`, and `PUBLIC_ORIGIN` must be https (or `http://localhost` for development). Only the named approver's own address is ever used, and it is read from `person.email` when the worker sends, never stored on the message.
 
-- **A. Generic outbox in core (recommended for delivery).** Add `outbox_message` (company, recipient person, template key, `payload_enc`, state, attempts, lease, `next_attempt`) and have password reset keep working unchanged beside it. Plugins queue a message from inside their own action's transaction through one core function, so the link and its email commit together or not at all. The worker renders templates from the Fluent file; the link is `{base URL}/app/people/approve/{token}` with the base URL from configuration. Only the named approver's own address is ever used.
-- **B. Result flash in core and web.** A screen action may return a one-time text. The web layer keeps it server side for one request, keyed to the session, and renders it on the page it redirects to, then forgets it. This also lets a plain form show an issued link to the issuer (who can then pass it on) and removes the need for GET reveal pages.
-- **C. Do nothing more.** The link is issued and audited but only reachable by a script (JSON), so approvers decide from the pending list instead. Least work, and the link feature stays unused.
+Details:
 
-Until one is accepted the People screens offer decisions from the pending list (people with `people.approve` over the requester) and do not offer to issue links.
+- Templates are a closed enum in code and a check constraint in the table. The first is `ApprovalLink`, whose payload is only the relative path with the token. The payload is sealed with the field key, bound to table, column and row, and blanked when the message is sent or has failed for good.
+- States are `queued`, `sending`, `sent` and `failed`. A worker leases one message for ten minutes; a crashed worker's lease runs out and the message is offered again. Three attempts, 1 and 5 minutes apart, then `failed`. Only a short code is kept (`send_failed`, `origin_config`, `recipient_inactive` and so on), never a server message or an address.
+- A message whose recipient is inactive, erased or has no address is failed without sending. With mail disabled (`SMTP_RELAY` and `SMTP_FROM` unset) messages stay queued.
+- Sent messages are removed after 30 days and failed ones after 90, one audited row at a time by a system action, the same pattern as reset clean-up. These periods are fixed in code, not owner-set retention rules.
+- The system actions reuse the password-reset system authority; no new authority kind was added.
+- The email digest sender in the reports plugin is not migrated. It can move to this queue later with a new template.
+- Until a person has an email address and the worker has a relay, approvers still decide from the pending list.
+
+Options B (a one-time result flash) and C (do nothing) were not chosen. Showing a link on screen once is still not offered; the link is only ever emailed.
 
 ## Consequences
 
-A makes email delivery possible for later plugins too, at the cost of a new table, a worker loop and a retention rule for sent messages. B is small but touches core and web, so it goes through `lane:core` with a refusal test for another session's flash. Both A and B keep tokens out of logs and out of the audit trail. The `/app/people/approve/{token}` page is not built until delivery exists.
+A makes email delivery possible for later plugins too, at the cost of a new table, a worker loop and a retention rule for sent messages. The queue never holds an address, and tokens stay out of logs, events and the audit trail. A message that fails three times is not retried again and is visible only to the database owner until clean-up, so a later screen for failed messages may be needed.

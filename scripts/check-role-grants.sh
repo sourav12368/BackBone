@@ -189,6 +189,21 @@ verify_sign_in_lock_grants() {
     run_app_sql "DELETE FROM sign_in_lock WHERE person_id = '$person_id';" >/dev/null
 }
 
+verify_outbox_grants() {
+    local id="00000000-0000-4000-8000-0000000000e1"
+    run_app_sql "INSERT INTO outbox_message (id, created_by, company_id, recipient_id, template, payload_enc)
+                 VALUES ('$id', '$person_id', '$company_id', '$person_id', 'approval_link', '\\x00');" >/dev/null
+    run_app_sql "UPDATE outbox_message SET state = 'sent', sent_at = now(), payload_enc = '\\x', updated_at = now() WHERE id = '$id';" >/dev/null
+    test "$(run_app_sql "SELECT state FROM outbox_message WHERE id = '$id';")" = "sent"
+    expect_app_denied "outbox UPDATE recipient" "UPDATE outbox_message SET recipient_id = recipient_id;"
+    expect_app_denied "outbox UPDATE template" "UPDATE outbox_message SET template = template;"
+    expect_app_denied "outbox UPDATE company" "UPDATE outbox_message SET company_id = company_id;"
+    expect_app_denied "outbox UPDATE created_by" "UPDATE outbox_message SET created_by = created_by;"
+    expect_app_denied "outbox INSERT state" "INSERT INTO outbox_message (id, created_by, company_id, recipient_id, template, payload_enc, state) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'approval_link', '\\x00', 'sent');"
+    expect_app_denied "outbox TRUNCATE" "TRUNCATE outbox_message;"
+    run_app_sql "DELETE FROM outbox_message WHERE id = '$id';" >/dev/null
+}
+
 verify_role_deny_grants() {
     test "$(run_app_sql "SELECT inet_server_addr() IS NULL AND inet_server_port() IS NULL;")" = "t"
 
@@ -723,6 +738,7 @@ verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
 verify_sign_in_lock_grants
+verify_outbox_grants
 verify_intake_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
@@ -772,6 +788,7 @@ GRANT ALL ON intake_source, intake_delivery TO app;
 GRANT ALL ON leads_intake_target TO app;
 GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate, leads_contact TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
+GRANT ALL ON outbox_message TO app;
 GRANT ALL ON automation_rule, automation_run, automation_dead_letter TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -780,6 +797,7 @@ verify_role_deny_grants
 verify_scheduler_grants
 verify_file_grants
 verify_sign_in_lock_grants
+verify_outbox_grants
 verify_intake_grants
 verify_duty_grants
 verify_occurrence_grants

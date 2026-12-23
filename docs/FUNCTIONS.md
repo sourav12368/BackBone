@@ -15,6 +15,11 @@ Format: `plugin.action` — who can call it (capability, scope) — what it does
 | `core.reset_claim` | worker | Lease delivery or remove an expired request | `reset.claimed`, `reset.expired` |
 | `core.reset_delivery` | worker with current lease | Acknowledge delivery or schedule retry | `reset.delivered`, `reset.failed` |
 | `core.reset_cleanup` | worker system action | Delete one expired or inactive-person request; each deletion is separately audited | `reset.cleaned` |
+| `core.outbox_claim` | worker | Lease the next due outgoing message for ten minutes, or fail one whose recipient is inactive, erased or has no address | `outbox.claimed`, `outbox.failed` |
+| `core.outbox_finish` | worker with current lease | Mark a message sent, or schedule a retry (1 then 5 minutes), or fail it after three attempts; keeps only an error code | `outbox.sent`, `outbox.retry`, `outbox.failed` |
+| `core.outbox_cleanup` | worker system action | Delete one sent message older than 30 days or failed one older than 90; each deletion is separately audited | `outbox.cleaned` |
+
+`core::actions::outbox::queue` is not an action. A plugin action calls it inside its own transaction to queue a message for an active person of the same company ([decision 0045](decisions/0045-approval-link-delivery.md)).
 | `core.password_reset` | email code and fresh TOTP | Change the password and revoke all sessions | `password.changed` |
 | `core.person_export` | active person's session | Download the person's current core data as JSON and CSV in a ZIP; include only self-owned reset timestamps and allowlisted status history, never reset secrets or worker state | audit only |
 | `core.person_export_admin` | `admin.people` (All) | Download another person's core data as the same JSON and CSV ZIP, including a person whose account is inactive; refuses an anonymised person and leaves the audit row free of personal values. The export-row cap and background job are handled in the export-limit work | `person.exported` |

@@ -48,7 +48,7 @@ To add one: copy [0000-template.md](0000-template.md) to the next number, `NNNN-
 | [0040](0040-claude-audits-and-integrates.md) | Claude audits and integrates issue PRs | Accepted |
 | [0041](0041-cross-plugin-calls.md) | Cross-plugin calls through a core registry | Accepted |
 | [0042](0042-rules-run-as-their-creator.md) | Automation rules run as their creator | Proposed |
-| [0045](0045-approval-link-delivery.md) | Deliver approval links and show one-time results | Proposed |
+| [0045](0045-approval-link-delivery.md) | Deliver approval links through one shared outgoing email queue | Accepted |
 | [0043](0043-signed-intake-sources.md) | Signed intake sources | Proposed |
 | [0048](0048-row-level-security-on-pay-and-personal-tables.md) | Row-level security on pay and personal tables | Proposed |
 | [0047](0047-persistent-sign-in-lockout.md) | Lock an account after repeated failed sign-ins, in the database | Proposed |

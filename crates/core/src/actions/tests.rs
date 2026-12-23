@@ -8,6 +8,7 @@ mod dpia_register;
 mod events;
 mod files;
 mod managed_staff;
+mod outbox;
 mod projects_view_all;
 mod rule_authority;
 mod scheduler;
@@ -2910,6 +2911,12 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
     (
         "intake_source",
         Disposition::Excluded("company configuration; created_by is provenance"),
+    ),
+    (
+        "outbox_message",
+        Disposition::Excluded(
+            "outgoing email queue, not a record about the person; it holds no address, the sealed payload is blanked once sent or failed, and rows are removed after 30 or 90 days",
+        ),
     ),
 ];
 

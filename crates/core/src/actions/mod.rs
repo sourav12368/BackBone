@@ -17,6 +17,7 @@ pub mod gdpr;
 pub mod groups;
 pub mod install;
 pub mod intake;
+pub mod outbox;
 pub mod people;
 pub mod plugins;
 pub mod processing;

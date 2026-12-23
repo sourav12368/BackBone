@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE outbox_message SET lease=NULL,lease_until=NULL,updated_at=clock_timestamp(),\n               state=CASE WHEN $2 THEN 'sent' WHEN attempts>=$4 THEN 'failed' ELSE 'queued' END,\n               sent_at=CASE WHEN $2 THEN clock_timestamp() END,\n               payload_enc=CASE WHEN $2 OR attempts>=$4 THEN '\\x'::bytea ELSE payload_enc END,\n               last_error_code=CASE WHEN $2 THEN NULL ELSE $3 END,\n               next_attempt=CASE WHEN $2 THEN next_attempt\n                   ELSE clock_timestamp()+interval '1 minute'*power(5,attempts-1) END\n             WHERE lease=$1 AND state='sending' RETURNING recipient_id,state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "recipient_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "outbox_message",
+            "name": "recipient_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox_message",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Text",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "2dba02235e3051cb8e328fb5edb5698caa96b90f996a0afbcec3b72c3ce6443d"
+}
