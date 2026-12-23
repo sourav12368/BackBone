@@ -319,6 +319,29 @@ pub fn start_digest_delivery(pool: PgPool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Every ten minutes, make the recurring invoices that are due and announce the newly overdue
+/// ones, for every company, with no session: both are system actions (decision 0046). A plugin
+/// that is off makes the run refuse, which is not a failure to report. A failed run is reported
+/// by code only and tried again on the next tick; both actions are safe to repeat.
+pub fn start_finance_schedule(pool: PgPool) {
+    use backbone_core::actions::{ActionError, run_system};
+    use backbone_plugin_finance::actions::payment::OverdueMarkDue;
+    use backbone_plugin_finance::actions::recurring::RunDue;
+    tokio::spawn(async move {
+        loop {
+            match run_system::<RunDue>(&pool, Default::default()).await {
+                Ok(_) | Err(ActionError::PluginDisabled) => {}
+                Err(_) => eprintln!("finance.recurring_failed"),
+            }
+            match run_system::<OverdueMarkDue>(&pool, Default::default()).await {
+                Ok(_) | Err(ActionError::PluginDisabled) => {}
+                Err(_) => eprintln!("finance.overdue_failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        }
+    });
+}
+
 /// Send queued finance emails every 30 seconds, when `SMTP_RELAY` and `SMTP_FROM` are set
 /// (the same settings as password-reset mail). Without them nothing is sent and queued rows
 /// wait. A failed pass is reported by code only and tried again on the next tick.
