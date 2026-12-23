@@ -40,7 +40,11 @@ impl From<ActionError> for HandlerError {
     fn from(err: ActionError) -> Self {
         match err {
             ActionError::PluginDisabled => Self::PluginDisabled,
-            ActionError::Invalid => Self::Poison(deliveries::ERROR_INVALID_PAYLOAD),
+            // A refusal with a plain reason is a permanent answer, like an invalid payload;
+            // retrying it would never change it.
+            ActionError::Invalid | ActionError::Refused(_) => {
+                Self::Poison(deliveries::ERROR_INVALID_PAYLOAD)
+            }
             ActionError::Denied => Self::Poison("delivery.consumer_denied"),
             ActionError::Conflict
             | ActionError::NotFound
@@ -50,7 +54,6 @@ impl From<ActionError> for HandlerError {
             | ActionError::StepUp
             | ActionError::Held
             | ActionError::Retention(_)
-            | ActionError::Refused(_)
             | ActionError::Dependencies(_)
             | ActionError::Storage => Self::Transient(deliveries::ERROR_TRANSIENT_FAILURE),
         }
@@ -664,6 +667,18 @@ pub fn start(pool: PgPool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_with_a_reason_is_permanent_like_an_invalid_payload() {
+        assert_eq!(
+            HandlerError::from(ActionError::Refused("any-key")),
+            HandlerError::Poison(deliveries::ERROR_INVALID_PAYLOAD)
+        );
+        assert_eq!(
+            HandlerError::from(ActionError::Storage),
+            HandlerError::Transient(deliveries::ERROR_TRANSIENT_FAILURE)
+        );
+    }
     use backbone_core::actions::{
         Ctx,
         deliveries::{ReceiptRecordInput, ReplayInput},
