@@ -17,6 +17,13 @@ pub enum Cell {
         text: String,
         to: String,
     },
+    /// Text that links to a page of another plugin (`/app/{plugin}/{to}`). Whether the person
+    /// may open that page is for that plugin to decide.
+    LinkTo {
+        text: String,
+        plugin: &'static str,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +89,6 @@ pub struct FormField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldKind {
     Text(String),
-    /// Several lines of text, such as a pasted file.
-    Area(String),
     /// `YYYY-MM-DD`
     Date(String),
     /// A single choice. `options` are `(value, shown text)`; an empty value means "none".
@@ -94,6 +99,16 @@ pub enum FieldKind {
     /// Posts `on` when ticked and nothing when not.
     Check(bool),
     Hidden(String),
+    /// Several choices at once; each ticked option is posted under the same field name.
+    Many {
+        values: Vec<String>,
+        options: Vec<(String, Cell)>,
+    },
+    /// Longer text with line breaks.
+    Area(String),
+    /// A large pasted block such as a CSV file: no length limit in the browser, shown in a
+    /// fixed-width font. The server's own body limit still applies.
+    Paste(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

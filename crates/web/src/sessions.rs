@@ -40,6 +40,7 @@ struct Auth {
     confirmations: Mutex<Attempts>,
     exports: Mutex<Attempts>,
     erasures: Mutex<Attempts>,
+    uploads: Mutex<Attempts>,
 }
 
 struct Attempts {
@@ -169,7 +170,6 @@ pub(crate) fn build(
         .route("/admin/gdpr", get(screens::gdpr_tools))
         .route("/admin/gdpr/retention", get(screens::gdpr_retention))
         .route("/app/{id}", get(screens::plugin_home))
-        .route("/app/{id}/do/{action}", post(screens::plugin_do))
         .route("/app/{id}/download/{item}", get(screens::plugin_download))
         .route("/app/{id}/{*page}", get(screens::plugin_page))
         .route("/assets/board.js", get(board_js))
@@ -178,6 +178,11 @@ pub(crate) fn build(
         .route("/theme", post(switch_theme))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192));
+    // A posted screen form can carry a pasted file (a CSV import is up to 1 MiB, and form
+    // encoding can triple that), so these routes take more than the rest.
+    let screen_form_routes = Router::new()
+        .route("/app/{id}/do/{action}", post(screens::plugin_do))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024));
     let brand_routes = Router::new()
         .route(
             "/admin/brand",
@@ -191,6 +196,7 @@ pub(crate) fn build(
             backbone_core::upload::MAX_UPLOAD_BYTES as usize + 64 * 1024,
         ));
     Ok(regular
+        .merge(screen_form_routes)
         .merge(brand_routes)
         .merge(upload_routes)
         .with_state(Arc::new(Auth {
@@ -203,6 +209,7 @@ pub(crate) fn build(
             confirmations: limit(),
             exports: limit(),
             erasures: limit(),
+            uploads: limit(),
         })))
 }
 
@@ -670,6 +677,20 @@ fn zip_store(files: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, StatusCode> {
 fn export_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), StatusCode> {
     if auth
         .exports
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &hex::encode(hash))
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
+/// Counts one upload against the session's allowance (eight a minute).
+fn upload_allowed(auth: &Auth, peer: SocketAddr, hash: &[u8; 32]) -> Result<(), StatusCode> {
+    if auth
+        .uploads
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .allow(Instant::now(), peer.ip(), &hex::encode(hash))

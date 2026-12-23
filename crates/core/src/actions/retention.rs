@@ -17,11 +17,12 @@ pub enum DataType {
     ConsentRecords,
     ErasureRecords,
     ProcessingRegister,
+    IntakeDeliveries,
 }
 
 impl DataType {
     /// Every data type, in the order the screens list them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::StaffAccounts,
         Self::Sessions,
         Self::PasswordResetCodes,
@@ -30,6 +31,7 @@ impl DataType {
         Self::ConsentRecords,
         Self::ErasureRecords,
         Self::ProcessingRegister,
+        Self::IntakeDeliveries,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -42,6 +44,7 @@ impl DataType {
             Self::ConsentRecords => "consent_records",
             Self::ErasureRecords => "erasure_records",
             Self::ProcessingRegister => "processing_register",
+            Self::IntakeDeliveries => "intake_deliveries",
         }
     }
 

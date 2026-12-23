@@ -105,7 +105,7 @@ async fn an_inbound_whatsapp_message_is_linked_to_the_lead_with_that_number(pool
         lead_source,
         ad,
         &hex::encode(mac.finalize().into_bytes()),
-        async |_id: &str| {
+        async |_id: String| {
             Some(serde_json::json!({"field_data": [
                 {"name": "full_name", "values": ["Ann Example"]},
                 {"name": "phone_number", "values": ["+44 7700 900123"]}]}))

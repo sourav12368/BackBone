@@ -115,3 +115,40 @@ async fn a_signed_post_files_a_lead_and_everything_else_is_refused(pool: PgPool)
         StatusCode::PAYLOAD_TOO_LARGE
     );
 }
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn a_flood_is_stopped_before_the_database_and_other_sources_are_not_blocked(pool: PgPool) {
+    let (id, _secret) = seed(&pool).await;
+    // Three requests a minute for one source, whatever they are.
+    let app = routes_limited(
+        pool.clone(),
+        intake::FieldKey::from_hex(KEY_HEX).unwrap(),
+        3,
+        100,
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            post_form(app.clone(), id, b"{}".to_vec(), None).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // With the pool closed, the next one can only be answered by the limiter.
+    pool.close().await;
+    assert_eq!(
+        post_form(app.clone(), id, b"{}".to_vec(), None).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Another source has its own count, so the limiter lets it through.
+    assert_eq!(
+        post_form(app, Uuid::from_u128(9), b"{}".to_vec(), None).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
+fn the_whole_endpoint_has_a_limit_too() {
+    let limiter = Limiter::new(10, 2);
+    assert!(limiter.allow(Uuid::from_u128(1)));
+    assert!(limiter.allow(Uuid::from_u128(2)));
+    assert!(!limiter.allow(Uuid::from_u128(3)));
+}

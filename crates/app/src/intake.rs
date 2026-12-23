@@ -10,19 +10,83 @@ use axum::{
 };
 use backbone_core::actions::{ActionError, intake::FieldKey};
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Largest request body accepted. A form submission is a few hundred bytes.
 const BODY_MAX: usize = 64 * 1024;
 
+/// Requests allowed in one minute for any one source, and for the whole endpoint. These are
+/// counted before anything is read from the database, so a flood of unsigned requests costs
+/// the database nothing past the limit.
+pub(crate) const PER_SOURCE_PER_MINUTE: u32 = 120;
+pub(crate) const ALL_SOURCES_PER_MINUTE: u32 = 1200;
+const WINDOW: Duration = Duration::from_secs(60);
+/// The table of sources seen is cleared of idle ones when it grows past this.
+const TABLE_MAX: usize = 10_000;
+
+/// Sources seen in the current window, and the endpoint-wide count.
+type Seen = (HashMap<Uuid, (Instant, u32)>, (Instant, u32));
+
+/// A fixed-window counter per key, in memory. A restart forgets it, which only ever lets a
+/// few extra requests through.
+pub(crate) struct Limiter {
+    per_source: u32,
+    all: u32,
+    seen: Mutex<Seen>,
+}
+
+impl Limiter {
+    pub(crate) fn new(per_source: u32, all: u32) -> Self {
+        Self {
+            per_source,
+            all,
+            seen: Mutex::new((HashMap::new(), (Instant::now(), 0))),
+        }
+    }
+
+    pub(crate) fn allow(&self, source: Uuid) -> bool {
+        let now = Instant::now();
+        let Ok(mut guard) = self.seen.lock() else {
+            return false;
+        };
+        let (sources, all) = &mut *guard;
+        if now.duration_since(all.0) >= WINDOW {
+            *all = (now, 0);
+        }
+        if all.1 >= self.all {
+            return false;
+        }
+        if sources.len() >= TABLE_MAX {
+            sources.retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
+        }
+        let entry = sources.entry(source).or_insert((now, 0));
+        if now.duration_since(entry.0) >= WINDOW {
+            *entry = (now, 0);
+        }
+        if entry.1 >= self.per_source {
+            return false;
+        }
+        entry.1 += 1;
+        all.1 += 1;
+        true
+    }
+}
+
 #[derive(Clone)]
 struct State_ {
     pool: PgPool,
     key: Arc<FieldKey>,
+    limiter: Arc<Limiter>,
 }
 
 pub fn routes(pool: PgPool, key: FieldKey) -> Router {
+    routes_limited(pool, key, PER_SOURCE_PER_MINUTE, ALL_SOURCES_PER_MINUTE)
+}
+
+fn routes_limited(pool: PgPool, key: FieldKey, per_source: u32, all: u32) -> Router {
     Router::new()
         .route("/intake/leads/{source}/form", post(form))
         .route(
@@ -33,12 +97,13 @@ pub fn routes(pool: PgPool, key: FieldKey) -> Router {
         .with_state(State_ {
             pool,
             key: Arc::new(key),
+            limiter: Arc::new(Limiter::new(per_source, all)),
         })
 }
 
 /// What the sender is told. Refusals are deliberately plain: a sender learns nothing about
 /// which sources or pipelines exist.
-fn status(error: &ActionError) -> StatusCode {
+pub(crate) fn status(error: &ActionError) -> StatusCode {
     match error {
         ActionError::Denied | ActionError::PluginDisabled => StatusCode::UNAUTHORIZED,
         ActionError::Invalid | ActionError::TooLarge => StatusCode::BAD_REQUEST,
@@ -53,6 +118,9 @@ async fn form(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    if !state.limiter.allow(source) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let signature = headers
         .get("x-signature-256")
         .and_then(|v| v.to_str().ok())

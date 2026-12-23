@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM person WHERE id=$1 AND company_id=$2 AND status='active'\n                 AND anonymized_at IS NULL",
+  "query": "SELECT person_id FROM projects_member WHERE project_id = $1 AND person_id <> $2\n         ORDER BY person_id",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
+        "name": "person_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "person",
-            "name": "id"
+            "table": "projects_member",
+            "name": "person_id"
           }
         }
       }
@@ -25,5 +25,5 @@
       false
     ]
   },
-  "hash": "a2f9491da17201d3d2011129d13b277c14813a51fb4c10a0ca6a4b686aa6633e"
+  "hash": "104e8d14473634c8c894d70be1f4b6d576d055b312d4d583701413f991b01506"
 }
