@@ -535,6 +535,13 @@ async fn people_can_start_a_project_add_a_task_and_work_it_through_the_screens(p
     assert!(page(&owner).await.contains("projects-time-assignee-only"));
     assert!(!page(&owner).await.contains("action: \"time_log\""));
     assert!(page(&mate).await.contains("action: \"time_log\""));
+    // The page names who the task is assigned to, and the time form starts on today.
+    let text = page(&mate).await;
+    assert!(text.contains("projects-col-assignee"), "{text}");
+    assert!(
+        text.contains("worked_on") && text.contains("Date(\"20"),
+        "{text}"
+    );
 
     // Refusals write nothing and say Invalid or NotFound, never half-apply.
     let before: (i64, i64, i64, i64) = sqlx::query_as(

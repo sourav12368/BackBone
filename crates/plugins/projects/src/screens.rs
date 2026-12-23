@@ -422,8 +422,13 @@ async fn task_page(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
     let mut blocks = vec![
         Block::Section(Cell::Text(detail.title.clone())),
         Block::Table {
-            head: vec!["projects-col-due", "projects-col-status"],
+            head: vec![
+                "projects-col-assignee",
+                "projects-col-due",
+                "projects-col-status",
+            ],
             rows: vec![vec![
+                Cell::Text(detail.assignee_name.clone()),
                 Cell::Text(detail.due_on.clone()),
                 Cell::Label(status_label(&detail.status)),
             ]],
@@ -548,7 +553,7 @@ async fn task_page(ctx: &Ctx<'_>, id: &str) -> Result<Screen, ActionError> {
                     "worked_on",
                     "projects-time-new-on",
                     None,
-                    FieldKind::Date(String::new()),
+                    FieldKind::Date(detail.today.clone()),
                 ),
                 field(
                     "minutes",
@@ -812,7 +817,8 @@ async fn store_upload(
             .map_err(|_| ActionError::Storage)?;
         match scan_and_promote(&upload.staging_key, &key).await {
             Promotion::Moved => run::<Publish>(ctx, pick.clone()).await,
-            Promotion::Infected => Err(ActionError::Denied),
+            // `Held` tells the web layer to say the file did not pass the safety check.
+            Promotion::Infected => Err(ActionError::Held),
             Promotion::Failed => Err(ActionError::Storage),
         }
     }

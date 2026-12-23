@@ -125,6 +125,9 @@ pub struct TaskDetail {
     pub status: String,
     pub project: Uuid,
     pub assignee: Uuid,
+    pub assignee_name: String,
+    /// Today's date in the company's timezone, `YYYY-MM-DD`.
+    pub today: String,
     /// Readable attachments only: reserved, quarantined, failed and unlinked ones are not shown.
     pub files: Vec<TaskFile>,
     pub checklist: Vec<ChecklistRow>,
@@ -141,8 +144,14 @@ pub async fn task_detail(ctx: &Ctx<'_>, task: Uuid) -> Result<TaskDetail, Action
     let access = authorize_read(ctx, "projects", "projects.view", &mut tx).await?;
     crate::attachments::check_task(&access, task, &mut tx).await?;
     let row = sqlx::query!(
-        r#"SELECT title, due_on::text AS "due_on!", status, project_id, assignee_id
-           FROM projects_task WHERE id=$1"#,
+        r#"SELECT t.title, t.due_on::text AS "due_on!", t.status, t.project_id, t.assignee_id,
+                  a.name AS assignee_name,
+                  (now() AT TIME ZONE c.timezone)::date::text AS "today!"
+           FROM projects_task t
+           JOIN projects_project p ON p.id = t.project_id
+           JOIN company c ON c.id = p.company_id
+           JOIN person a ON a.id = t.assignee_id
+           WHERE t.id=$1"#,
         task
     )
     .fetch_one(&mut *tx)
@@ -215,6 +224,8 @@ pub async fn task_detail(ctx: &Ctx<'_>, task: Uuid) -> Result<TaskDetail, Action
         status: row.status,
         project: row.project_id,
         assignee: row.assignee_id,
+        assignee_name: row.assignee_name,
+        today: row.today,
         files,
         checklist,
         comments,
