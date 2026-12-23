@@ -609,7 +609,7 @@ async fn setup(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
         "intake_purge",
         "setup",
         "leads-purge-submit",
-        Vec::new(),
+        vec![text("older_than_days", "leads-purge-days", "90")],
     ));
     for f in forms {
         blocks.push(Block::Section(Cell::Text(format!(
@@ -1110,7 +1110,11 @@ pub fn act<'a>(
                 Ok(id.to_string())
             }
             "intake_purge" => {
-                intake::purge_deliveries(ctx).await?;
+                let days: i32 = f
+                    .one("older_than_days")?
+                    .parse()
+                    .map_err(|_| ActionError::Invalid)?;
+                intake::purge_deliveries(ctx, days).await?;
                 Ok(String::new())
             }
             "intake_revoke" => {
