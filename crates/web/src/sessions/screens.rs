@@ -1940,14 +1940,14 @@ fn document(
                                         <dt class="font-semibold">{t("gdpr-retention-days-label")}</dt>
                                         <dd>{days_text}</dd>
                                     </div>
-                                    {suggested.map(|text| view! {
-                                        <p class="text-sm text-base-content/70">{text}</p>
-                                    })}
                                     <div class="flex flex-wrap gap-x-2">
                                         <dt class="font-semibold">{t("gdpr-retention-updated-label")}</dt>
                                         <dd>{updated_text}</dd>
                                     </div>
                                 </dl>
+                                {suggested.map(|text| view! {
+                                    <p class="text-sm text-base-content/70">{text}</p>
+                                })}
                                 <form method="post" action="/admin/gdpr/retention" class="grid gap-3">
                                     <input type="hidden" name="data_type" value=rule.data_type.as_str()/>
                                     <label>{t("retention-enter-days")}<input class="input w-full" type="number" name="retention_days" min="1" max="36500" required/></label>

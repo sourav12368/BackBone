@@ -34,7 +34,7 @@ async function check() {
   const browser = await chromium.launch({channel: 'chrome', headless: true});
   try {
     const origin = 'http://localhost:8080';
-    const context = await browser.newContext();
+    const context = await browser.newContext({reducedMotion: 'reduce'});
     const page = await context.newPage();
     for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity', '/admin/gdpr', '/admin/gdpr/retention']) {
       if (route.includes('settings')) {
@@ -237,7 +237,7 @@ async function check() {
       await checkAxeAndOverflow(page, '/menu', width);
       assert.equal(await page.locator('h1').count(), 1);
       assert((await page.locator('nav:visible a[href="/app/my_work"]').count()) >= 1);
-      if (width < 1024) {
+      if (width < 768) {
         assert.equal(await page.locator('nav[aria-label="Quick links"]:visible').count(), 1);
         assert.equal(await page.locator('nav[aria-label="Main menu"]:visible').count(), 0);
       } else {
