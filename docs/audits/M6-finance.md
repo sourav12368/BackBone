@@ -24,6 +24,8 @@ Customer erasure on request keeps issued invoices and credit records (tax law) a
 | Medium | Open | No owner-set retention period for kept invoices (issue 373). The code keeps them forever; the owner should state the period (tax rules usually give a minimum, not a maximum). |
 | Low | Open | The recurring run emits one `invoice.generated` event for the first invoice it makes in a batch, so an automation rule on that event fires once per run, not once per invoice. Decide whether that is wanted. |
 
+Minor finding from the browser pass: the "email sent" page says the email is on its way even when mail is disabled and the message stays queued (Low, open, being fixed).
+
 ## Verification and limits
 
-No open critical or high findings. Gate on 8632509 passed with 876 tests, 0 failures and role-grants (finance section). No real email relay or PDF viewer check beyond the tests.
+No open critical or high findings. Gate on 8632509 passed with 876 tests, 0 failures and role-grants (finance section). Browser pass: the M3 thread ran a real-browser pass on this head on 2026-12-23 (restricted app role, row-level security on, 390 px width, axe on 42 page views: 0 serious or critical, no permission errors in the app log, a real-Chromium form post to five plugin actions accepted). I did not rerun it; I rely on that thread's report. Email delivery could not be tested because it needs a real TLS mail relay. No real email relay or PDF viewer check beyond the tests.

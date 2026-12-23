@@ -25,4 +25,4 @@ Lead erasure and export exist (`crates/plugins/leads/src/erase.rs`). Marketing p
 
 ## Verification and limits
 
-No open critical or high findings. Gate on 8632509 passed: layout, fmt, locked build, Clippy with warnings denied, 876 tests with 0 failures, brand check and role-grants (leads and marketing consent sections). No browser pass for this audit.
+No open critical or high findings. Gate on 8632509 passed: layout, fmt, locked build, Clippy with warnings denied, 876 tests with 0 failures, brand check and role-grants (leads and marketing consent sections). Browser pass: the M3 thread ran a real-browser pass on this head on 2026-12-23 (restricted app role, row-level security on, 390 px width, axe on 42 page views: 0 serious or critical, no permission errors in the app log, a real-Chromium form post to five plugin actions accepted). I did not rerun it; I rely on that thread's report. Email delivery could not be tested because it needs a real TLS mail relay.

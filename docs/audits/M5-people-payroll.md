@@ -22,6 +22,8 @@ Reviewed 8632509 (`milestone/M8`, which contains M5) on 2026-12-23 against the M
 | Low | Open | No written retention period for payroll and leave records. The owner should set one (a stop-list adjacent decision) before real data goes in. |
 | Low | Open | Bank and ID fields are readable by the app at runtime by design; compromise of the app process plus `FIELD_KEY` exposes them. Keep `FIELD_KEY` out of backups of the database. |
 
+Minor finding from the browser pass: a leave request in a year with no balance shows a misleading clash message (Low, open, reported to the M3 thread, which is fixing it).
+
 ## Verification and limits
 
-No open critical or high findings. Gate on 8632509 passed with 876 tests, 0 failures, and role-grants (people and payroll sections, including the row-security checks). No browser pass for this audit. No statutory payroll was reviewed because none is built.
+No open critical or high findings. Gate on 8632509 passed with 876 tests, 0 failures, and role-grants (people and payroll sections, including the row-security checks). Browser pass: the M3 thread ran a real-browser pass on this head on 2026-12-23 (restricted app role, row-level security on, 390 px width, axe on 42 page views: 0 serious or critical, no permission errors in the app log, a real-Chromium form post to five plugin actions accepted). I did not rerun it; I rely on that thread's report. Email delivery could not be tested because it needs a real TLS mail relay. No statutory payroll was reviewed because none is built.

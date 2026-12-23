@@ -20,8 +20,9 @@ Reviewed 8632509 (`milestone/M8`, which contains M7) on 2026-12-23 against the M
 | --- | --- | --- |
 | Medium | Open | Live Meta sending and webhook handling were never run against Meta's real API (no credentials exist). Run one end-to-end test with a Meta test number before real use. |
 | Medium | Open | STOP words are English only (`stop`, `unsubscribe`, `opt out`). A contact writing in another language is not suppressed by a plain reply. The owner must supply the list for the languages in use. |
+| Low | Open, being fixed | In the browser pass, after a number is opted out the conversation still shows the reply, template and opt-out forms, and a reply is refused with the generic "You don't have access" page. Sending is correctly blocked; hide the forms and say why. |
 | Low | Open | The reports digest sender is not yet on the shared outgoing queue (decision 0045); it keeps its own sender. Move it later with its own template. |
 
 ## Verification and limits
 
-No open critical or high findings. Gate on 8632509 passed: 876 tests, 0 failures, role-grants and brand check. No browser pass, and no check against the real Meta API.
+No open critical or high findings. Gate on 8632509 passed: 876 tests, 0 failures, role-grants and brand check. Browser pass: the M3 thread ran a real-browser pass on this head on 2026-12-23 (restricted app role, row-level security on, 390 px width, axe on 42 page views: 0 serious or critical, no permission errors in the app log, a real-Chromium form post to five plugin actions accepted). I did not rerun it; I rely on that thread's report. Email delivery could not be tested because it needs a real TLS mail relay. No check against the real Meta API.

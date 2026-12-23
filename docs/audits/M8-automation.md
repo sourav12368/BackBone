@@ -22,4 +22,4 @@ Reviewed 8632509 (`milestone/M8`) on 2026-12-23 against the M8 definition in [BU
 
 ## Verification and limits
 
-No open critical or high findings. Gate on 8632509 passed: 876 tests, 0 failures, role-grants (automation section) and brand check. No browser pass for this audit.
+No open critical or high findings. Gate on 8632509 passed: 876 tests, 0 failures, role-grants (automation section) and brand check. Browser pass: the M3 thread ran a real-browser pass on this head on 2026-12-23 (restricted app role, row-level security on, 390 px width, axe on 42 page views: 0 serious or critical, no permission errors in the app log, a real-Chromium form post to five plugin actions accepted). I did not rerun it; I rely on that thread's report. Email delivery could not be tested because it needs a real TLS mail relay.
