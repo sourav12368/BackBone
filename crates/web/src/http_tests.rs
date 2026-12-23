@@ -5390,6 +5390,12 @@ async fn employee_invitation_accept_login_menu_and_resend_under_app_role(pool: P
     let secret = between(start_html, "select-all\">", "</code>");
 
     // Wrong TOTP refuses generically without echoing secret or challenge.
+    settle_step().await;
+    let wrong = if testing::totp_code(&secret) == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
     let (bad_complete_status, _, bad_complete_bytes) = send_bytes(
         &router,
         post(
@@ -5397,7 +5403,7 @@ async fn employee_invitation_accept_login_menu_and_resend_under_app_role(pool: P
             None,
             vec![ORIGIN],
             &format!(
-                "email=hire%40example.invalid&challenge={challenge}&totp=000000&password=employee-password-15"
+                "email=hire%40example.invalid&challenge={challenge}&totp={wrong}&password=employee-password-15"
             ),
         ),
     )
@@ -5448,13 +5454,20 @@ async fn employee_invitation_accept_login_menu_and_resend_under_app_role(pool: P
     assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
 
     // Next TOTP step signs the employee in and routes HTML login to /menu (no admin.settings needed).
-    sqlx::query("UPDATE totp SET last_totp_step = last_totp_step - 1 WHERE person_id = $1")
-        .bind(employee_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Let the authenticator advance naturally. Do not modify replay state.
+    let fresh = tokio::time::timeout(std::time::Duration::from_secs(65), async {
+        loop {
+            let next = testing::totp_code(&secret);
+            if next != otp {
+                break next;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("authenticator must advance");
     let emp_login_body =
-        format!("email=hire%40example.invalid&password=employee-password-15&code={otp}");
+        format!("email=hire%40example.invalid&password=employee-password-15&code={fresh}");
     let emp_login = post("/sign-in", None, vec![ORIGIN], &emp_login_body).wants_html();
     let (emp_status, emp_headers) = send(&router, emp_login).await;
     assert_eq!(emp_status, StatusCode::SEE_OTHER);
