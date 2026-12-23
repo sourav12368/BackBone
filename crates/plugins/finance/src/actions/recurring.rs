@@ -278,7 +278,106 @@ impl Action for Run {
             if !access.covers(template.owner, tx).await? {
                 continue;
             }
-            generate(access, tx, company, &run_date, template, &mut created).await?;
+            generate(access.actor, tx, company, &run_date, template, &mut created).await?;
+        }
+        let count = u32::try_from(created.len()).map_err(|_| ActionError::TooLarge)?;
+        let events = created
+            .first()
+            .map(|&subject| {
+                vec![Event {
+                    kind: "invoice.generated",
+                    subject,
+                }]
+            })
+            .unwrap_or_default();
+        Ok((count, events))
+    }
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RunDueInput {}
+
+impl Validate for RunDueInput {
+    fn validate(&self) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
+/// Create the draft invoices that are due, for every company, with no person involved
+/// (decision 0046). Each template is read with its company and its own "today" in that
+/// company's timezone, and its invoices are recorded against the template's owner, so
+/// what it makes is exactly what [`Run`] makes for that owner. `CAPABILITY` is a label only.
+/// Returns how many invoices were made.
+pub struct RunDue;
+
+impl Action for RunDue {
+    const NAME: &'static str = "finance.recurring_run_due";
+    const CAPABILITY: &'static str = "finance.edit";
+    const AUTHORITY: AuthorityKind = AuthorityKind::System;
+    const CHANGES_ACCESS: bool = false;
+    type Input = RunDueInput;
+    type Output = u32;
+
+    async fn authorize(_: &Access, _: &RunDueInput, _: &mut Tx<'_>) -> Result<Scope, ActionError> {
+        Ok(Scope::Own)
+    }
+
+    async fn execute(
+        _: &Access,
+        _: RunDueInput,
+        tx: &mut Tx<'_>,
+    ) -> Result<(u32, Vec<Event>), ActionError> {
+        // Rows another run holds are being handled by that run: skip them, never wait.
+        let rows: Vec<(Uuid, String, TemplateRow)> = sqlx::query(
+            "SELECT t.company_id, to_char((now() AT TIME ZONE c.timezone)::date, 'YYYY-MM-DD'),
+                    t.id, t.owner_id, t.customer_id, t.currency, t.frequency,
+                    to_char(t.next_run_on,'YYYY-MM-DD'), t.anchor_day,
+                    to_char(t.ends_on,'YYYY-MM-DD'), t.due_in_days, t.note
+             FROM finance_recurring t JOIN company c ON c.id = t.company_id
+             WHERE t.active AND t.next_run_on <= (now() AT TIME ZONE c.timezone)::date
+             ORDER BY t.company_id, t.next_run_on, t.id
+             FOR UPDATE OF t SKIP LOCKED",
+        )
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .map(|r| {
+            use sqlx::Row;
+            Ok((
+                r.try_get::<Uuid, _>(0)?,
+                r.try_get::<String, _>(1)?,
+                (
+                    r.try_get(2)?,
+                    r.try_get(3)?,
+                    r.try_get(4)?,
+                    r.try_get(5)?,
+                    r.try_get(6)?,
+                    r.try_get(7)?,
+                    r.try_get(8)?,
+                    r.try_get(9)?,
+                    r.try_get(10)?,
+                    r.try_get(11)?,
+                ),
+            ))
+        })
+        .collect::<Result<_, sqlx::Error>>()?;
+        let mut created: Vec<Uuid> = Vec::new();
+        for (company, today, row) in rows {
+            let template = Template {
+                id: row.0,
+                owner: row.1,
+                customer: row.2,
+                currency: row.3,
+                frequency: row.4,
+                next_run_on: row.5,
+                anchor_day: row.6,
+                ends_on: row.7,
+                due_in_days: row.8,
+                note: row.9,
+            };
+            let owner = template.owner;
+            generate(owner, tx, company, &today, template, &mut created).await?;
         }
         let count = u32::try_from(created.len()).map_err(|_| ActionError::TooLarge)?;
         let events = created
@@ -296,7 +395,7 @@ impl Action for Run {
 
 /// Generate every due period of one locked template, then move it forward.
 async fn generate(
-    access: &Access,
+    actor: Uuid,
     tx: &mut Tx<'_>,
     company: Uuid,
     run_date: &str,
@@ -350,7 +449,7 @@ async fn generate(
              ON CONFLICT (recurring_id, period_on) WHERE recurring_id IS NOT NULL DO NOTHING",
         )
         .bind(id)
-        .bind(access.actor)
+        .bind(actor)
         .bind(company)
         .bind(template.owner)
         .bind(template.customer)
@@ -375,7 +474,7 @@ async fn generate(
                      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
                 )
                 .bind(Uuid::now_v7())
-                .bind(access.actor)
+                .bind(actor)
                 .bind(id)
                 .bind(i32::try_from(position).map_err(|_| ActionError::Invalid)?)
                 .bind(line.description.trim())

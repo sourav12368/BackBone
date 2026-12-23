@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE reports_digest SET status='sent', sent_at=now(), updated_at=now() WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5ce582a9857b39f0d28e1722c9a9c4960dbb0ee8fcc839c3f9d61d0fb829e1c4"
+}
