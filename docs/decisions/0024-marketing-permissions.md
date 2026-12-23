@@ -1,8 +1,9 @@
 # 0024: Marketing permission for leads and WhatsApp contacts is separate from staff consent
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-14
 - Decided by: Owner direction (review notes)
+- Accepted by the owner on 2026-12-23 ("yes" to the coordinator's question about accepting the older proposed decisions)
 
 ## Context
 
