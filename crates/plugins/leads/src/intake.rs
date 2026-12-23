@@ -302,38 +302,72 @@ fn leadgen_ids(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Verify a Meta webhook delivery and file each lead it names. The webhook carries only the
-/// lead's id; `fetch` asks Meta for the lead itself, so nothing a sender writes in the
-/// webhook body is filed. A lead that cannot be fetched is an error so Meta retries.
+/// A Meta delivery that passed its signature check: the ids of the leads it names.
+pub struct MetaDelivery {
+    verified: intake::Verified,
+    pub lead_ids: Vec<String>,
+}
+
+/// Verify a Meta webhook delivery and read which leads it names. The delivery carries only
+/// lead ids; each lead itself must be read from Meta and filed with [`file_meta_lead`], so
+/// nothing a sender writes in the body is filed.
+pub async fn read_meta_delivery(
+    pool: &PgPool,
+    key: &FieldKey,
+    source: Uuid,
+    body: &[u8],
+    signature: &str,
+) -> Result<MetaDelivery, ActionError> {
+    let verified = intake::verify(pool, key, source, body, signature).await?;
+    if verified.kind() != "meta_lead_ads" {
+        return Err(ActionError::Denied);
+    }
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| ActionError::Invalid)?;
+    Ok(MetaDelivery {
+        verified,
+        lead_ids: leadgen_ids(&parsed),
+    })
+}
+
+/// File one lead of a delivery, given what Meta returned for its id, and count the result.
+pub async fn file_meta_lead(
+    pool: &PgPool,
+    delivery: &MetaDelivery,
+    id: String,
+    raw: &Value,
+    report: &mut IntakeReport,
+) -> Result<(), ActionError> {
+    let lead = FetchedLead::from_graph(raw);
+    let input = IntakeInput {
+        delivery_id: id,
+        name: lead.name.unwrap_or_default(),
+        email: lead.email,
+        phone: lead.phone,
+    };
+    match intake::run_signed::<Intake>(pool, &delivery.verified, input).await {
+        Ok(Some(_)) => report.filed += 1,
+        Ok(None) => report.repeated += 1,
+        Err(ActionError::Invalid) => report.rejected += 1,
+        Err(other) => return Err(other),
+    }
+    Ok(())
+}
+
+/// Verify a Meta webhook delivery and file each lead it names. `fetch` asks Meta for a lead
+/// by its id. A lead that cannot be fetched is an error so Meta retries.
 pub async fn file_meta(
     pool: &PgPool,
     key: &FieldKey,
     source: Uuid,
     body: &[u8],
     signature: &str,
-    fetch: impl AsyncFn(&str) -> Option<Value>,
+    fetch: impl AsyncFn(String) -> Option<Value>,
 ) -> Result<IntakeReport, ActionError> {
-    let verified = intake::verify(pool, key, source, body, signature).await?;
-    if verified.kind() != "meta_lead_ads" {
-        return Err(ActionError::Denied);
-    }
-    let parsed: Value = serde_json::from_slice(body).map_err(|_| ActionError::Invalid)?;
+    let delivery = read_meta_delivery(pool, key, source, body, signature).await?;
     let mut report = IntakeReport::default();
-    for id in leadgen_ids(&parsed) {
-        let raw = fetch(&id).await.ok_or(ActionError::Storage)?;
-        let lead = FetchedLead::from_graph(&raw);
-        let input = IntakeInput {
-            delivery_id: id,
-            name: lead.name.unwrap_or_default(),
-            email: lead.email,
-            phone: lead.phone,
-        };
-        match intake::run_signed::<Intake>(pool, &verified, input).await {
-            Ok(Some(_)) => report.filed += 1,
-            Ok(None) => report.repeated += 1,
-            Err(ActionError::Invalid) => report.rejected += 1,
-            Err(other) => return Err(other),
-        }
+    for id in delivery.lead_ids.clone() {
+        let raw = fetch(id.clone()).await.ok_or(ActionError::Storage)?;
+        file_meta_lead(pool, &delivery, id, &raw, &mut report).await?;
     }
     Ok(report)
 }

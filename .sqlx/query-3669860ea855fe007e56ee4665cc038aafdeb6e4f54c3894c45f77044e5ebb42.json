@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM intake_delivery d USING intake_source s\n             WHERE d.source_id=s.id AND s.company_id=$1\n               AND d.created_at < now() - make_interval(days => $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3669860ea855fe007e56ee4665cc038aafdeb6e4f54c3894c45f77044e5ebb42"
+}

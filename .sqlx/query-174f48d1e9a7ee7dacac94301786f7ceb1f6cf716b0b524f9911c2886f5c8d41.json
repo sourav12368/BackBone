@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM payroll_salary s JOIN person p ON p.id=s.person_id\n               WHERE s.person_id=$1 AND s.company_id=$2 AND p.status='active' AND p.anonymized_at IS NULL) AS \"e!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "e!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "174f48d1e9a7ee7dacac94301786f7ceb1f6cf716b0b524f9911c2886f5c8d41"
+}

@@ -15,5 +15,5 @@ section = "plugin-finance"
 icon = "finance"
 
 [events]
-publishes = ["invoice.issued","payment.received","invoice.overdue"]
+publishes = ["invoice.issued","payment.received","invoice.overdue","customer.saved","estimate.saved","estimate.converted","invoice.saved","invoice.credited","invoice.sent","invoice.reminder_queued","recurring.saved","invoice.generated"]
 listens = []

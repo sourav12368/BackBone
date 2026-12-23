@@ -73,6 +73,7 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 | `core::scheduler::delegate` / `revoke` | session, called inside an authorised plugin action | Records or withdraws one explicit go-ahead (`scheduler_delegation`) that lets a subject such as a duty act as the delegating person for one revision, project and assignee. A new go-ahead revokes the old one; the assignee must be an active person in the same company | with the calling action |
 | `run_scheduled` (`AuthorityKind::Scheduled`) | scheduler worker with a live delegation | Runs only `my_work.duty_occurrence` and `projects.task_create_scheduled` as the delegator, using their grants and scope at that moment. Refuses a revoked, changed or stale delegation, an inactive delegator, a revoked grant, another company or a switched-off plugin, writing nothing. No session or HTTP path reaches it | one audit entry naming the delegator |
 | `core.intake_connect` | `admin.settings` (company-wide) | Connect a web form or Meta lead-ads source for a plugin. Generates a secret, shown once and stored only sealed with `FIELD_KEY`. Names are unique per company | `intake_source.connected` |
+| `core.intake_delivery_purge` | `admin.settings` (company-wide) | Remove intake delivery records older than the `intake_deliveries` retention period; refuses while that rule is not in force | `intake_delivery.purged` |
 | `core.intake_revoke` | `admin.settings` (company-wide) | Revoke a source. Requests signed with its secret are refused from then on | `intake_source.revoked` |
 | `run_signed` (`AuthorityKind::SignedSource`) | a request whose HMAC signature matches a live source | Runs only the actions in `SIGNED_ACTIONS` (`leads.intake`, and `whatsapp.webhook_receive` once WhatsApp lands), as the person who connected the source, with their grants and scope at that moment. Refuses a bad signature, a revoked source, an inactive person, a lost grant or a switched-off plugin, writing nothing. Every refusal looks the same to the sender | one audit entry naming the connecting person |
 | `core::files::reserve` | session, called inside an authorised plugin action | Holds quota for one file of 1 byte to 10 MiB under a lock on the caller's company row, so concurrent reservations cannot both pass; refuses with `Conflict` over the company's `file_quota_bytes` (default 1 GiB) | with the calling action |
@@ -135,21 +136,58 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 
 ## people
 
+All actions bind the caller's company, return `NotFound` for another company's records, and leave the database unchanged when refused. Identity numbers, document names and approval tokens never reach events or audit entries.
+
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `people.check_in` / `people.check_out` | self | Web attendance | `attendance.marked` |
-| `people.leave_request` | self | Request leave | `leave.requested` |
-| `people.leave_decide` | `people.approve` (Team/All), or signed one-time link | Approve or reject | `leave.decided` |
+| `people.employee_save` | `people.edit` (Own/Team/All) | Create or update a person's staff profile: job title, manager, country, start date. The person must be inside the caller's scope | `employee.joined`, `employee.updated` |
+| `people.employee_end` | `people.edit` | Record the last day of employment once; the profile stays for history | `employee.left` |
+| `people.identity_set` | `people.identity` | Seal a person's ID number and national insurance number with field encryption (`backbone_core::fields`, bound to table, column and row). Absent fields stay as they are | `identity.changed` |
+| `people.identity_reveal` | `people.identity` | Return one identity number in the clear to a holder in scope; audited because it is an action. Screens and reads only show a masked value | `identity.revealed` |
+| `people.document_reserve` | `people.edit` | Hold quota for a staff document (core `file_object`, quarantine from #355) and link it to a staff profile in scope. The file is unreadable until core marks it ready | `document.reserved` |
+| `people.document_download` | `people.view` | Authorise one download of a ready document for a person in scope (own staff may read their own); returns the file id, never a path | `document.downloaded` |
+| `people.document_unlink` | `people.edit` | Take a document off a profile; the row and file are kept (retention decides removal) | `document.unlinked` |
+| `people.document_stage` | `people.edit` | Quarantine the staged bytes of a reserved document under a fresh object key (same steps as `projects.attachment_stage`); nothing is readable yet | `document.staged` |
+| `people.document_publish` | `people.edit` | The scan was clean and the bytes are in place: the document becomes readable. Repeating it does nothing | `document.published` |
+| `people.document_abandon` | `people.edit` | The upload failed or did not scan clean: release the quota and take the document off the profile. A readable document is never abandoned | `document.abandoned` |
+| `people.check_in` | `people.attend` (Own) | Web check-in for the caller; refused with a conflict while a check-in is still open, even for two simultaneous requests | `attendance.marked` |
+| `people.check_out` | `people.attend` (Own) | Close the caller's open check-in; conflict when nothing is open | `attendance.marked` |
+| `people.leave_type_save` | `people.configure` (All) | Create or edit a leave type: name (unique ignoring case), paid or unpaid, default yearly days | `leave_type.saved` |
+| `people.holiday_add` / `people.holiday_remove` | `people.configure` (All) | Add or remove a public holiday for a country (two capital letters) and date; one per country and date | `holiday.added`, `holiday.removed` |
+| `people.leave_balance_set` | `people.edit` | Set a person's yearly allowance for one leave type; never below the days already pending or approved | `leave_balance.set` |
+| `people.leave_request` | `people.leave` (Own) | Request leave for the caller. Whole working days (Monday to Friday minus the person's country holidays) must fit the remaining allowance and not overlap another pending or approved request | `leave.requested` |
+| `people.leave_decide` | `people.approve` (Team/All) | Approve or decline a pending request of someone in scope. Never one's own; a decision is final; approval re-checks the allowance | `leave.decided` |
+| `people.approval_link_issue` | `people.approve` | Create a single-use link bound to one named approver and one pending request, valid 1 to 168 hours; stores only the SHA-256 of the token and returns the token once | `approval_link.issued` |
+| `people.approval_link_use` | `people.approve` (Team/All) | The named approver, signed in, decides the request with the link. The token is spent by one atomic `UPDATE ... WHERE used_at IS NULL AND expires_at > now() RETURNING`; unknown, used, expired and someone else's links are all `NotFound`; the approver's current authority over the requester is checked, and a refusal leaves the link unspent | `leave.decided` |
+| `people.employee_list`, `people.employee_get` (reads) | `people.view` | Staff in scope; identity numbers masked and shown only to holders of `people.identity` in scope | (none) |
+| `people.recent_attendance` (read) | `people.attend` (own) or `people.view` | One page of 20 attendance rows, newest first. Another person's rows need `people.view` over them; another company's person and one outside scope are `NotFound` | (none) |
+| `people.is_checked_in` (read) | `people.attend` | Whether the caller has an open check-in, so the page offers the right button | (none) |
+| `people.balances` (read) | `people.leave` (own) or `people.view` | A person's allowance, taken and waiting days per leave type for a year (the company's current year by default) | (none) |
+| `people.leave_types`, `people.holidays`, `people.holiday` (reads) | `people.leave` or `people.configure`; holidays `people.configure` | Leave types by name; public holidays latest first, 20 a page | (none) |
+| `people.my_requests` (read) | `people.leave` | One page of the caller's own leave requests, latest first | (none) |
+| `people.pending_decisions` (read) | `people.approve` (Team/All) | One page of pending requests the caller may decide; never their own | (none) |
+| `people.list_documents`, `people.people_without_profile` (reads) | `people.view`, `people.edit` | Ready documents on a profile in scope; people the caller may create a profile for | (none) |
 
 ## payroll
 
+Every payroll action acts for the whole company, so each needs its capability at scope `All`; a narrower grant is refused. Salary and bank details are sealed with `backbone_core::fields` and never appear in events, audit entries or `Debug` output. Money is whole minor units. Nobody who created, changed, calculated or submitted a run may approve it, and a locked run never changes again (the actions refuse, and database triggers refuse writes that bypass them).
+
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `payroll.pay_item_save` | `payroll.setup` | Named formula, e.g. `base * days_present / working_days` | `pay_item.changed` |
-| `payroll.run_draft` | `payroll.run` | Calculates all payslips for a month with workings | `payroll.drafted` |
-| `payroll.run_approve` | `payroll.approve` | Approves draft | `payroll.approved` |
-| `payroll.run_lock` | `payroll.approve` | Locks month; changes need a correction run | `payroll.locked` |
-| `payroll.payslip_view` | self, or `payroll.view` | Payslip with line-by-line workings, PDF | — |
+| `payroll.pay_item_save` | `payroll.setup` | Create or edit a named formula (`earning` or `deduction`). The formula must parse in the pay-item grammar and may read only `salary`, an input or an item before it; the name never changes | `pay_item.saved` |
+| `payroll.salary_set` | `payroll.setup` | Set a person's monthly salary and, optionally, bank account and sort code, all sealed. Absent bank fields stay as they are | `salary.changed` |
+| `payroll.salary_reveal` | `payroll.setup` | Return one sealed pay detail in the clear; audited because it is an action | `salary.revealed` |
+| `payroll.run_create` | `payroll.run` | Start the draft run for a month (`YYYY-MM`); one run per company and month | `payroll.drafted` |
+| `payroll.run_input_set` | `payroll.run` | Supply or replace one whole-number input (hours, minor units) for one paid person on a draft run; marks the calculation out of date | `run_input.set` |
+| `payroll.run_calculate` | `payroll.run` | Evaluate every active pay item for every paid, active person and store sealed workings as a new revision; returns the totals. Refuses (never guesses) on a missing input, a formula error or negative pay | `payroll.calculated` |
+| `payroll.run_submit` | `payroll.run` | Send a calculated, up-to-date draft to review | `payroll.submitted` |
+| `payroll.run_reopen` | `payroll.approve` | Send a run in review back to draft | `payroll.reopened` |
+| `payroll.run_approve` | `payroll.approve` | Approve a run in review. Refused for anyone who prepared it | `payroll.approved` |
+| `payroll.run_lock` | `payroll.approve` | Lock an approved run for good; changes need a correction run | `payroll.locked` |
+| `payroll.export_csv` | `payroll.run` | Write the locked run's figures and bank details as the provider CSV (cells that start like a formula are neutralised); keeps an export record. No statutory filing | `payroll.exported` |
+| `payroll.run_list`, `payroll.pay_item_list`, `payroll.payslip_view`, `payroll.payslip_pdf` (reads) | `payroll.view` | All scope: every run with totals, the pay items, any payslip. Anyone else: only approved or locked runs that include them, without totals, and only their own payslip (team scope adds team mates). Payslip PDF prints every formula, what it read and its result | (none) |
+| `payroll.run_detail`, `payroll.staff_pay`, `payroll.paid_people`, `payroll.this_month`, `payroll.view_scope` (reads for the screens) | `payroll.view` (run detail, scope), `payroll.setup` (staff pay), `payroll.run` (paid people, this month); all scope | One run with its state, preparers, approver, locker, totals, per-person lines and inputs; every active person with which pay details are saved (yes or no, never the values); people who can be given inputs; the current month; the caller's view scope | (none) |
+| Screens `/app/payroll/...` (posted actions `pay_item_save`, `salary_set`, `run_create`, `run_input_set`, `run_calculate`, `run_submit`, `run_reopen`, `run_approve`, `run_lock`; downloads `download/slip_<run>_<person>` and `download/csv_<run>`) | the action's own | Each posted name runs the action of the same name as the signed-in caller; the screen decides nothing. The payslip PDF is `payroll.payslip_pdf` and the provider CSV is `payroll.export_csv` (audited, recorded), served through the file hooks | the action's own |
 
 ## whatsapp
 
@@ -164,9 +202,17 @@ The DPIA register can be downloaded at `GET /gdpr/dpia-register.csv` with the sa
 
 | Action | Capability | Does | Events |
 | --- | --- | --- | --- |
-| `finance.estimate_save` | `finance.edit` | Create or edit estimate | — |
-| `finance.invoice_issue` | `finance.edit` | Numbered invoice, tax lines, PDF | `invoice.issued` |
-| `finance.payment_record` | `finance.edit` | Payment against invoice | `payment.received` |
+| `finance.customer_save` | `finance.edit` | Add or edit a customer (scoped to its owner) | `customer.saved` |
+| `finance.estimate_save` | `finance.edit` | Create or replace a draft estimate; VAT per line | `estimate.saved` |
+| `finance.estimate_convert` | `finance.edit` | Turn an estimate into a draft invoice, once | `estimate.converted` |
+| `finance.invoice_save` | `finance.edit` | Edit a draft invoice; an issued one is refused | `invoice.saved` |
+| `finance.invoice_issue` | `finance.edit` | Give a draft the next company number and make it final | `invoice.issued` |
+| `finance.invoice_credit` | `finance.edit` | Reverse an issued invoice with a numbered credit record, once | `invoice.credited` |
+| `finance.invoice_send` | `finance.edit` | Queue an issued invoice (PDF attached) for email | `invoice.sent` |
+| `finance.payment_record` | `finance.edit` | Payment against an issued invoice; never more than is owing | `payment.received` |
+| `finance.overdue_mark` | `finance.edit` | Announce each newly overdue invoice once | `invoice.overdue` |
+| `finance.recurring_save` | `finance.edit` | Create or replace a recurring template | `recurring.saved` |
+| `finance.recurring_run` | `finance.edit` | Generate the draft invoices that are due, once per period | `invoice.generated` |
 
 ## automation
 

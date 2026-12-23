@@ -1,0 +1,105 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.person_id, p.name AS person_name, t.name AS leave_type,\n                  r.starts_on::text AS \"starts_on!\", r.ends_on::text AS \"ends_on!\", r.days, r.status\n           FROM people_leave_request r\n           JOIN person me ON me.id = $1 AND me.company_id = r.company_id\n           JOIN person p ON p.id = r.person_id\n           JOIN people_leave_type t ON t.id = r.leave_type_id\n           WHERE r.status = 'pending' AND r.person_id <> $1\n             AND ($2 = 'all'\n               OR ($2 = 'team' AND EXISTS (\n                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)\n                    WHERE a.person_id = $1 AND b.person_id = r.person_id)))\n           ORDER BY r.starts_on, r.id LIMIT $3 OFFSET $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_leave_request",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "person_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "people_leave_request",
+            "name": "person_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "person_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "leave_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people_leave_type",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "starts_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "ends_on!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "people_leave_request",
+            "name": "days"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "people_leave_request",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "cc5da5baaba69fb694b663afa199d49d5648b1b637e7780d77abfa6a552aa70e"
+}

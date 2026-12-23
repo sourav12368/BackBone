@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE people_employee SET job_title=$2, manager_id=$3, country=$4,\n                     start_date=$5::text::date, updated_at=now() WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bpchar",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "574d1eda84e6582288ec6051d77fa2a0e34f456779e07c279306e1285f16aba3"
+}

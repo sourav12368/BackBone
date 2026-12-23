@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id_number_enc, national_insurance_enc FROM people_employee WHERE id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id_number_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "people_employee",
+            "name": "id_number_enc"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "national_insurance_enc",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "people_employee",
+            "name": "national_insurance_enc"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "2932ef1e11a38d741a93390f4dd252ce6ac47d2fb51a01dd495e29f9b1c284c3"
+}

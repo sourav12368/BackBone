@@ -8,12 +8,27 @@ optional = []
 id = "people.view"
 
 [[capabilities]]
+id = "people.edit"
+
+[[capabilities]]
+id = "people.identity"
+
+[[capabilities]]
+id = "people.attend"
+
+[[capabilities]]
+id = "people.leave"
+
+[[capabilities]]
 id = "people.approve"
+
+[[capabilities]]
+id = "people.configure"
 
 [menu]
 section = "plugin-people"
 icon = "people"
 
 [events]
-publishes = ["employee.joined","employee.left","attendance.marked","leave.requested","leave.decided"]
+publishes = ["employee.joined","employee.updated","employee.left","identity.changed","identity.revealed","attendance.marked","leave.requested","leave.decided","leave_type.saved","leave_balance.set","holiday.added","holiday.removed","approval_link.issued","document.reserved","document.downloaded","document.staged","document.published","document.abandoned","document.unlinked"]
 listens = []

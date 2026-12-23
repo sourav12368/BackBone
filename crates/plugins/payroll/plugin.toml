@@ -21,5 +21,5 @@ section = "plugin-payroll"
 icon = "payroll"
 
 [events]
-publishes = ["payroll.drafted","payroll.locked"]
+publishes = ["payroll.drafted","payroll.calculated","payroll.submitted","payroll.reopened","payroll.approved","payroll.locked","payroll.exported","pay_item.saved","salary.changed","salary.revealed","run_input.set"]
 listens = []
