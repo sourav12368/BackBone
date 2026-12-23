@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leads_lead SET status='merged', merged_into=$1, next_follow_up_on=NULL,\n             updated_at=now() WHERE id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "22b50028217cbbfaf7b1a3ca004a2deb0a15a6c69250db27eccc235a1fed0410"
+}

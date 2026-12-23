@@ -106,6 +106,7 @@ pub fn start_with_handlers(pool: PgPool, registry: events::HandlerRegistry) -> i
     let mut key = Zeroizing::new([0u8; 32]);
     let encoded = Zeroizing::new(std::env::var("FIELD_KEY").map_err(|_| invalid())?);
     hex::decode_to_slice(encoded.as_bytes(), key.as_mut()).map_err(|_| invalid())?;
+    backbone_core::fields::install(&key).map_err(|_| invalid())?;
     tokio::spawn(async move {
         loop {
             if reset::cleanup(&pool).await.is_err() {

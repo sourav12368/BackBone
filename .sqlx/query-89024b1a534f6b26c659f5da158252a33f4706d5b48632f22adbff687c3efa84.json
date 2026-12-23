@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT allowance_days FROM people_leave_balance\n             WHERE person_id=$1 AND leave_type_id=$2 AND year=$3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allowance_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "people_leave_balance",
+            "name": "allowance_days"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "89024b1a534f6b26c659f5da158252a33f4706d5b48632f22adbff687c3efa84"
+}

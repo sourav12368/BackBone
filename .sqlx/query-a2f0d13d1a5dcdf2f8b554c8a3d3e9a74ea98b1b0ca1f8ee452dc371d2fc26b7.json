@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE payroll_run SET stale = stale OR $3, updated_at=now(),\n         preparers = CASE WHEN $2 = ANY(preparers) THEN preparers ELSE array_append(preparers, $2) END\n         WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a2f0d13d1a5dcdf2f8b554c8a3d3e9a74ea98b1b0ca1f8ee452dc371d2fc26b7"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE family AS (\n               SELECT id FROM leads_lead WHERE id=$1 AND company_id=$2\n               UNION\n               SELECT l.id FROM leads_lead l JOIN family f ON l.merged_into=f.id\n               WHERE l.company_id=$2)\n             UPDATE leads_lead l SET name=$3, email=NULL, phone=NULL,\n                 email_norm=NULL, phone_norm=NULL, erased_at=now(), updated_at=now(),\n                 stage_id=CASE WHEN l.status='open'\n                     THEN COALESCE((SELECT s.id FROM leads_stage s\n                                    WHERE s.pipeline_id=l.pipeline_id AND s.kind='lost'\n                                    ORDER BY s.position LIMIT 1), l.stage_id)\n                     ELSE l.stage_id END,\n                 next_follow_up_on=NULL,\n                 status=CASE WHEN l.status='open' THEN 'lost' ELSE l.status END\n             WHERE l.id IN (SELECT id FROM family) AND l.erased_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "200f77208e6b422d0c28656866d8c48f6437216de82c3426ff12cc17e66d1394"
+}

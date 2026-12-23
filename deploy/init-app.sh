@@ -130,6 +130,17 @@ GRANT SELECT (
 ) ON file_object TO app;
 GRANT INSERT (id, created_by, company_id, size_bytes) ON file_object TO app;
 GRANT UPDATE (detected_type, state, storage_key, ready_at) ON file_object TO app;
+
+-- Signed intake sources (decision 0043). The app never deletes a source; it is revoked, and
+-- its sealed secret is never rewritten. Delivery records are removed only by the retention
+-- clean-up action, once the owner has put a period in force.
+REVOKE ALL ON intake_source, intake_delivery FROM app;
+GRANT SELECT (id, created_by, company_id, plugin, kind, name, secret_sealed, revoked_at, created_at, updated_at) ON intake_source TO app;
+GRANT INSERT (id, created_by, company_id, plugin, kind, name, secret_sealed) ON intake_source TO app;
+GRANT UPDATE (revoked_at, updated_at) ON intake_source TO app;
+GRANT SELECT (source_id, delivery_id, created_at) ON intake_delivery TO app;
+GRANT INSERT (source_id, delivery_id) ON intake_delivery TO app;
+GRANT DELETE ON intake_delivery TO app;
 REVOKE UPDATE (file_quota_bytes) ON company FROM app;
 GRANT SELECT (file_quota_bytes) ON company TO app;
 -- Audit rows carry references only. The app role can insert the reference
@@ -279,6 +290,154 @@ BEGIN
         EXECUTE 'REVOKE ALL ON finance_invoice_overdue FROM app';
         EXECUTE 'GRANT SELECT (invoice_id, noted_at, created_by) ON finance_invoice_overdue TO app';
         EXECUTE 'GRANT INSERT (invoice_id, created_by) ON finance_invoice_overdue TO app';
+    END IF;
+END
+$$;
+
+-- People: each table is granted once it exists. Sealed identity columns can be written
+-- but only the actions read them; attendance, requests, links and documents are never
+-- deleted by the app, and the server sets created_at, so neither is granted.
+DO $$
+BEGIN
+    IF to_regclass('public.people_employee') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_employee FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, job_title, manager_id, country, start_date, end_date, id_number_enc, national_insurance_enc, created_at, updated_at) ON people_employee TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, job_title, manager_id, country, start_date) ON people_employee TO app';
+        EXECUTE 'GRANT UPDATE (job_title, manager_id, country, start_date, end_date, id_number_enc, national_insurance_enc, updated_at) ON people_employee TO app';
+    END IF;
+    IF to_regclass('public.people_attendance') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_attendance FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, work_date, checked_in_at, checked_out_at, created_at) ON people_attendance TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, work_date, checked_in_at) ON people_attendance TO app';
+        EXECUTE 'GRANT UPDATE (checked_out_at) ON people_attendance TO app';
+    END IF;
+    IF to_regclass('public.people_leave_type') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_leave_type FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, paid, default_days, created_at, updated_at) ON people_leave_type TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name, paid, default_days) ON people_leave_type TO app';
+        EXECUTE 'GRANT UPDATE (name, paid, default_days, updated_at) ON people_leave_type TO app';
+    END IF;
+    IF to_regclass('public.people_holiday') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_holiday FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, country, on_date, name, created_at) ON people_holiday TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, country, on_date, name) ON people_holiday TO app';
+        EXECUTE 'GRANT DELETE ON people_holiday TO app';
+    END IF;
+    IF to_regclass('public.people_leave_balance') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_leave_balance FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, leave_type_id, year, allowance_days, created_at, updated_at) ON people_leave_balance TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, leave_type_id, year, allowance_days) ON people_leave_balance TO app';
+        EXECUTE 'GRANT UPDATE (allowance_days, updated_at) ON people_leave_balance TO app';
+    END IF;
+    IF to_regclass('public.people_leave_request') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_leave_request FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days, status, decided_by, decided_at, created_at, updated_at) ON people_leave_request TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, leave_type_id, starts_on, ends_on, days) ON people_leave_request TO app';
+        EXECUTE 'GRANT UPDATE (status, decided_by, decided_at, updated_at) ON people_leave_request TO app';
+    END IF;
+    IF to_regclass('public.people_approval_link') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_approval_link FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, request_id, approver_id, token_hash, expires_at, used_at, used_by, created_at) ON people_approval_link TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, request_id, approver_id, token_hash, expires_at) ON people_approval_link TO app';
+        EXECUTE 'GRANT UPDATE (used_at, used_by) ON people_approval_link TO app';
+    END IF;
+    IF to_regclass('public.people_document') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON people_document FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, file_id, kind, name, created_at, unlinked_at, unlinked_by) ON people_document TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, file_id, kind, name) ON people_document TO app';
+        EXECUTE 'GRANT UPDATE (unlinked_at, unlinked_by) ON people_document TO app';
+    END IF;
+END
+$$;
+
+-- Payroll: each table is granted once it exists. Salary and bank columns are sealed by the
+-- application and written only by actions. Lines and exports are append only, and so are
+-- inputs (changed only through their value) and runs (never deleted); the server sets
+-- created_at, so it is not granted. Triggers refuse any change to a locked run as well.
+DO $$
+BEGIN
+    IF to_regclass('public.payroll_pay_item') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_pay_item FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, label, kind, formula, position, active, created_at, updated_at) ON payroll_pay_item TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name, label, kind, formula, position, active) ON payroll_pay_item TO app';
+        EXECUTE 'GRANT UPDATE (label, kind, formula, active, updated_at) ON payroll_pay_item TO app';
+    END IF;
+    IF to_regclass('public.payroll_salary') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_salary FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, person_id, salary_enc, bank_account_enc, bank_sort_code_enc, created_at, updated_at) ON payroll_salary TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, person_id, salary_enc, bank_account_enc, bank_sort_code_enc) ON payroll_salary TO app';
+        EXECUTE 'GRANT UPDATE (salary_enc, bank_account_enc, bank_sort_code_enc, updated_at) ON payroll_salary TO app';
+    END IF;
+    IF to_regclass('public.payroll_run') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_run FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, period, status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, created_at, updated_at) ON payroll_run TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, period, preparers) ON payroll_run TO app';
+        EXECUTE 'GRANT UPDATE (status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, updated_at) ON payroll_run TO app';
+    END IF;
+    IF to_regclass('public.payroll_run_input') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_run_input FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, name, value, created_at, updated_at) ON payroll_run_input TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, name, value) ON payroll_run_input TO app';
+        EXECUTE 'GRANT UPDATE (value, updated_at) ON payroll_run_input TO app';
+    END IF;
+    IF to_regclass('public.payroll_run_line') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_run_line FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, revision, workings_enc, created_at) ON payroll_run_line TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, revision, workings_enc) ON payroll_run_line TO app';
+    END IF;
+    IF to_regclass('public.payroll_export') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_export FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, format, row_count, created_at) ON payroll_export TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, format, row_count) ON payroll_export TO app';
+    END IF;
+END
+$$;
+
+-- Leads pipelines, stages, sources and leads: granted once the tables exist. The app never deletes a
+-- pipeline, source or lead; stages that are no longer listed are deleted, so DELETE is granted there.
+DO $$
+BEGIN
+    IF to_regclass('public.leads_pipeline') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_pipeline FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, last_assigned_to, created_at, updated_at) ON leads_pipeline TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name) ON leads_pipeline TO app';
+        EXECUTE 'GRANT UPDATE (name, last_assigned_to, updated_at) ON leads_pipeline TO app';
+    END IF;
+    IF to_regclass('public.leads_stage') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_stage FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, pipeline_id, name, position, kind, created_at, updated_at) ON leads_stage TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, pipeline_id, name, position, kind) ON leads_stage TO app';
+        EXECUTE 'GRANT UPDATE (name, position, kind, updated_at) ON leads_stage TO app';
+        EXECUTE 'GRANT DELETE ON leads_stage TO app';
+    END IF;
+    IF to_regclass('public.leads_source') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_source FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, name, created_at, updated_at) ON leads_source TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, name) ON leads_source TO app';
+        EXECUTE 'GRANT UPDATE (name, updated_at) ON leads_source TO app';
+    END IF;
+    IF to_regclass('public.leads_lead') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_lead FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, phone, email_norm, phone_norm, status, next_follow_up_on, merged_into, erased_at, created_at, updated_at) ON leads_lead TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, company_id, pipeline_id, stage_id, source_id, owner_id, name, email, phone, email_norm, phone_norm, next_follow_up_on) ON leads_lead TO app';
+        EXECUTE 'GRANT UPDATE (stage_id, owner_id, name, email, phone, email_norm, phone_norm, status, next_follow_up_on, merged_into, erased_at, updated_at) ON leads_lead TO app';
+    END IF;
+    IF to_regclass('public.leads_duplicate') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_duplicate FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, lead_id, other_id, matched_on, created_at) ON leads_duplicate TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, lead_id, other_id, matched_on) ON leads_duplicate TO app';
+    END IF;
+    IF to_regclass('public.leads_intake_target') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_intake_target FROM app';
+        EXECUTE 'GRANT SELECT (intake_source_id, created_by, pipeline_id, lead_source_id, created_at, updated_at) ON leads_intake_target TO app';
+        EXECUTE 'GRANT INSERT (intake_source_id, created_by, pipeline_id, lead_source_id) ON leads_intake_target TO app';
+        EXECUTE 'GRANT UPDATE (pipeline_id, lead_source_id, updated_at) ON leads_intake_target TO app';
+    END IF;
+    IF to_regclass('public.leads_contact') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON leads_contact FROM app';
+        EXECUTE 'GRANT SELECT (id, created_by, lead_id, kind, note, happened_on, erased_at, created_at) ON leads_contact TO app';
+        EXECUTE 'GRANT INSERT (id, created_by, lead_id, kind, note, happened_on) ON leads_contact TO app';
+        EXECUTE 'GRANT UPDATE (note, erased_at) ON leads_contact TO app';
     END IF;
 END
 $$;

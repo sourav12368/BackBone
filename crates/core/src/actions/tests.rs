@@ -2900,6 +2900,10 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         "retention_rule",
         Disposition::Excluded("company configuration; created_by is provenance"),
     ),
+    (
+        "intake_source",
+        Disposition::Excluded("company configuration; created_by is provenance"),
+    ),
 ];
 
 #[sqlx::test(migrations = "../../migrations/core")]

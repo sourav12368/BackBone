@@ -4105,7 +4105,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         "No impact assessments recorded yet.",
         "8 processing activities recorded.",
         "No breaches recorded yet.",
-        "8 data types configured (0 in force).",
+        "9 data types configured (0 in force).",
         "No non-owner staff accounts are available to erase yet.",
         "You haven’t given consent for anything yet.",
     ] {
@@ -4352,7 +4352,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     assert_eq!(updated_status, StatusCode::OK);
     for needle in [
         "1 breaches recorded.",
-        "8 data types configured (1 in force).",
+        "9 data types configured (1 in force).",
         "4 non-owner staff accounts in the staff directory.",
         "1 currently under legal hold.",
         "1 active consent records (1 total).",
@@ -4650,7 +4650,9 @@ fn board_action<'a>(
         match (name, form) {
             ("move", [(task, id), (to, column)]) if task == "task" && to == "to" => {
                 match (id.as_str(), column.as_str()) {
-                    ("card-1", "doing" | "done") => Ok(column.clone()),
+                    ("card-1", "doing" | "done" | "to:other/page" | "to:../x") => {
+                        Ok(column.clone())
+                    }
                     ("card-1", _) => Err(ActionError::Invalid),
                     ("locked", _) => Err(ActionError::Denied),
                     ("twin", _) => Err(ActionError::Conflict),
@@ -4658,6 +4660,8 @@ fn board_action<'a>(
                 }
             }
             ("move", _) => Err(ActionError::Invalid),
+            // An action may name another page of the plugin to go to.
+            ("explain", [(_, page)]) => Ok(page.clone()),
             _ => Err(ActionError::NotFound),
         }
     })
@@ -4735,14 +4739,51 @@ async fn a_board_renders_forms_and_a_script_and_a_move_is_decided_by_the_plugin(
     // A plain form is redirected back to a page of the same plugin, and only to one.
     for (back, location) in [
         ("board", "/app/reports/board"),
-        ("", "/app/reports/"),
-        ("//evil.example", "/app/reports/"),
-        ("..%2F..%2Fevil", "/app/reports/"),
+        ("", "/app/reports"),
+        ("//evil.example", "/app/reports"),
+        ("..%2F..%2Fevil", "/app/reports"),
     ] {
         let body = format!("task=card-1&to=done&back={back}");
         let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{back}");
         assert_eq!(headers[header::LOCATION], location, "{back}");
+    }
+    // `to:` sends a plain form to a page the plugin names, and only a page inside the plugin.
+    for (answer, location) in [
+        ("to:run/abc", "/app/reports/run/abc"),
+        (
+            "to:items/problem/char/8",
+            "/app/reports/items/problem/char/8",
+        ),
+        ("to:%2F%2Fevil.example", "/app/reports/board"),
+        ("to:https%3A%2F%2Fevil.example", "/app/reports/board"),
+        ("to:..%2Fx", "/app/reports/board"),
+        ("to:", "/app/reports/board"),
+        ("run/abc", "/app/reports/board"),
+    ] {
+        let body = format!("page={answer}&back=board");
+        let (status, headers) = send(
+            &router,
+            post(
+                "/app/reports/do/explain",
+                Some(&cookie),
+                vec![ORIGIN],
+                &body,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{answer}");
+        assert_eq!(headers[header::LOCATION], location, "{answer}");
+    }
+    // A plugin may send the person to a page of its own with `to:`, held to the same characters.
+    for (to, location) in [
+        ("to%3Aother%2Fpage", "/app/reports/other/page"),
+        ("to%3A..%2Fx", "/app/reports/board"),
+    ] {
+        let body = format!("task=card-1&to={to}&back=board");
+        let (status, headers) = send(&router, post(uri, Some(&cookie), vec![ORIGIN], &body)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{to}");
+        assert_eq!(headers[header::LOCATION], location, "{to}");
     }
     // Refusals: the plugin's own answers pass through, nothing else is run.
     for (body, wanted) in [

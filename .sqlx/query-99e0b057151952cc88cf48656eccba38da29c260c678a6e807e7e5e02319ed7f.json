@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE payroll_run SET status='locked', locked_by=$2, locked_at=now(), updated_at=now()\n             WHERE id=$1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "99e0b057151952cc88cf48656eccba38da29c260c678a6e807e7e5e02319ed7f"
+}

@@ -16,6 +16,7 @@ pub mod files;
 pub mod gdpr;
 pub mod groups;
 pub mod install;
+pub mod intake;
 pub mod people;
 pub mod plugins;
 pub mod processing;
@@ -77,6 +78,9 @@ pub enum AuthorityKind {
     EventConsumer,
     /// A recurring duty acting as the person who delegated it (decision 0037).
     Scheduled,
+    /// A request signed by a connected intake source, acting as the person who connected it
+    /// (decision 0043).
+    SignedSource,
     /// A person proved by a reset code and a fresh authenticator code.
     ResetVerified,
     /// First-run install for an empty company.
@@ -122,6 +126,7 @@ pub struct Access {
     pub scope: Scope,
     session_id: Option<Uuid>,
     consumer: Option<deliveries::ConsumerLease>,
+    signed_source: Option<Uuid>,
 }
 
 pub struct Event {
@@ -255,6 +260,7 @@ async fn access(
         scope,
         session_id: Some(row.session_id),
         consumer: None,
+        signed_source: None,
     })
 }
 
@@ -332,6 +338,7 @@ impl Access {
             scope,
             session_id: self.session_id,
             consumer: self.consumer.clone(),
+            signed_source: self.signed_source,
         })
     }
 
@@ -597,6 +604,7 @@ enum Authority<'a> {
     EventWorker,
     EventConsumer(&'a deliveries::ConsumerLease),
     Scheduled(&'a scheduler::Delegation),
+    SignedSource(&'a intake::Verified),
     ResetVerified(Uuid),
     Session(&'a Ctx<'a>),
     Install(Uuid),
@@ -622,12 +630,14 @@ async fn dispatch<A: Action>(
             scope: Scope::Own,
             session_id: None,
             consumer: None,
+            signed_source: None,
         },
         (Authority::EventWorker, AuthorityKind::EventWorker) => Access {
             actor: deliveries::EVENT_WORKER,
             scope: Scope::Own,
             session_id: None,
             consumer: None,
+            signed_source: None,
         },
         (Authority::EventConsumer(lease), AuthorityKind::EventConsumer) => {
             deliveries::authorize_consumer_dispatch(A::NAME, lease, &mut tx).await?;
@@ -636,22 +646,28 @@ async fn dispatch<A: Action>(
                 scope: Scope::Own,
                 session_id: None,
                 consumer: Some(lease.clone()),
+                signed_source: None,
             }
         }
         (Authority::Scheduled(delegation), AuthorityKind::Scheduled) => {
             scheduler::authorize_dispatch(A::NAME, A::CAPABILITY, delegation, &mut tx).await?
+        }
+        (Authority::SignedSource(verified), AuthorityKind::SignedSource) => {
+            intake::authorize_dispatch(A::NAME, A::CAPABILITY, verified, &mut tx).await?
         }
         (Authority::ResetVerified(actor), AuthorityKind::ResetVerified) => Access {
             actor,
             scope: Scope::Own,
             session_id: None,
             consumer: None,
+            signed_source: None,
         },
         (Authority::Session(ctx), AuthorityKind::SelfSession) => Access {
             actor: self_actor(ctx, &mut tx).await?,
             scope: Scope::Own,
             session_id: None,
             consumer: None,
+            signed_source: None,
         },
         (Authority::Session(ctx), AuthorityKind::Session) => {
             let (plugin, _) = A::NAME.split_once('.').ok_or(ActionError::Invalid)?;
@@ -662,12 +678,14 @@ async fn dispatch<A: Action>(
             scope: Scope::All,
             session_id: None,
             consumer: None,
+            signed_source: None,
         },
         (Authority::Credentials(actor), AuthorityKind::Credentials) => Access {
             actor,
             scope: Scope::Own,
             session_id: None,
             consumer: None,
+            signed_source: None,
         },
         (Authority::Revoke(hash), AuthorityKind::Revoke) => {
             let actor = sqlx::query_scalar!("SELECT person_id FROM session WHERE token_hash=$1 AND expires_at > clock_timestamp() FOR UPDATE", &hash[..])
@@ -677,6 +695,7 @@ async fn dispatch<A: Action>(
                 scope: Scope::Own,
                 session_id: None,
                 consumer: None,
+                signed_source: None,
             }
         }
         _ => return Err(ActionError::Denied),

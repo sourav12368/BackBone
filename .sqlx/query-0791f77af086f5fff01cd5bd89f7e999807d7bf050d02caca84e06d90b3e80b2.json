@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE people_leave_type SET name=$3, paid=$4, default_days=$5, updated_at=now()\n                 WHERE id=$1 AND company_id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bool",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0791f77af086f5fff01cd5bd89f7e999807d7bf050d02caca84e06d90b3e80b2"
+}

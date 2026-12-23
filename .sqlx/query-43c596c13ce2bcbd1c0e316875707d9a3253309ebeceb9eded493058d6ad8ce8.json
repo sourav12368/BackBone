@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO payroll_salary (id, created_by, company_id, person_id, salary_enc, bank_account_enc, bank_sort_code_enc)\n                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "43c596c13ce2bcbd1c0e316875707d9a3253309ebeceb9eded493058d6ad8ce8"
+}

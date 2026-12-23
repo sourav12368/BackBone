@@ -39,6 +39,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | --- | --- | --- |
 | `Lead` | Lead | A possible customer. Never "contact", "prospect" or "deal" in code |
 | `Pipeline` | Pipeline | An ordered set of stages a lead moves through |
+| `IntakeSource` | Lead connection | A web form or lead-ads connection that files leads by signing its requests. It acts as the person who connected it |
 | `Stage` | Stage | One step in a pipeline |
 | `FollowUp` | Follow-up | A dated next step on a lead. Every open lead has one |
 | `Source` | Source | Where a lead came from: Meta form, website, CSV, manual |
@@ -63,12 +64,24 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 
 | Code name | Default label | Meaning |
 | --- | --- | --- |
-| `Employee` | Staff profile | HR record for a Person: job, manager, pay details |
+| `Employee` | Staff profile | HR record for a Person: job, manager, country, dates, sealed identity numbers |
+| `IdentityNumber` | ID number | A staff member's ID or national insurance number, sealed at field level and shown masked |
+| `StaffDocument` | Staff document | A file such as a contract linked to a staff profile |
 | `Attendance` | Attendance | Check-in and check-out records |
 | `Leave` | Leave | Time off, requested and approved |
+| `LeaveType` | Leave type | A kind of time off, such as Annual, paid or unpaid |
+| `LeaveBalance` | Leave balance | A person's yearly allowance in whole days for one leave type |
+| `Holiday` | Public holiday | A day that is not a working day in one country |
+| `ApprovalLink` | Approval link | A single-use, expiring link that lets one named approver decide one leave request |
 | `PayItem` | Pay item | One named salary formula, such as Base or Overtime |
 | `PayrollRun` | Payroll | One month's pay calculation: draft, review, approved, locked |
 | `Payslip` | Payslip | One person's result of a payroll run, with workings shown |
+| `Salary` | Salary | A person's monthly pay and bank details, sealed at field level; only changed or revealed by an action |
+| `RunInput` | Pay input | A whole number (hours, minor units) supplied for one person on one draft run for formulas to read |
+| `Workings` | Workings | Every formula, the values it read and its result for one person in one calculation |
+| `Preparer` | Preparer | Anyone who created, changed, calculated or submitted a run; may not approve it |
+| `PayrollLock` | Locked | The final state of a run: nothing about it can change |
+| `ProviderExport` | Provider file | The CSV a company's own payroll provider imports; Backbone files nothing with any authority |
 | `Scorecard` | Scorecard | One person's work numbers: on-time tasks, overdue, hours, leads won |
 
 ## Money
