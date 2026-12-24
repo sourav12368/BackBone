@@ -2,7 +2,8 @@
 //! due, and a manager's view of their team's. The groups come from the task projection;
 //! titles and names are read live, for only the people and tasks the caller may already see.
 use super::{
-    PersonalTaskQuery, TaskReference, TeamTaskQuery, personal_task_groups, team_task_groups,
+    PersonalTaskGroups, PersonalTaskQuery, TaskReference, TeamTaskGroups, TeamTaskQuery,
+    personal_task_groups, team_task_groups,
 };
 use backbone_core::actions::{ActionError, Ctx};
 use backbone_core::screens::{Block, Cell, Screen, ScreenFuture};
@@ -194,11 +195,11 @@ fn pager(base: &str, page: usize, more: bool) -> Vec<Block> {
     out
 }
 
-pub async fn personal(
+async fn personal_page(
     ctx: &Ctx<'_>,
     page_index: usize,
     limit: Option<usize>,
-) -> Result<Screen, ActionError> {
+) -> Result<(PersonalTaskGroups, bool), ActionError> {
     let mut query = PersonalTaskQuery {
         limit,
         ..PersonalTaskQuery::default()
@@ -212,7 +213,22 @@ pub async fn personal(
         query.after = Some(after);
         page = personal_task_groups(ctx, query).await?;
     }
-    let g = &page.groups;
+    Ok((page.groups, page.next_after.is_some()))
+}
+
+pub async fn personal(
+    ctx: &Ctx<'_>,
+    page_index: usize,
+    limit: Option<usize>,
+) -> Result<Screen, ActionError> {
+    // Tasks live in Projects. Without it (switched off, or not granted) there are none to
+    // list, and the rest of the page still works.
+    let (g, more) = match personal_page(ctx, page_index, limit).await {
+        Err(ActionError::Denied | ActionError::PluginDisabled) if page_index == 0 => {
+            Default::default()
+        }
+        page => page?,
+    };
     let all: Vec<&TaskReference> = [&g.overdue, &g.today, &g.this_week, &g.this_month]
         .into_iter()
         .flatten()
@@ -234,7 +250,7 @@ pub async fn personal(
         &titles,
         None,
     ));
-    out.extend(pager("", page_index, page.next_after.is_some()));
+    out.extend(pager("", page_index, more));
     out.extend(lead_follow_ups(ctx).await?);
     Ok(Screen {
         title: "my-work-title",
@@ -242,11 +258,11 @@ pub async fn personal(
     })
 }
 
-pub async fn team(
+async fn team_page(
     ctx: &Ctx<'_>,
     page_index: usize,
     limit: Option<usize>,
-) -> Result<Screen, ActionError> {
+) -> Result<(TeamTaskGroups, bool), ActionError> {
     let mut query = TeamTaskQuery {
         limit,
         ..TeamTaskQuery::default()
@@ -259,7 +275,19 @@ pub async fn team(
         query.after = Some(after);
         page = team_task_groups(ctx, query).await?;
     }
-    let g = &page.groups;
+    Ok((page.groups, page.next_after.is_some()))
+}
+
+pub async fn team(
+    ctx: &Ctx<'_>,
+    page_index: usize,
+    limit: Option<usize>,
+) -> Result<Screen, ActionError> {
+    // No Projects, no tasks. `Denied` stays a refusal: it can mean no right to see a team.
+    let (g, more) = match team_page(ctx, page_index, limit).await {
+        Err(ActionError::PluginDisabled) if page_index == 0 => Default::default(),
+        page => page?,
+    };
     let all: Vec<&TaskReference> = [&g.overdue, &g.today, &g.this_week, &g.this_month]
         .into_iter()
         .flatten()
@@ -278,7 +306,7 @@ pub async fn team(
         &titles,
         Some(&names),
     ));
-    out.extend(pager("team", page_index, page.next_after.is_some()));
+    out.extend(pager("team", page_index, more));
     Ok(Screen {
         title: "my-work-team-title",
         blocks: out,
