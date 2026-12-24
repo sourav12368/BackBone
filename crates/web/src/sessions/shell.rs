@@ -9,7 +9,7 @@
 //! content security policy. Navigation is for orientation only; every page still checks
 //! permission on the server.
 
-use backbone_core::{brand::Kit, plugin::registry};
+use backbone_core::{actions::sessions::AdminRights, brand::Kit, plugin::registry};
 use leptos::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub struct Look {
     pub theme: Option<Theme>,
     /// Icon cards and short, plain words. Only the owner can have it.
     pub simple: bool,
-    pub owner: bool,
+    pub rights: AdminRights,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,8 @@ pub(super) struct Destination {
     pub section: Section,
     /// `false` until the screen exists, so the menu never links to a missing page.
     pub live: bool,
+    /// Who can open the screen, so nobody is offered a link that refuses them.
+    pub open_to: fn(&AdminRights) -> bool,
 }
 
 /// Every place the shell can link to besides plugins. One entry per screen, in menu order.
@@ -66,60 +68,70 @@ pub(super) const DESTINATIONS: &[Destination] = &[
         label: "regional",
         section: Section::Account,
         live: true,
+        open_to: |r| r.settings,
     },
     Destination {
         href: "/gdpr/consent",
         label: "consent-title",
         section: Section::Account,
         live: true,
+        open_to: |_| true,
     },
     Destination {
         href: "/admin/people",
         label: "admin-people",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.people,
     },
     Destination {
         href: "/admin/roles",
         label: "admin-roles",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.roles,
     },
     Destination {
         href: "/admin/groups",
         label: "admin-groups",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.roles,
     },
     Destination {
         href: "/admin/plugins",
         label: "admin-plugins",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.owner,
     },
     Destination {
         href: "/admin/view-as",
         label: "admin-view-as",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.roles,
     },
     Destination {
         href: "/admin/brand",
         label: "admin-brand",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.owner,
     },
     Destination {
         href: "/admin/activity",
         label: "admin-activity",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.owner,
     },
     Destination {
         href: "/admin/gdpr",
         label: "admin-gdpr",
         section: Section::Admin,
         live: true,
+        open_to: |r| r.people || r.settings,
     },
 ];
 
@@ -142,7 +154,7 @@ fn label(kit: &Kit, key: &str) -> String {
 }
 
 /// Build the menu from the plugins the server says this person may open.
-pub(super) fn menu(kit: &Kit, enabled: &[&'static str]) -> Menu {
+pub(super) fn menu(kit: &Kit, enabled: &[&'static str], rights: &AdminRights) -> Menu {
     let apps = registry()
         .map(|all| {
             all.values()
@@ -157,7 +169,7 @@ pub(super) fn menu(kit: &Kit, enabled: &[&'static str]) -> Menu {
     let of = |section| {
         DESTINATIONS
             .iter()
-            .filter(|d| d.live && d.section == section)
+            .filter(|d| d.live && d.section == section && (d.open_to)(rights))
             .map(|d| Link {
                 href: d.href.to_owned(),
                 label: label(kit, d.label),
@@ -503,7 +515,7 @@ pub(super) fn frame(
         <header class="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-base-300 bg-base-100 px-3 py-2 sm:px-4 md:ml-56 md:justify-end lg:ml-64">
             <a class="min-w-0 md:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" href="/menu">{mark("max-h-9 max-w-32")}</a>
             <div class="flex shrink-0 items-center gap-1">
-                {look.owner.then(|| view! {<div class="hidden md:block">{simple_switch(kit, look.simple)}</div>})}
+                {look.rights.owner.then(|| view! {<div class="hidden md:block">{simple_switch(kit, look.simple)}</div>})}
                 <form method="post" action="/theme">
                     <input type="hidden" name="theme" value=next_theme/>
                     <input type="hidden" name="next" value=return_to/>
@@ -569,7 +581,27 @@ mod tests {
                 plugin.id
             );
         }
-        let menu = menu(&kit, &["my_work", "leads"]);
+        let owner = AdminRights {
+            owner: true,
+            people: true,
+            roles: true,
+            settings: true,
+        };
+        // Staff without admin rights are not offered screens that would refuse them.
+        let staff = menu(&kit, &["leads"], &AdminRights::default());
+        assert!(staff.admin.is_empty());
+        assert_eq!(staff.account.len(), 1);
+        let hr = AdminRights {
+            people: true,
+            ..AdminRights::default()
+        };
+        let hr: Vec<_> = menu(&kit, &[], &hr)
+            .admin
+            .into_iter()
+            .map(|l| l.href)
+            .collect();
+        assert_eq!(hr, ["/admin/people", "/admin/gdpr"]);
+        let menu = menu(&kit, &["my_work", "leads"], &owner);
         assert_eq!(menu.apps.len(), 2);
         assert_eq!(menu.apps[0].href, "/app/leads");
         assert_eq!(menu.apps[0].label, "Leads");
@@ -584,7 +616,7 @@ mod tests {
         assert_eq!(menu.admin[5].href, "/admin/brand");
         assert_eq!(menu.admin[6].href, "/admin/activity");
         assert_eq!(menu.admin[7].href, "/admin/gdpr");
-        assert!(super::menu(&kit, &[]).apps.is_empty());
+        assert!(super::menu(&kit, &[], &owner).apps.is_empty());
     }
 
     #[test]

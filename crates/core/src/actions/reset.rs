@@ -117,9 +117,7 @@ impl Action for Issue {
 pub(super) async fn hash_password(
     password: Zeroizing<String>,
 ) -> Result<Zeroizing<String>, ActionError> {
-    let permit = sessions::HASH_SLOTS
-        .try_acquire()
-        .map_err(|_| ActionError::Denied)?;
+    let permit = sessions::hash_slot().await?;
     let hash = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         Argon2::default()

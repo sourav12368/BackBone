@@ -5544,4 +5544,11 @@ async fn employee_invitation_accept_login_menu_and_resend_under_app_role(pool: P
     let (menu_status, menu_html) = body_text(&router, "/menu", Some(&emp_cookie)).await;
     assert_eq!(menu_status, StatusCode::OK);
     assert!(!menu_html.is_empty());
+    // No links to screens that would refuse this person.
+    for refused in ["/admin/", "/settings/region"] {
+        assert!(
+            !menu_html.contains(&format!("href=\"{refused}")),
+            "{refused}"
+        );
+    }
 }

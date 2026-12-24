@@ -444,7 +444,7 @@ async fn sign_in(
         .map_err(failure)?;
     let destination = match sessions::digest(&token) {
         _ if look_cookies(&headers).simple => "/menu",
-        Ok(hash) if sessions::has_all_settings(&auth.pool, &hash).await => "/settings/region",
+        Ok(hash) if sessions::admin_rights(&auth.pool, &hash).await.settings => "/settings/region",
         _ => "/menu",
     };
     Ok((cookie(&token, 28800), destination))
@@ -480,7 +480,7 @@ pub(super) fn look_cookies(headers: &HeaderMap) -> shell::Look {
     shell::Look {
         theme: value(THEME_COOKIE).and_then(shell::Theme::from_value),
         simple: value(SIMPLE_COOKIE) == Some("on"),
-        owner: false,
+        rights: Default::default(),
     }
 }
 
@@ -555,7 +555,7 @@ async fn switch_simple(
 ) -> Result<Response, StatusCode> {
     same_origin(&headers, &auth.origin)?;
     let hash = session_hash(&headers)?;
-    if !sessions::is_owner(&auth.pool, &hash).await {
+    if !sessions::admin_rights(&auth.pool, &hash).await.owner {
         return Err(StatusCode::FORBIDDEN);
     }
     let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;

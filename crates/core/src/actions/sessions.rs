@@ -5,12 +5,22 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore},
 };
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use totp_rs::{Algorithm, TOTP};
 use zeroize::Zeroizing;
 
-pub(super) static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+/// Password hashing is slow and memory-hungry on purpose, so only a few run at once.
+static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+const HASH_WAIT: Duration = Duration::from_secs(5);
+
+/// Wait briefly for a turn to hash. A busy moment is a `Storage` retry, never a wrong password.
+pub(super) async fn hash_slot() -> Result<SemaphorePermit<'static>, ActionError> {
+    tokio::time::timeout(HASH_WAIT, HASH_SLOTS.acquire())
+        .await
+        .map_err(|_| ActionError::Storage)?
+        .map_err(|_| ActionError::Storage)
+}
 
 struct Proof {
     hash: Zeroizing<String>,
@@ -25,60 +35,49 @@ pub fn digest(token: &str) -> Result<[u8; 32], ActionError> {
     Ok(Sha256::digest(bytes.as_slice()).into())
 }
 
-/// Whether the session identified by `token_hash` belongs to the company owner. Used only to
-/// choose what to show; every action checks permission itself.
-pub async fn is_owner(pool: &PgPool, token_hash: &[u8; 32]) -> bool {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (
-             SELECT 1 FROM session s
-             JOIN person p ON p.id = s.person_id
-             JOIN person_role pr ON pr.person_id = p.id
-             JOIN role r ON r.id = pr.role_id
-             WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp()
-               AND p.status = 'active' AND p.anonymized_at IS NULL AND r.superadmin
-         )",
-    )
-    .bind(token_hash.as_slice())
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false)
+/// The admin areas a person can open. Used only to choose what to show; every screen and
+/// action checks permission itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdminRights {
+    pub owner: bool,
+    /// `admin.people`, `admin.roles` and `admin.settings` for the whole company.
+    pub people: bool,
+    pub roles: bool,
+    pub settings: bool,
 }
 
-/// Whether the session identified by `token_hash` holds `admin.settings` at `all` scope
-/// (or is a superadmin). Used only to choose the post-sign-in landing page; every screen
-/// and action enforces permissions independently.
-pub async fn has_all_settings(pool: &PgPool, token_hash: &[u8; 32]) -> bool {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (
-             SELECT 1 FROM session s JOIN person p ON p.id = s.person_id
-             WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp()
-               AND p.status = 'active' AND p.anonymized_at IS NULL
-               AND (
-                   EXISTS (
-                       SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
-                       WHERE pr.person_id = p.id AND r.superadmin
-                   )
-                   OR (
-                       EXISTS (
-                           SELECT 1 FROM person_capability c
-                           WHERE c.person_id = p.id AND c.capability = 'admin.settings'
-                             AND c.scope = 'all'
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM person_capability c
-                           WHERE c.person_id = p.id AND c.capability = 'admin.settings'
-                             AND c.scope = 'off'
-                       )
-                   )
-               )
-         )",
+/// The admin rights of the live session identified by `token_hash`; none if it has ended.
+pub async fn admin_rights(pool: &PgPool, token_hash: &[u8; 32]) -> AdminRights {
+    let row: Option<(bool, Vec<String>)> = sqlx::query_as(
+        "SELECT
+             EXISTS (
+                 SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                 WHERE pr.person_id = p.id AND r.superadmin
+             ),
+             ARRAY(
+                 SELECT c.capability FROM person_capability c
+                 WHERE c.person_id = p.id AND c.capability LIKE 'admin.%'
+                 GROUP BY c.capability
+                 HAVING bool_or(c.scope = 'all') AND NOT bool_or(c.scope = 'off')
+             )
+         FROM session s JOIN person p ON p.id = s.person_id
+         WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp()
+           AND p.status = 'active' AND p.anonymized_at IS NULL",
     )
-    .bind(&token_hash[..])
+    .bind(token_hash.as_slice())
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
-    .unwrap_or(false)
+    .unwrap_or_default();
+    let Some((owner, held)) = row else {
+        return AdminRights::default();
+    };
+    let has = |capability: &str| owner || held.iter().any(|c| c == capability);
+    AdminRights {
+        owner,
+        people: has("admin.people"),
+        roles: has("admin.roles"),
+        settings: has("admin.settings"),
+    }
 }
 
 /// Failures in one window that lock an account, the window, and how long the lock lasts
@@ -156,7 +155,7 @@ pub async fn sign_in(
     if email.len() > 254 || password.len() > 1024 || code.len() != 6 {
         return Err(ActionError::Denied);
     }
-    let permit = HASH_SLOTS.try_acquire().map_err(|_| ActionError::Denied)?;
+    let permit = hash_slot().await?;
     let row = sqlx::query!(
         "SELECT p.id,c.password_hash,t.seed_enc FROM person p
         JOIN credential c ON c.person_id=p.id JOIN totp t ON t.person_id=p.id
@@ -442,4 +441,22 @@ async fn delayed_sign_in_obeys_a_new_lock_and_erased_accounts_stay_clear(pool: P
             .unwrap(),
         0
     );
+}
+
+#[cfg(test)]
+mod hash_slot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_busy_moment_waits_for_a_turn_instead_of_refusing() {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(hash_slot().await.unwrap());
+        }
+        let waiting = tokio::spawn(async { hash_slot().await.is_ok() });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert!(waiting.await.unwrap());
+    }
 }

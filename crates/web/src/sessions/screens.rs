@@ -2197,9 +2197,9 @@ fn document(
             view!{<div class="flex flex-wrap items-center gap-x-2 gap-y-4 [&>:not(a)]:w-full [&>:not(a)]:min-w-0">{blocks}</div>}.into_any()
         },
         Page::Menu=>{
-            let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
+            let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default(),&theme.rights);
             view!{
-                {theme.owner.then(||view!{<div class="md:hidden">{shell::simple_switch(kit,theme.simple)}</div>})}
+                {theme.rights.owner.then(||view!{<div class="md:hidden">{shell::simple_switch(kit,theme.simple)}</div>})}
                 {if theme.simple{shell::simple_home(enabled.as_deref().unwrap_or_default(),kit).into_any()}else{shell::menu_list(&menu,&active,kit).into_any()}}
             }.into_any()
         },
@@ -2216,7 +2216,9 @@ fn document(
             .into_any()
         }
     };
-    let menu = enabled.as_deref().map(|ids| shell::menu(kit, ids));
+    let menu = enabled
+        .as_deref()
+        .map(|ids| shell::menu(kit, ids, &theme.rights));
     let body = match menu {
         Some(menu) => shell::frame(
             kit,
@@ -2319,9 +2321,9 @@ async fn render_themed(
     let is_error_page = matches!(&page, Page::Error(_));
     let mut theme = theme;
     if let (Page::Signed(..), Some(hash)) = (&page, session_hash) {
-        theme.owner = sessions::is_owner(&auth.pool, hash).await;
+        theme.rights = sessions::admin_rights(&auth.pool, hash).await;
     }
-    theme.simple &= theme.owner;
+    theme.simple &= theme.rights.owner;
     let kit = if theme.simple {
         auth.simple_kit.clone()
     } else {
@@ -7125,7 +7127,21 @@ async fn every_screen_renders_with_every_label_present() {
 #[cfg(test)]
 #[tokio::test]
 async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
-    let body = body_of(Page::Signed(vec!["leads"], Box::new(Page::Plugin("leads")))).await;
+    let owner = shell::Look {
+        rights: sessions::AdminRights {
+            owner: true,
+            people: true,
+            roles: true,
+            settings: true,
+        },
+        ..Default::default()
+    };
+    let body = body_of_with_override_and_theme(
+        Page::Signed(vec!["leads"], Box::new(Page::Plugin("leads"))),
+        BrandOverride::default(),
+        owner,
+    )
+    .await;
     assert!(body.contains(r#"href="/app/leads""#));
     assert!(!body.contains(r#"href="/app/payroll""#));
     assert!(body.contains(r#"aria-current="page""#));
