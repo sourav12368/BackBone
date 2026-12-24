@@ -22,7 +22,6 @@ use crate::plugin;
 use serde_json::json;
 use sqlx::PgPool;
 use std::collections::BTreeSet;
-use std::time::Duration;
 use uuid::Uuid;
 
 const FOREIGN_COMPANY: Uuid = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_2001);
@@ -571,14 +570,14 @@ async fn exhausted_release_and_expired_final_leases_quarantine_atomically_with_c
     .await
     .unwrap();
 
-    // Claim 4 deliveries with a 1.5 s TTL and set them to final attempt (attempts = 8).
+    // Claim 4 deliveries with a long TTL and set them to final attempt (attempts = 8).
     let batch = deliveries::claim(
         &app,
         ClaimInput {
             company_id: company,
             subscribers: None,
             limit: Some(4),
-            lease_ttl_ms: Some(1500),
+            lease_ttl_ms: Some(60_000),
         },
     )
     .await
@@ -647,8 +646,16 @@ async fn exhausted_release_and_expired_final_leases_quarantine_atomically_with_c
         )
     );
 
-    // Wait past the 1.5 s TTL for batch[1..=3] (attempts = 8).
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Explicitly expire batch[1..=3] (attempts = 8) without relying on wall-clock sleeps.
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = ANY($1)",
+    )
+    .bind(&ids[1..=3])
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // Disable `my_work` temporarily for batch[3] by leaving batch[1..=2] on `core` plugin and
     // keeping batch[3] on `my_work` (disabled): disabled plugin stays pending!
@@ -815,14 +822,14 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
     .await
     .unwrap();
 
-    // Claim with a short lease so real database clock expiry can be observed.
+    // Claim with a long lease, then expire it explicitly in the database.
     let claimed_1 = deliveries::claim(
         &app,
         ClaimInput {
             company_id: company,
             subscribers: None,
             limit: Some(1),
-            lease_ttl_ms: Some(1500),
+            lease_ttl_ms: Some(60_000),
         },
     )
     .await
@@ -831,8 +838,16 @@ async fn lease_expiry_allows_reclaim_and_refuses_stale_or_expired_leases(pool: P
     let delivery_id = claimed_1[0].id;
     let lease_1 = claimed_1[0].lease_token;
 
-    // Wait past the 1.5 s lease expiry.
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Explicitly expire the lease without relying on wall-clock sleeps.
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = $1",
+    )
+    .bind(delivery_id)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // Expired lease cannot renew or release, and writes no events or success audits.
     let counts_before_expired = counts(&pool).await;
@@ -1488,14 +1503,14 @@ async fn ack_retry_backoff_quarantine_and_lease_enforcement(pool: PgPool) {
     .await
     .unwrap();
 
-    // Claim ev_ack with a short lease and prove expired lease cannot ack, retry, or quarantine.
+    // Claim the events with a long lease, then expire it explicitly.
     let batch = deliveries::claim(
         &app,
         ClaimInput {
             company_id: company,
             subscribers: None,
             limit: Some(3),
-            lease_ttl_ms: Some(1500),
+            lease_ttl_ms: Some(60_000),
         },
     )
     .await
@@ -1505,7 +1520,16 @@ async fn ack_retry_backoff_quarantine_and_lease_enforcement(pool: PgPool) {
     let retry_d = batch.iter().find(|d| d.event_id == ev_retry).unwrap();
     let poison_d = batch.iter().find(|d| d.event_id == ev_poison).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let batch_ids: Vec<Uuid> = batch.iter().map(|d| d.id).collect();
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = ANY($1)",
+    )
+    .bind(&batch_ids)
+    .execute(&pool)
+    .await
+    .unwrap();
     let before_expired = counts(&pool).await;
     assert_eq!(
         deliveries::ack(
@@ -1893,7 +1917,7 @@ async fn crash_after_effect_duplicate_receipt_two_consumers_and_consumer_authori
             company_id: company,
             subscribers: None,
             limit: Some(2),
-            lease_ttl_ms: Some(1500),
+            lease_ttl_ms: Some(60_000),
         },
     )
     .await
@@ -2067,8 +2091,16 @@ async fn crash_after_effect_duplicate_receipt_two_consumers_and_consumer_authori
     .await
     .unwrap();
 
-    // Wait for `core_obs` lease to expire (simulating worker crash before ack).
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Explicitly expire `core_obs` lease (simulating worker crash before ack).
+    sqlx::query(
+        "UPDATE event_delivery
+         SET lease_expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = $1",
+    )
+    .bind(obs_d.id)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // Stale lease is refused by `run_consumer`.
     assert_eq!(

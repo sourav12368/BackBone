@@ -380,7 +380,7 @@ pub fn act<'a>(
             }
             "rule_edit" => {
                 let me = current_person(ctx).await?;
-                let input = edit_input(form, me)?;
+                let input = edit_input(ctx, form, me).await?;
                 let id = run::<SaveRule>(ctx, input).await?;
                 Ok(id.to_string())
             }
@@ -709,7 +709,11 @@ fn parse_conditions(form: &[(String, String)]) -> Result<Vec<Condition>, ActionE
     Ok(out)
 }
 
-fn parse_steps(form: &[(String, String)], me: Uuid) -> Result<Vec<Step>, ActionError> {
+fn parse_steps(
+    form: &[(String, String)],
+    me: Uuid,
+    previous: &[Step],
+) -> Result<Vec<Step>, ActionError> {
     let mut out = Vec::new();
     for n in 1..=STEP_SLOTS {
         let project = maybe(form, slot("s", n, "project"))?.unwrap_or_default();
@@ -747,8 +751,11 @@ fn parse_steps(form: &[(String, String)], me: Uuid) -> Result<Vec<Step>, ActionE
         }
         out.push(Step::CreateTask {
             project: project.parse().map_err(|_| ActionError::Invalid)?,
-            // The new tasks are for the person saving the rule.
-            assignee: me,
+            // Use the original slot before empty rows are compacted.
+            assignee: match previous.get(n - 1) {
+                Some(Step::CreateTask { assignee, .. }) => *assignee,
+                _ => me,
+            },
             title: title.to_owned(),
             due_in_days: days.parse().map_err(|_| ActionError::Invalid)?,
         });
@@ -758,7 +765,11 @@ fn parse_steps(form: &[(String, String)], me: Uuid) -> Result<Vec<Step>, ActionE
 
 /// The posted editor form as the save action's input. Unknown fields are invalid, and so is
 /// a half-filled slot.
-pub fn edit_input(form: &[(String, String)], me: Uuid) -> Result<SaveInput, ActionError> {
+async fn edit_input(
+    ctx: &Ctx<'_>,
+    form: &[(String, String)],
+    me: Uuid,
+) -> Result<SaveInput, ActionError> {
     let mut known: Vec<&str> = vec!["id", "name", "trigger", "enabled"];
     for n in 1..=CONDITION_SLOTS {
         known.extend([
@@ -776,15 +787,20 @@ pub fn edit_input(form: &[(String, String)], me: Uuid) -> Result<SaveInput, Acti
         ]);
     }
     only(form, &known)?;
+    let id = maybe(form, "id")?
+        .map(|v| v.parse().map_err(|_| ActionError::Invalid))
+        .transpose()?;
+    let previous = match id {
+        Some(id) => rule_draft(ctx, id).await?.0.steps,
+        None => Vec::new(),
+    };
     Ok(SaveInput {
-        id: maybe(form, "id")?
-            .map(|v| v.parse().map_err(|_| ActionError::Invalid))
-            .transpose()?,
+        id,
         draft: Draft {
             name: one(form, "name")?.trim().to_owned(),
             trigger: parse_trigger(one(form, "trigger")?)?,
             conditions: parse_conditions(form)?,
-            steps: parse_steps(form, me)?,
+            steps: parse_steps(form, me, &previous)?,
         },
         enabled: tick(form, "enabled")?,
     })

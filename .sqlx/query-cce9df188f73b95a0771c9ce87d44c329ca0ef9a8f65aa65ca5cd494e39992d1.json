@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE whatsapp_message m SET status='failed', failure='no_longer_allowed',\n                      lease_until=NULL, updated_at=now()\n               WHERE m.direction='out'\n                 AND (m.status='queued' OR (m.status='sending' AND m.lease_until < now()))\n                 AND (NOT EXISTS (\n                        SELECT 1 FROM whatsapp_contact c\n                        WHERE c.id=m.contact_id AND c.company_id=m.company_id\n                          AND (m.kind='template' OR c.last_inbound_at > clock_timestamp() - interval '24 hours'))\n                      OR (m.kind='template' AND NOT EXISTS (\n                        SELECT 1 FROM whatsapp_template t\n                        WHERE t.id=m.template_id AND t.company_id=m.company_id AND t.status='approved')))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "cce9df188f73b95a0771c9ce87d44c329ca0ef9a8f65aa65ca5cd494e39992d1"
+}

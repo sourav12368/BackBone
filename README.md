@@ -102,6 +102,41 @@ Setup creates one owner. Defaults are en-GB, Europe/London, GBP and Monday. For 
 
 Password reset email requires both `SMTP_RELAY` and `SMTP_FROM`. Without a relay the worker only cleans up expired or inactive requests. See [relay configuration](docs/decisions/0022-password-reset.md#relay-configuration).
 
+## Sign in and set up an employee
+
+### Administrator — invite a staff member
+
+1. Check that the installation has a working email relay, a sender and the correct public site address. The worker uses `SMTP_RELAY`, `SMTP_FROM` and `PUBLIC_ORIGIN`.
+2. Open **Admin → People** (`/admin/people`). In **Invite a staff member**, enter the person's name and work email. Choose **Send invite**. **Invited** means the request was queued. It does not confirm delivery.
+3. Assign the appropriate role at `/admin/roles`. Activation does not grant permissions automatically. If a code expires or setup is interrupted, choose **Resend invitation** in People. This cancels the earlier code and any setup in progress.
+
+### Employee — activate your account
+
+1. Open the company link in the **Set up your account** email. Check that the domain belongs to your company. The path is `/accept-invite`. Use the newest invitation within 24 hours of issue.
+2. Enter your work email and the separate **Invitation code** from the email. Choose **Continue**. The code works once.
+3. In your authenticator app, add a time-based account using the **Authenticator setup key** shown on screen. Keep this key private. It is shown once. Finish within 15 minutes and before the invitation expires.
+4. Enter the six-digit code from the app, choose a password of 15–256 characters and select **Activate account**. If you lose the setup page, ask the administrator to resend the invitation and set up the new key.
+
+### Employee — sign in
+
+1. Activation opens `/sign-in`. Wait for a fresh six-digit code because activation used the current one.
+2. Enter your work email, password and fresh authenticator code. Choose **Sign in**. Employees land on `/menu`. People with full settings access land on regional settings and can open the menu from there.
+3. For a forgotten password, open `/password-reset` and request a code. Use the email code within 15 minutes, a fresh authenticator code and a new password of 15–256 characters. Contact your administrator if you lost the authenticator.
+
+### Administrator — check access and create the profile
+
+1. At `/admin/roles` choose **Assign a role**, select the staff member and role, choose **Give role**, then **Apply role change**. Use **Start read-only preview** at `/admin/view-as` to check the person's menu.
+2. For self-service, check **Open My work** and **Open staff profiles** at Own scope. Add **Check in and out** and **Ask for leave** only when needed. Attendance and leave permissions alone do not make People appear in the menu.
+3. With People editing access, open **People → Staff → Add a staff profile** (`/app/people/staff/new`). Choose an active person in your scope who has no profile yet. Enter the job title, manager, country and first day. Use two uppercase letters for the country or leave it blank for the company default. Choose **Save profile**.
+4. On the profile, choose **Set a leave balance**. Select a leave type and year, enter the allowance in days and choose **Save balance**. If there are no leave types, an authorised administrator can configure them at `/app/people/leave/settings`.
+
+### First day as an employee
+
+- Open **My work** (`/app/my_work`) to see assigned tasks. Overdue tasks come first.
+- Open **People → Attendance** (`/app/people/attendance`). Choose **Check in** when you start and **Check out** when you finish. Times use the company's time zone.
+- Open **People → Leave** (`/app/people/leave`). Check your balance, then choose **Ask for leave**, select the type, first and last days and choose **Send request**. Track approval under **Your requests**.
+- If a page is missing, ask your administrator to check the enabled plugins and your role. If your leave balance is missing, ask your manager to check the allowance for the right year.
+
 ## Why Backbone
 
 | Company need | What works today |

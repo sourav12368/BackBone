@@ -5,7 +5,7 @@ use crate::totals::Currency;
 use backbone_core::actions::{Access, ActionError, Ctx, Scope, Tx, authorize_read};
 use backbone_core::brand::Kit;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use uuid::Uuid;
 
 type PdfRow = (
@@ -123,14 +123,15 @@ pub(crate) async fn render(doc: InvoiceDoc, brand: Brand) -> Result<Vec<u8>, Act
         .map_err(|_| ActionError::Storage)?
 }
 
-/// The PDF of an issued invoice or credit note. The caller needs `finance.view`, and the
-/// invoice must belong to their company and to someone their scope covers. A draft gives
-/// `Conflict`; another company's invoice is not found.
-pub async fn invoice_pdf(
+/// The PDF of an issued invoice or credit note, alongside its assigned number, read in one
+/// authorized transaction. The caller needs `finance.view`, and the invoice must belong to
+/// their company and to someone their scope covers. A draft gives `Conflict`; another
+/// company's invoice is not found.
+pub async fn invoice_pdf_with_number(
     ctx: &Ctx<'_>,
     invoice_id: Uuid,
     kit: &Kit,
-) -> Result<Vec<u8>, ActionError> {
+) -> Result<(String, Vec<u8>), ActionError> {
     let mut tx = ctx.pool.begin().await?;
     let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
     let company = access.company_id(&mut tx).await?;
@@ -140,14 +141,29 @@ pub async fn invoice_pdf(
     }
     let brand = brand_for(&mut tx, company, kit).await?;
     tx.commit().await?;
-    render(doc, brand).await
+    let number = doc.number.clone();
+    let pdf = render(doc, brand).await?;
+    Ok((number, pdf))
+}
+
+/// The PDF of an issued invoice or credit note. The caller needs `finance.view`, and the
+/// invoice must belong to their company and to someone their scope covers. A draft gives
+/// `Conflict`; another company's invoice is not found.
+pub async fn invoice_pdf(
+    ctx: &Ctx<'_>,
+    invoice_id: Uuid,
+    kit: &Kit,
+) -> Result<Vec<u8>, ActionError> {
+    invoice_pdf_with_number(ctx, invoice_id, kit)
+        .await
+        .map(|(_, pdf)| pdf)
 }
 
 /// The company that owns an invoice, for the delivery job, which has no session.
-pub(crate) async fn invoice_company(pool: &PgPool, invoice: Uuid) -> Result<Uuid, ActionError> {
+pub(crate) async fn invoice_company(tx: &mut Tx<'_>, invoice: Uuid) -> Result<Uuid, ActionError> {
     sqlx::query_scalar("SELECT company_id FROM finance_invoice WHERE id=$1")
         .bind(invoice)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::NotFound)
 }
@@ -517,61 +533,77 @@ pub async fn customer_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<CustomerDetail, 
     })
 }
 
-/// One invoice row of the export: id, kind, status, number, currency, total, bill-to.
-type ExportInvoice = (
-    Uuid,
-    String,
-    String,
-    Option<String>,
-    String,
-    i64,
-    Option<String>,
-);
+/// Maximum rows returned per section of a customer export before refusing with `TooLarge`.
+const EXPORT_ROW_LIMIT: i64 = 10_000;
 
 /// Everything held about one customer, for a request to see their data: the customer
 /// record, estimates, invoices with their bill-to copy, and the addresses emails went to.
+/// All reads happen inside one authorized, company-scoped transaction.
 /// One the caller may not see, or from another company, is `NotFound`.
 pub async fn customer_export(ctx: &Ctx<'_>, id: Uuid) -> Result<serde_json::Value, ActionError> {
-    use serde_json::json;
-    let customer = customer_detail(ctx, id).await?;
     let mut tx = ctx.pool.begin().await?;
-    let estimates: Vec<(Uuid, String, String, i64, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, status, currency, gross_minor, valid_until::text, note
-         FROM finance_estimate WHERE customer_id = $1 ORDER BY created_at, id",
+    let access = authorize_read(ctx, "finance", "finance.view", &mut tx).await?;
+    let company = access.company_id(&mut tx).await?;
+    // READ COMMITTED gives each statement a new snapshot. Authorize the complete
+    // set of owners and build all three sections in one statement, so a newly
+    // added invoice cannot bypass the check via its bill-to copy or email.
+    // No customer row means NotFound. A NULL payload means a size limit was hit.
+    let payload = sqlx::query_scalar::<_, Option<String>>(
+        "WITH customer AS (
+             SELECT c.id, c.name, c.email, c.address, c.country, c.vat_number, c.reverse_charge,
+                    c.erased_at IS NOT NULL AS erased
+             FROM finance_customer c
+             WHERE c.id = $3 AND c.company_id = $4
+               AND ($2 = 'all' OR NOT EXISTS (
+                   SELECT 1 FROM (
+                       SELECT c.owner_id
+                       UNION ALL
+                       SELECT owner_id FROM finance_estimate WHERE customer_id = $3 AND company_id = $4
+                       UNION ALL
+                       SELECT owner_id FROM finance_invoice WHERE customer_id = $3 AND company_id = $4
+                   ) owners
+                   WHERE owners.owner_id <> $1 AND NOT ($2 = 'team' AND EXISTS (
+                       SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                       WHERE a.person_id = $1 AND b.person_id = owners.owner_id
+                   ))
+               ))
+         ), estimates AS (
+             SELECT id, created_at, status, currency, gross_minor AS total_minor, valid_until::text, note
+             FROM finance_estimate WHERE company_id = $4 AND customer_id = $3
+             ORDER BY created_at, id LIMIT $5
+         ), invoices AS (
+             SELECT id, created_at, kind, status, number, currency, gross_minor AS total_minor, bill_to
+             FROM finance_invoice WHERE company_id = $4 AND customer_id = $3
+             ORDER BY created_at, id LIMIT $5
+         ), emails AS (
+             SELECT e.id, e.created_at, e.invoice_id AS invoice, e.to_address AS recipient, e.status
+             FROM finance_invoice_email e JOIN invoices i ON i.id = e.invoice_id
+             ORDER BY e.created_at, e.id LIMIT $5
+         )
+         SELECT CASE WHEN (SELECT count(*) FROM estimates) = $5
+                       OR (SELECT count(*) FROM invoices) = $5
+                       OR (SELECT count(*) FROM emails) = $5 THEN NULL
+             ELSE json_build_object(
+                 'customer', customer,
+                 'estimates', (SELECT coalesce(json_agg(to_jsonb(e) - 'created_at' ORDER BY e.created_at, e.id), '[]') FROM estimates e),
+                 'invoices', (SELECT coalesce(json_agg(to_jsonb(i) - 'created_at' ORDER BY i.created_at, i.id), '[]') FROM invoices i),
+                 'emails', (SELECT coalesce(json_agg(json_build_object(
+                     'id', e.id, 'invoice', e.invoice, 'to', e.recipient, 'status', e.status
+                 ) ORDER BY e.created_at, e.id), '[]') FROM emails e)
+             )::text END
+         FROM customer",
     )
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
     .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let invoices: Vec<ExportInvoice> = sqlx::query_as(
-        "SELECT id, kind, status, number, currency, gross_minor, bill_to
-             FROM finance_invoice WHERE customer_id = $1 ORDER BY created_at, id",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let emails: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT e.id, e.invoice_id::text, e.to_address, e.status
-         FROM finance_invoice_email e JOIN finance_invoice i ON i.id = e.invoice_id
-         WHERE i.customer_id = $1 ORDER BY e.created_at, e.id",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
+    .bind(company)
+    .bind(EXPORT_ROW_LIMIT + 1)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ActionError::NotFound)?
+    .ok_or(ActionError::TooLarge)?;
     tx.commit().await?;
-    Ok(json!({
-        "customer": customer,
-        "estimates": estimates.iter().map(|e| json!({
-            "id": e.0, "status": e.1, "currency": e.2, "total_minor": e.3,
-            "valid_until": e.4, "note": e.5,
-        })).collect::<Vec<_>>(),
-        "invoices": invoices.iter().map(|i| json!({
-            "id": i.0, "kind": i.1, "status": i.2, "number": i.3, "currency": i.4,
-            "total_minor": i.5, "bill_to": i.6,
-        })).collect::<Vec<_>>(),
-        "emails": emails.iter().map(|e| json!({
-            "id": e.0, "invoice": e.1, "to": e.2, "status": e.3,
-        })).collect::<Vec<_>>(),
-    }))
+    serde_json::from_str(&payload).map_err(|_| ActionError::Storage)
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]

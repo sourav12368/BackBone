@@ -139,8 +139,21 @@ expect_app_refused() {
         echo "Expected refusal for $label, but query succeeded" >&2
         exit 1
     fi
-    if [[ "$err" != *"payroll run"* && "$err" != *"violates check constraint"* ]]; then
+    if [[ "$err" != *"payroll run"* && "$err" != *"payroll export"* && "$err" != *"violates check constraint"* ]]; then
         echo "Expected a payroll guard to refuse $label, got: $err" >&2
+        exit 1
+    fi
+}
+
+# The statement must fail with an error that contains the given text.
+expect_app_error() {
+    local label=$1 text=$2 sql=$3 err
+    if err=$("$real_psql" -XAt -v ON_ERROR_STOP=1 --username app --dbname postgres -c "$sql" 2>&1); then
+        echo "Expected an error for $label, but the statement succeeded" >&2
+        exit 1
+    fi
+    if [[ "$err" != *"$text"* ]]; then
+        echo "Expected '$text' for $label, got: $err" >&2
         exit 1
     fi
 }
@@ -202,6 +215,32 @@ verify_outbox_grants() {
     expect_app_denied "outbox INSERT state" "INSERT INTO outbox_message (id, created_by, company_id, recipient_id, template, payload_enc, state) VALUES (gen_random_uuid(), '$person_id', '$company_id', '$person_id', 'approval_link', '\\x00', 'sent');"
     expect_app_denied "outbox TRUNCATE" "TRUNCATE outbox_message;"
     run_app_sql "DELETE FROM outbox_message WHERE id = '$id';" >/dev/null
+}
+
+verify_staff_invitation_grants() {
+    local msg_id="00000000-0000-4000-8000-0000000000f1"
+    local invited_id="00000000-0000-4000-8000-0000000000f2"
+    run_app_sql "INSERT INTO person (id, created_by, company_id, name, email, status)
+                 VALUES ('$invited_id', '$person_id', '$company_id', 'Invited Test', 'invited-grant@example.invalid', 'invited');" >/dev/null
+    run_app_sql "INSERT INTO outbox_message (id, created_by, company_id, recipient_id, template, payload_enc)
+                 VALUES ('$msg_id', '$person_id', '$company_id', '$invited_id', 'staff_invitation', '\\x'::bytea);" >/dev/null
+    run_app_sql "INSERT INTO staff_invitation (person_id, message_id, created_by)
+                 VALUES ('$invited_id', '$msg_id', '$person_id');" >/dev/null
+    run_app_sql "UPDATE staff_invitation SET proof = decode(repeat('ab', 32), 'hex'), seed_enc = '\\x01'::bytea, expires_at = clock_timestamp() + interval '15 minutes' WHERE person_id = '$invited_id';" >/dev/null
+    test "$(run_app_sql "SELECT count(*) FROM staff_invitation WHERE person_id = '$invited_id';")" = "1"
+    expect_app_denied "invitation UPDATE person" "UPDATE staff_invitation SET person_id = person_id;"
+    expect_app_denied "invitation UPDATE message" "UPDATE staff_invitation SET message_id = message_id;"
+    expect_app_denied "invitation UPDATE created_by" "UPDATE staff_invitation SET created_by = created_by;"
+    expect_app_denied "invitation TRUNCATE" "TRUNCATE staff_invitation;"
+    run_app_sql "INSERT INTO credential (id, created_by, person_id, password_hash)
+                 VALUES (gen_random_uuid(), '$invited_id', '$invited_id', 'synthetic-hash');" >/dev/null
+    run_app_sql "INSERT INTO totp (id, created_by, person_id, seed_enc, last_totp_step)
+                 VALUES (gen_random_uuid(), '$invited_id', '$invited_id', '\\x01'::bytea, 1);" >/dev/null
+    run_app_sql "DELETE FROM staff_invitation WHERE person_id = '$invited_id';" >/dev/null
+    run_app_sql "DELETE FROM outbox_message WHERE id = '$msg_id';" >/dev/null
+    run_app_sql "DELETE FROM credential WHERE person_id = '$invited_id';" >/dev/null
+    run_app_sql "DELETE FROM totp WHERE person_id = '$invited_id';" >/dev/null
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "DELETE FROM person WHERE id = '$invited_id';" >/dev/null
 }
 
 verify_role_deny_grants() {
@@ -294,7 +333,30 @@ verify_finance_grants() {
     run_app_sql "UPDATE finance_invoice_email SET status = 'failed', attempts = 1, error_code = 'x' WHERE id = '$email_id';" >/dev/null
     expect_app_denied "email kind UPDATE" "UPDATE finance_invoice_email SET kind = 'invoice' WHERE id = '$email_id';"
     expect_app_denied "reminder UPDATE" "UPDATE finance_reminder SET invoice_id = invoice_id;"
-    expect_app_denied "reminder DELETE" "DELETE FROM finance_reminder;"
+    expect_app_error "reminder DELETE outside retention" "finance.retention_refused" "DELETE FROM finance_reminder;"
+    expect_app_denied "retention history DELETE" "DELETE FROM finance_retention_run;"
+    expect_app_denied "retention history UPDATE" "UPDATE finance_retention_run SET reason='changed';"
+    test "$(run_app_sql "SELECT has_table_privilege('finance_retention_run','INSERT');")" = t
+    local run_rec_id
+    run_rec_id=$(run_app_sql "SELECT gen_random_uuid();")
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "INSERT INTO retention_rule (id, created_by, data_type, retention_days, in_force, enabled)
+        VALUES (gen_random_uuid(), '$person_id', 'finance_drafts', 36500, false, false)
+        ON CONFLICT (data_type) DO NOTHING;" >/dev/null
+    run_app_sql "INSERT INTO finance_retention_run (id, created_by, company_id, data_type, cut_off, record_count, reason)
+                 VALUES ('$run_rec_id', '$person_id', '$company_id', 'finance_drafts', current_date - 365, 0, 'Synthetic guard check');" >/dev/null
+    expect_app_error "retention history invalid category" "finance_retention_run_data_type_check" \
+        "INSERT INTO finance_retention_run (id, created_by, company_id, data_type, cut_off, record_count, reason)
+         VALUES (gen_random_uuid(), '$person_id', '$company_id', 'sessions', current_date - 365, 0, 'Wrong category');"
+    if "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c \
+        "UPDATE finance_retention_run SET reason = 'rewritten' WHERE id = '$run_rec_id';" >/dev/null 2>&1; then
+        echo "Expected finance_retention_run_guard to block UPDATE" >&2
+        exit 1
+    fi
+    if "$real_psql" -XAt -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c \
+        "DELETE FROM finance_retention_run WHERE id = '$run_rec_id';" >/dev/null 2>&1; then
+        echo "Expected finance_retention_run_guard to block DELETE" >&2
+        exit 1
+    fi
     expect_app_denied "reminder TRUNCATE" "TRUNCATE finance_reminder;"
     # Erasure: the customer's own columns and the email address may be cleared; nothing else.
     run_app_sql "UPDATE finance_customer SET name = 'Erased customer ' || left(id::text, 8), email = NULL, address = '', vat_number = NULL, erased_at = now(), updated_at = now() WHERE id = '$customer_id';" >/dev/null
@@ -523,6 +585,16 @@ verify_people_grants() {
     unset PGOPTIONS
 }
 
+# Put the payroll retention rules in force at 20 years, or back out of force at the seeded
+# 100 years, as the install's administrator would through core.retention_save.
+set_payroll_retention() {
+    local state=$1 days=36500
+    [[ "$state" == true ]] && days=7300
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres -c "INSERT INTO retention_rule (id, created_by, data_type, retention_days, in_force, enabled)
+        SELECT gen_random_uuid(), '$person_id', t, $days, $state, $state FROM unnest(ARRAY['payroll_runs', 'payroll_exports']) AS t
+        ON CONFLICT (data_type) DO UPDATE SET retention_days = $days, in_force = $state, enabled = $state;" >/dev/null
+}
+
 verify_payroll_grants() {
     # Row-level security (decision 0048): the app role sees only the company named here.
     export PGOPTIONS="-c app.company=$company_id"
@@ -547,17 +619,19 @@ verify_payroll_grants() {
     expect_app_denied "run INSERT status" \
         "INSERT INTO payroll_run (id, created_by, company_id, period, preparers, status) VALUES (gen_random_uuid(), '$person_id', '$company_id', '2027-02', ARRAY['$person_id']::uuid[], 'locked');"
     expect_app_denied "run UPDATE period" "UPDATE payroll_run SET period = '2027-03' WHERE id = '$run';"
-    expect_app_denied "run DELETE" "DELETE FROM payroll_run WHERE id = '$run';"
+    # DELETE is granted for retention erasure, but the triggers refuse every delete until the
+    # payroll_runs period is in force and the run is older than it: not even a draft goes.
+    expect_app_refused "run DELETE" "DELETE FROM payroll_run WHERE id = '$run';"
     expect_app_denied "run TRUNCATE" "TRUNCATE payroll_run;"
     run_app_sql "INSERT INTO payroll_run_input (id, created_by, company_id, run_id, person_id, name, value)
                  VALUES ('$inp', '$person_id', '$company_id', '$run', '$person_id', 'overtime_hours', 4);" >/dev/null
     run_app_sql "UPDATE payroll_run_input SET value = 5, updated_at = now() WHERE id = '$inp';" >/dev/null
-    expect_app_denied "input DELETE" "DELETE FROM payroll_run_input WHERE id = '$inp';"
+    expect_app_refused "input DELETE" "DELETE FROM payroll_run_input WHERE id = '$inp';"
     expect_app_denied "input UPDATE name" "UPDATE payroll_run_input SET name = 'x' WHERE id = '$inp';"
     run_app_sql "INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc)
                  VALUES ('$line', '$person_id', '$company_id', '$run', '$person_id', 1, decode('00', 'hex'));" >/dev/null
     expect_app_denied "line UPDATE" "UPDATE payroll_run_line SET workings_enc = decode('01', 'hex') WHERE id = '$line';"
-    expect_app_denied "line DELETE" "DELETE FROM payroll_run_line WHERE id = '$line';"
+    expect_app_refused "line DELETE" "DELETE FROM payroll_run_line WHERE id = '$line';"
     expect_app_denied "line TRUNCATE" "TRUNCATE payroll_run_line;"
     # The approver must differ from the preparers, and a run only moves forward.
     expect_app_refused "run skip review" "UPDATE payroll_run SET status = 'approved' WHERE id = '$run';"
@@ -587,7 +661,49 @@ verify_payroll_grants() {
     run_app_sql "INSERT INTO payroll_export (id, created_by, company_id, run_id, format, row_count)
                  VALUES ('$exp', '$person_id', '$company_id', '$run', 'provider_csv', 1);" >/dev/null
     expect_app_denied "export UPDATE" "UPDATE payroll_export SET row_count = 2 WHERE id = '$exp';"
-    expect_app_denied "export DELETE" "DELETE FROM payroll_export WHERE id = '$exp';"
+    expect_app_refused "export DELETE" "DELETE FROM payroll_export WHERE id = '$exp';"
+    expect_app_denied "erasure record UPDATE" "UPDATE payroll_retention_erasure SET reason = 'x';"
+    expect_app_denied "erasure record DELETE" "DELETE FROM payroll_retention_erasure;"
+
+    # Retention erasure (decision 0049). Before a period is in force the app can delete
+    # nothing, and the error says why. The rules start out of force (or absent).
+    expect_app_error "locked run DELETE before in force" "is locked and the payroll_runs retention period is not in force" \
+        "DELETE FROM payroll_run WHERE id = '$run';"
+    expect_app_error "line DELETE before in force" "removed only with a locked run" \
+        "DELETE FROM payroll_run_line WHERE id = '$line';"
+    expect_app_error "input DELETE before in force" "removed only with a locked run" \
+        "DELETE FROM payroll_run_input WHERE id = '$inp';"
+    expect_app_error "export DELETE before in force" "removed only after their retention period" \
+        "DELETE FROM payroll_export WHERE id = '$exp';"
+    # An old locked run with a line, an input and an export, seeded around the guards as the
+    # owner (a restore would do the same).
+    local oldrun="00000000-0000-4000-8000-000000000079"
+    "$real_psql" -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres >/dev/null <<SQL
+SET session_replication_role = replica;
+INSERT INTO payroll_run (id, created_by, company_id, period, status, preparers, approved_by, approved_at, locked_by, locked_at)
+    VALUES ('$oldrun', '$person_id', '$company_id', '2000-01', 'locked', ARRAY['$person_id']::uuid[], '$approver', now(), '$approver', now());
+INSERT INTO payroll_run_line (id, created_by, company_id, run_id, person_id, revision, workings_enc)
+    VALUES (gen_random_uuid(), '$person_id', '$company_id', '$oldrun', '$person_id', 1, decode('00', 'hex'));
+INSERT INTO payroll_run_input (id, created_by, company_id, run_id, person_id, name, value)
+    VALUES (gen_random_uuid(), '$person_id', '$company_id', '$oldrun', '$person_id', 'old', 1);
+INSERT INTO payroll_export (id, created_by, company_id, run_id, format, row_count, created_at)
+    VALUES (gen_random_uuid(), '$person_id', '$company_id', '$oldrun', 'provider_csv', 1, '2000-02-01');
+SQL
+    expect_app_error "old run DELETE before in force" "is locked and the payroll_runs retention period is not in force" \
+        "DELETE FROM payroll_run WHERE id = '$oldrun';"
+    set_payroll_retention true
+    # In force (20 years): the run from 2027 is too new, the run from 2000 is old enough.
+    expect_app_error "new run DELETE in force" "is locked and is not older than the retention period" \
+        "DELETE FROM payroll_run WHERE id = '$run';"
+    expect_app_error "new line DELETE in force" "removed only with a locked run" \
+        "DELETE FROM payroll_run_line WHERE id = '$line';"
+    expect_app_error "new export DELETE in force" "removed only after their retention period" \
+        "DELETE FROM payroll_export WHERE id = '$exp';"
+    expect_app_error "old run DELETE with children left" "violates foreign key constraint" \
+        "DELETE FROM payroll_run WHERE id = '$oldrun';"
+    run_app_sql "DELETE FROM payroll_export WHERE run_id = '$oldrun'; DELETE FROM payroll_run_line WHERE run_id = '$oldrun'; DELETE FROM payroll_run_input WHERE run_id = '$oldrun'; DELETE FROM payroll_run WHERE id = '$oldrun';" >/dev/null
+    test "$(run_app_sql "SELECT count(*) FROM payroll_run WHERE id IN ('$run', '$oldrun');")" = "1"
+    set_payroll_retention false
     run_app_sql "INSERT INTO payroll_run (id, created_by, company_id, period, preparers)
                  VALUES ('$run2', '$person_id', '$company_id', '2027-02', ARRAY['$person_id']::uuid[]);" >/dev/null
     # Cleanup bypasses the guard triggers, which only the database owner may do.
@@ -790,6 +906,7 @@ verify_scheduler_grants
 verify_file_grants
 verify_sign_in_lock_grants
 verify_outbox_grants
+verify_staff_invitation_grants
 verify_intake_grants
 # The projects migrations arrive with a later run (install order or an update).
 apply_plugin_migrations projects
@@ -841,7 +958,7 @@ GRANT INSERT, UPDATE, TRUNCATE ON role_deny TO app;
 GRANT ALL ON finance_recurring, finance_recurring_line TO app;
 GRANT ALL ON projects_project, projects_member, projects_task, projects_checklist_item, projects_comment, projects_time_log, projects_attachment TO app;
 GRANT ALL ON people_employee, people_attendance, people_leave_type, people_holiday, people_leave_balance, people_leave_request, people_approval_link, people_document TO app;
-GRANT ALL ON payroll_pay_item, payroll_salary, payroll_run, payroll_run_input, payroll_run_line, payroll_export TO app;
+GRANT ALL ON payroll_pay_item, payroll_salary, payroll_run, payroll_run_input, payroll_run_line, payroll_export, payroll_retention_erasure TO app;
 GRANT ALL ON intake_source, intake_delivery TO app;
 GRANT ALL ON leads_intake_target TO app;
 GRANT ALL ON leads_pipeline, leads_stage, leads_source, leads_lead, leads_duplicate, leads_contact TO app;
@@ -850,6 +967,7 @@ GRANT ALL ON reports_digest_schedule, reports_digest TO app;
 GRANT ALL ON whatsapp_setting, whatsapp_template, whatsapp_contact, whatsapp_message TO app;
 GRANT ALL ON my_work_duty, my_work_task_projection, my_work_occurrence, scheduler_delegation, file_object TO app;
 GRANT ALL ON outbox_message TO app;
+GRANT ALL ON staff_invitation TO app;
 GRANT ALL ON automation_rule, automation_run, automation_dead_letter TO app;
 GRANT UPDATE (file_quota_bytes) ON company TO app;
 SQL
@@ -859,6 +977,7 @@ verify_scheduler_grants
 verify_file_grants
 verify_sign_in_lock_grants
 verify_outbox_grants
+verify_staff_invitation_grants
 verify_intake_grants
 verify_duty_grants
 verify_occurrence_grants

@@ -59,6 +59,8 @@ In the rule form each step row has a kind: create a task (project, title, days),
 
 ## Screens
 
+Run history only shows rules belonging to the same company as the run. The failed-run list, count and dismissal also require the entry to match both the run and its rule. Inconsistent references are excluded before pagination.
+
 `crates/app/src/automation.rs` (in the app crate because the project choice comes from Projects): `/app/automation` (rules), `new` (add from a starting rule), `rule/<id>` (on or off), `history` and `dead` / `dead/<id>` (mark as seen). Forms post to `rule_from_template`, `rule_switch` and `dead_dismiss`, which run the plugin's own actions as the signed-in person. Tested with the real Projects call in `crates/app/src/automation_tests.rs`.
 
 `build` and `edit/<id>` is the rule editor: a name, when it starts (an event or an interval), up to three conditions (weekday or hour, a comparison and a number) and up to three create-a-task rows (project, title, days until due; the tasks are for the person saving). Rows are fixed numbered slots (`c1_field`, `s1_title` and so on). An empty slot is skipped and a half-filled one is refused, an unknown field is refused, and saving runs `automation.rule_save`, so the saver must be allowed to do every step and becomes the person the rule runs as.

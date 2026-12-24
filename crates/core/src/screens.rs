@@ -2,6 +2,75 @@
 //! the web crate renders it, so plugins never emit markup and every word comes from the
 //! brand kit's labels.
 use crate::actions::{ActionError, Ctx};
+
+/// Show the saved policy separately from the suggestion. The count must be typed afresh.
+pub fn retention_blocks(
+    blocks: &mut Vec<Block>,
+    kind: crate::actions::retention::DataType,
+    preview: Option<(i32, String, i64)>,
+) -> Result<(), ActionError> {
+    use crate::actions::retention::DataType::*;
+    blocks.push(Block::Heading(match kind {
+        FinanceInvoices => "retention-type-finance_invoices",
+        FinanceEmailAddresses => "retention-type-finance_email_addresses",
+        FinanceUnusedCustomers => "retention-type-finance_unused_customers",
+        FinanceDrafts => "retention-type-finance_drafts",
+        PayrollRuns => "retention-type-payroll_runs",
+        PayrollExports => "retention-type-payroll_exports",
+        _ => return Err(ActionError::Invalid),
+    }));
+    if let Some(days) = kind.suggested_days() {
+        blocks.push(Block::Value {
+            label: "retention-suggestion",
+            value: days.to_string(),
+        });
+    }
+    let Some((days, date, count)) = preview else {
+        blocks.push(Block::Text("gdpr-retention-not-in-force"));
+        return Ok(());
+    };
+    blocks.push(Block::Text("gdpr-retention-in-force"));
+    blocks.push(Block::Value {
+        label: "retention-saved-days",
+        value: days.to_string(),
+    });
+    blocks.push(Block::Value {
+        label: "retention-cutoff",
+        value: date,
+    });
+    blocks.push(Block::Value {
+        label: "retention-count",
+        value: count.to_string(),
+    });
+    if count > 0 {
+        blocks.push(Block::Form {
+            action: "retention_purge",
+            back: "retention".into(),
+            submit: "retention-purge",
+            fields: vec![
+                FormField {
+                    name: "data_type",
+                    label: "",
+                    help: None,
+                    kind: FieldKind::Hidden(kind.as_str().into()),
+                },
+                FormField {
+                    name: "confirm_count",
+                    label: "retention-confirm",
+                    help: None,
+                    kind: FieldKind::Text(String::new()),
+                },
+                FormField {
+                    name: "reason",
+                    label: "retention-reason",
+                    help: None,
+                    kind: FieldKind::Text(String::new()),
+                },
+            ],
+        });
+    }
+    Ok(())
+}
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{LazyLock, RwLock};
@@ -180,6 +249,36 @@ pub struct PendingUpload {
     pub name: String,
     pub staging_key: crate::upload::StagingKey,
     pub size_bytes: i64,
+}
+
+/// Write a generated download only after its newly created, private file has
+/// been unlinked. Even an error while writing must leave no named copy.
+pub fn write_private(
+    mut file: std::fs::File,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<std::fs::File, ActionError> {
+    use std::io::{Seek, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(unix)]
+    {
+        let opened = file.metadata().map_err(|_| ActionError::Storage)?;
+        let named = path.symlink_metadata().map_err(|_| ActionError::Storage)?;
+        if !opened.is_file() || opened.dev() != named.dev() || opened.ino() != named.ino() {
+            return Err(ActionError::Storage);
+        }
+    }
+    std::fs::remove_file(path).map_err(|_| ActionError::Storage)?;
+    // Refuse a second hard link or a path replacement during unlink.
+    #[cfg(unix)]
+    if file.metadata().map_err(|_| ActionError::Storage)?.nlink() != 0 {
+        return Err(ActionError::Storage);
+    }
+    file.write_all(bytes).map_err(|_| ActionError::Storage)?;
+    file.rewind().map_err(|_| ActionError::Storage)?;
+    Ok(file)
 }
 
 /// A ready file opened for reading.

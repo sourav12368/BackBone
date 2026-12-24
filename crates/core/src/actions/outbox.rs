@@ -14,14 +14,24 @@ const MAX_ATTEMPTS: i16 = 3;
 const SENT_DAYS: i32 = 30;
 const FAILED_DAYS: i32 = 90;
 const MAX_PATH: usize = 200;
+/// Limits for [`Template::Rendered`]. Subject, one newline and body must fit the field seal's
+/// 1024 plaintext bytes ([`crate::fields::MAX_PLAIN`]): 150 + 1 + 850 = 1001.
+pub const MAX_SUBJECT: usize = 150;
+pub const MAX_BODY: usize = 850;
 
 /// The closed set of messages a plugin may queue. Adding one needs a variant here, a value in
 /// the table's check constraint and a text in the worker's locale file.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Template {
+    /// Generated only while leasing a current invitation. Never accepted from a plugin.
+    Invitation { code: Zeroizing<String> },
     /// Tells the named approver there is a leave request to decide. Carries only the relative
     /// path (with the one-time token) of the page; the worker adds the site address.
     ApprovalLink { path_with_token: String },
+    /// Text the queuing plugin already wrote for the recipient, for example a digest. The
+    /// subject is one line without control characters; the body may use CRLF or LF line
+    /// breaks and no other control character. The worker sends it as it is.
+    Rendered { subject: String, body: String },
 }
 
 impl std::fmt::Debug for Template {
@@ -35,12 +45,15 @@ impl std::fmt::Debug for Template {
 impl Template {
     pub const fn key(&self) -> &'static str {
         match self {
+            Self::Invitation { .. } => "staff_invitation",
             Self::ApprovalLink { .. } => "approval_link",
+            Self::Rendered { .. } => "rendered",
         }
     }
 
-    fn validate(&self) -> Result<(), ActionError> {
+    pub(crate) fn validate(&self) -> Result<(), ActionError> {
         match self {
+            Self::Invitation { .. } => Err(ActionError::Denied),
             Self::ApprovalLink { path_with_token } => {
                 let ok = path_with_token.starts_with('/')
                     && !path_with_token.starts_with("//")
@@ -54,23 +67,55 @@ impl Template {
                     Err(ActionError::Invalid)
                 }
             }
-        }
-    }
-
-    fn payload(&self) -> Zeroizing<Vec<u8>> {
-        match self {
-            Self::ApprovalLink { path_with_token } => {
-                Zeroizing::new(path_with_token.as_bytes().to_vec())
+            Self::Rendered { subject, body } => {
+                let subject_ok = !subject.trim().is_empty()
+                    && subject.len() <= MAX_SUBJECT
+                    && !subject.chars().any(char::is_control);
+                let bytes = body.as_bytes();
+                let body_ok = !body.trim().is_empty()
+                    && body.len() <= MAX_BODY
+                    && body.char_indices().all(|(i, c)| match c {
+                        '\n' => true,
+                        // A carriage return only as half of a CRLF line break.
+                        '\r' => bytes.get(i + 1) == Some(&b'\n'),
+                        c => !c.is_control(),
+                    });
+                if subject_ok && body_ok {
+                    Ok(())
+                } else {
+                    Err(ActionError::Invalid)
+                }
             }
         }
     }
 
-    fn from_stored(key: &str, payload: &[u8]) -> Result<Self, ActionError> {
+    pub(crate) fn payload(&self) -> Zeroizing<Vec<u8>> {
+        match self {
+            Self::Invitation { .. } => Zeroizing::new(Vec::new()),
+            Self::ApprovalLink { path_with_token } => {
+                Zeroizing::new(path_with_token.as_bytes().to_vec())
+            }
+            // The subject has no line break, so the first one ends it.
+            Self::Rendered { subject, body } => {
+                Zeroizing::new(format!("{subject}\n{body}").into_bytes())
+            }
+        }
+    }
+
+    pub(crate) fn from_stored(key: &str, payload: &[u8]) -> Result<Self, ActionError> {
         let template = match key {
             "approval_link" => Self::ApprovalLink {
                 path_with_token: String::from_utf8(payload.to_vec())
                     .map_err(|_| ActionError::Storage)?,
             },
+            "rendered" => {
+                let text = String::from_utf8(payload.to_vec()).map_err(|_| ActionError::Storage)?;
+                let (subject, body) = text.split_once('\n').ok_or(ActionError::Storage)?;
+                Self::Rendered {
+                    subject: subject.to_owned(),
+                    body: body.to_owned(),
+                }
+            }
             _ => return Err(ActionError::Invalid),
         };
         template.validate()?;
@@ -95,8 +140,35 @@ pub async fn queue(
     recipient: Uuid,
     template: &Template,
 ) -> Result<Uuid, ActionError> {
-    template.validate()?;
     let company = access.company_id(tx).await?;
+    insert(tx, access.actor, company, recipient, template).await
+}
+
+/// [`queue`] for a system action, which has no person and so no company of its own: the
+/// caller names the company (read from the rows it works on) and the recipient must belong
+/// to it. Refused for any caller but the system actor, so a person's action cannot pick a
+/// company.
+pub async fn queue_system(
+    access: &Access,
+    tx: &mut Tx<'_>,
+    company: Uuid,
+    recipient: Uuid,
+    template: &Template,
+) -> Result<Uuid, ActionError> {
+    if access.actor != system::ACTOR {
+        return Err(ActionError::Denied);
+    }
+    insert(tx, access.actor, company, recipient, template).await
+}
+
+async fn insert(
+    tx: &mut Tx<'_>,
+    created_by: Uuid,
+    company: Uuid,
+    recipient: Uuid,
+    template: &Template,
+) -> Result<Uuid, ActionError> {
+    template.validate()?;
     let usable = sqlx::query_scalar!(
         "SELECT email <> '' AS \"usable!\" FROM person
          WHERE id=$1 AND company_id=$2 AND status='active' AND anonymized_at IS NULL FOR SHARE",
@@ -114,7 +186,7 @@ pub async fn queue(
         "INSERT INTO outbox_message (id,created_by,company_id,recipient_id,template,payload_enc)
          VALUES ($1,$2,$3,$4,$5,$6)",
         id,
-        access.actor,
+        created_by,
         company,
         recipient,
         template.key(),
@@ -123,6 +195,32 @@ pub async fn queue(
     .execute(&mut **tx)
     .await?;
     Ok(id)
+}
+
+/// Where a queued message stands, as far as the queuing plugin needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Waiting, being sent, or waiting for another try.
+    Pending,
+    Sent,
+    Failed,
+}
+
+/// The state of one message of `company`, or `None` when there is no such message (it may
+/// have been cleaned up after 30 or 90 days). Reads only the state: no address, no payload.
+pub async fn status(pool: &PgPool, company: Uuid, id: Uuid) -> Result<Option<Status>, ActionError> {
+    let state = sqlx::query_scalar!(
+        "SELECT state FROM outbox_message WHERE id=$1 AND company_id=$2",
+        id,
+        company
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(state.map(|s| match s.as_str() {
+        "sent" => Status::Sent,
+        "failed" => Status::Failed,
+        _ => Status::Pending,
+    }))
 }
 
 /// A message leased to the worker, ready to send.
@@ -142,6 +240,8 @@ impl std::fmt::Debug for Delivery {
 
 #[derive(Serialize)]
 struct Claimed {
+    #[serde(skip)]
+    invitation: Option<Zeroizing<String>>,
     id: Uuid,
     lease: Uuid,
     email: String,
@@ -158,6 +258,13 @@ pub async fn claim(pool: &PgPool) -> Result<Option<Delivery>, ActionError> {
         Err(e) => return Err(e),
     };
     let lease = row.lease;
+    if let Some(code) = row.invitation {
+        return Ok(Some(Delivery {
+            email: Zeroizing::new(row.email),
+            template: Template::Invitation { code },
+            lease,
+        }));
+    }
     let opened = crate::fields::open(TABLE, COLUMN, row.id, &row.payload)
         .and_then(|plain| Template::from_stored(&row.template, &plain));
     match opened {
@@ -194,7 +301,8 @@ impl Action for Claim {
     ) -> Result<(Self::Output, Vec<Event>), ActionError> {
         let row = sqlx::query!(
             "SELECT m.id,m.recipient_id,m.attempts,m.template,m.payload_enc,m.state,p.email,
-                    (p.status='active' AND p.anonymized_at IS NULL AND p.email<>'' AND p.company_id=m.company_id) AS \"usable!\"
+                    (p.status=CASE WHEN m.template='staff_invitation' THEN 'invited' ELSE 'active' END
+                     AND p.anonymized_at IS NULL AND p.email<>'' AND p.company_id=m.company_id) AS \"usable!\"
              FROM outbox_message m JOIN person p ON p.id=m.recipient_id
              WHERE (m.state='queued' AND m.next_attempt<=clock_timestamp())
                 OR (m.state='sending' AND m.lease_until<=clock_timestamp())
@@ -215,6 +323,15 @@ impl Action for Claim {
         } else {
             None
         };
+        let invitation = if failure.is_none() && row.template == "staff_invitation" {
+            invitation::issue_code(tx, row.id, row.recipient_id).await?
+        } else {
+            None
+        };
+        let failure = failure.or_else(|| {
+            (row.template == "staff_invitation" && invitation.is_none())
+                .then_some("invitation_closed")
+        });
         if let Some(code) = failure {
             sqlx::query!(
                 "UPDATE outbox_message SET state='failed',lease=NULL,lease_until=NULL,payload_enc='\\x'::bytea,
@@ -243,6 +360,7 @@ impl Action for Claim {
         .await?;
         Ok((
             Some(Claimed {
+                invitation,
                 id: row.id,
                 lease,
                 email: row.email,

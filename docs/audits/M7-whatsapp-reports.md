@@ -14,6 +14,10 @@ Reviewed 8632509 (`milestone/M8`, which contains M7) on 2026-12-23 against the M
 | Token handling and per-company live sending | Pass | The token is sealed; the worker reads the settings of the message's own company, so a second company cannot send with the first one's token (decision 0046, point 15); `scenarios.rs:742` sends through the Graph seam only for a live company with a token, `:483` fails plainly without a sender. |
 | Least privilege | Pass | `scripts/check-role-grants.sh` covers whatsapp, reports and marketing consent grants. System runs use the closed `SYSTEM_ACTIONS` list (`crates/core/src/actions/system.rs`), now seven entries including the two finance runs. |
 
+## Local follow-up since the audit
+
+The opt-out notice and refusal landed in #428. The shared digest queue is in local commit `ac6763d` from #431. Both supersede the corresponding findings below. Languages and live delivery remain open.
+
 ## Findings
 
 | Severity | State | Evidence and fix |

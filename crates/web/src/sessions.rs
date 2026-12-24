@@ -27,17 +27,22 @@ use zeroize::Zeroizing;
 
 const COOKIE: &str = "__Host-session";
 const THEME_COOKIE: &str = "__Host-theme";
+const SIMPLE_COOKIE: &str = "__Host-simple";
 mod screens;
 pub mod shell;
 
 struct Auth {
     kit: Arc<backbone_core::brand::Kit>,
+    /// The same kit in the short, plain words of the simple view.
+    simple_kit: Arc<backbone_core::brand::Kit>,
     pool: PgPool,
     origin: String,
     key: Zeroizing<[u8; 32]>,
     limit: Mutex<Attempts>,
     requests: Mutex<Attempts>,
     confirmations: Mutex<Attempts>,
+    invite_starts: Mutex<Attempts>,
+    invite_completions: Mutex<Attempts>,
     exports: Mutex<Attempts>,
     erasures: Mutex<Attempts>,
     uploads: Mutex<Attempts>,
@@ -128,6 +133,11 @@ pub(crate) fn build(
             "/password-reset/confirm",
             get(screens::confirm).post(screens::change),
         )
+        .route(
+            "/accept-invite",
+            get(screens::invite_start_page).post(screens::invite_start),
+        )
+        .route("/accept-invite/complete", post(screens::invite_complete))
         .route("/gdpr/export", get(download_export))
         .route("/people/{id}/export", get(download_export_admin))
         .route(
@@ -149,6 +159,10 @@ pub(crate) fn build(
         .route("/admin/people", get(screens::people))
         .route("/admin/people/invite", post(screens::invite_person))
         .route(
+            "/admin/people/{id}/resend",
+            post(screens::resend_invitation),
+        )
+        .route(
             "/admin/people/{id}/deactivate",
             post(screens::deactivate_person),
         )
@@ -169,7 +183,10 @@ pub(crate) fn build(
         )
         .route("/admin/activity", get(screens::activity))
         .route("/admin/gdpr", get(screens::gdpr_tools))
-        .route("/admin/gdpr/retention", get(screens::gdpr_retention))
+        .route(
+            "/admin/gdpr/retention",
+            get(screens::gdpr_retention).post(screens::save_retention),
+        )
         .route("/app/{id}", get(screens::plugin_home))
         // A form without a `back` page is sent here, so it has to open the plugin home too.
         .route("/app/{id}/", get(screens::plugin_home))
@@ -178,7 +195,9 @@ pub(crate) fn build(
         .route("/assets/board.js", get(board_js))
         .route("/assets/theme.css", get(theme_css))
         .route("/assets/logo.png", get(logo_png))
+        .route("/favicon.ico", get(favicon))
         .route("/theme", post(switch_theme))
+        .route("/simple", post(switch_simple))
         .route("/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(8192));
     // A posted screen form can carry a pasted file (a CSV import is up to 1 MiB, and form
@@ -198,18 +217,24 @@ pub(crate) fn build(
         .layer(DefaultBodyLimit::max(
             backbone_core::upload::MAX_UPLOAD_BYTES as usize + 64 * 1024,
         ));
+    let simple_kit = kit
+        .reworded(include_str!("../locales/simple.toml"))
+        .map_err(io::Error::other)?;
     Ok(regular
         .merge(screen_form_routes)
         .merge(brand_routes)
         .merge(upload_routes)
         .with_state(Arc::new(Auth {
             kit,
+            simple_kit: Arc::new(simple_kit),
             pool,
             origin,
             key,
             limit: limit(),
             requests: limit(),
             confirmations: limit(),
+            invite_starts: limit(),
+            invite_completions: limit(),
             exports: limit(),
             erasures: limit(),
             uploads: limit(),
@@ -255,6 +280,18 @@ async fn board_js() -> Response {
         include_str!("board.js"),
     )
         .into_response()
+}
+
+async fn favicon(state: State<Arc<Auth>>, headers: HeaderMap) -> Result<Response, StatusCode> {
+    let response = logo_png(state, headers).await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok((
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response());
+    }
+    Ok(response)
 }
 
 async fn logo_png(
@@ -389,7 +426,7 @@ async fn sign_in(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     form: Result<Form<Credentials>, FormRejection>,
-) -> Result<Response, StatusCode> {
+) -> Result<(Response, &'static str), StatusCode> {
     same_origin(&headers, &auth.origin)?;
     let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
     let password = Zeroizing::new(input.password);
@@ -405,7 +442,12 @@ async fn sign_in(
     let token = sessions::sign_in(&auth.pool, &auth.key, &input.email, password, code)
         .await
         .map_err(failure)?;
-    Ok(cookie(&token, 28800))
+    let destination = match sessions::digest(&token) {
+        _ if look_cookies(&headers).simple => "/menu",
+        Ok(hash) if sessions::admin_rights(&auth.pool, &hash).await.settings => "/settings/region",
+        _ => "/menu",
+    };
+    Ok((cookie(&token, 28800), destination))
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, StatusCode> {
@@ -431,11 +473,15 @@ fn token(headers: &HeaderMap) -> Result<&str, StatusCode> {
     cookie_value(headers, COOKIE)?.ok_or(StatusCode::UNAUTHORIZED)
 }
 
-pub(super) fn theme_cookie(headers: &HeaderMap) -> Option<shell::Theme> {
-    cookie_value(headers, THEME_COOKIE)
-        .ok()
-        .flatten()
-        .and_then(shell::Theme::from_value)
+/// How this browser asked to see the pages. Whether the person may use the simple view is
+/// decided when a page is drawn.
+pub(super) fn look_cookies(headers: &HeaderMap) -> shell::Look {
+    let value = |name| cookie_value(headers, name).ok().flatten();
+    shell::Look {
+        theme: value(THEME_COOKIE).and_then(shell::Theme::from_value),
+        simple: value(SIMPLE_COOKIE) == Some("on"),
+        rights: Default::default(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -489,6 +535,45 @@ async fn switch_theme(
         [
             (header::SET_COOKIE, cookie),
             (header::LOCATION, location),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleForm {
+    simple: String,
+}
+
+/// Turn the owner's simple view on or off for this browser, then show the menu it changes.
+async fn switch_simple(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<SimpleForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let hash = session_hash(&headers)?;
+    if !sessions::admin_rights(&auth.pool, &hash).await.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let seconds = match input.simple.as_str() {
+        "on" => 31_536_000,
+        "off" => 0,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let cookie = HeaderValue::from_str(&format!(
+        "{SIMPLE_COOKIE}={}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={seconds}",
+        input.simple
+    ))
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::LOCATION, HeaderValue::from_static("/menu")),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
     )

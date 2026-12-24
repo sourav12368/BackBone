@@ -84,6 +84,14 @@ fn status_label(status: &str) -> &'static str {
     }
 }
 
+fn scope_name(scope: backbone_core::actions::Scope) -> &'static str {
+    match scope {
+        backbone_core::actions::Scope::Own => "own",
+        backbone_core::actions::Scope::Team => "team",
+        backbone_core::actions::Scope::All => "all",
+    }
+}
+
 /// Whether the reader may see rows made by `creator`.
 async fn sees(
     access: &Access,
@@ -106,99 +114,131 @@ pub async fn list_rules(ctx: &Ctx<'_>) -> Result<Vec<RuleLine>, ActionError> {
     let (mut tx, access, company) = begin(ctx).await?;
     let rows: Vec<(Uuid, String, bool, Uuid)> = sqlx::query_as(
         "SELECT id, name, enabled, created_by FROM automation_rule
-         WHERE company_id=$1 ORDER BY created_at, id",
+         WHERE company_id=$1
+           AND ($3='all' OR created_by=$2
+                OR ($3='team' AND EXISTS (
+                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                    WHERE a.person_id=$2 AND b.person_id=automation_rule.created_by)))
+         ORDER BY created_at, id",
     )
     .bind(company)
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
     .fetch_all(&mut *tx)
     .await?;
-    let mut out = Vec::new();
-    for (id, name, enabled, runs_as) in rows {
-        if sees(&access, runs_as, &mut tx).await? {
-            out.push(RuleLine {
-                id,
-                name,
-                enabled,
-                runs_as,
-            });
-        }
-    }
-    Ok(out)
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, enabled, runs_as)| RuleLine {
+            id,
+            name,
+            enabled,
+            runs_as,
+        })
+        .collect())
 }
 
 pub async fn run_history(ctx: &Ctx<'_>) -> Result<Vec<RunLine>, ActionError> {
     let (mut tx, access, company) = begin(ctx).await?;
-    let rows: Vec<RunColumns> =
-        sqlx::query_as(
-            "SELECT r.id, r.rule_id, u.name, u.created_by, to_char(r.created_at AT TIME ZONE (SELECT timezone FROM company WHERE id=$1), 'YYYY-MM-DD HH24:MI'),
-                    r.status, r.outcome, r.error_code
-             FROM automation_run r JOIN automation_rule u ON u.id = r.rule_id
-             WHERE r.company_id=$1 ORDER BY r.created_at DESC, r.id DESC LIMIT $2",
-        )
-        .bind(company)
-        .bind(HISTORY_LIMIT)
-        .fetch_all(&mut *tx)
-        .await?;
-    let mut out = Vec::new();
-    for (id, rule_id, rule_name, runs_as, when, status, outcome, error) in rows {
-        if !sees(&access, runs_as, &mut tx).await? {
-            continue;
-        }
-        let steps = outcome
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|s| StepLine {
-                        action_label: action_label(s["action"].as_str().unwrap_or_default()),
-                        outcome_label: outcome_label(s["outcome"].as_str().unwrap_or("failed")),
+    let rows: Vec<RunColumns> = sqlx::query_as(
+        "SELECT r.id, r.rule_id, u.name, u.created_by,
+                to_char(r.created_at AT TIME ZONE c.timezone, 'YYYY-MM-DD HH24:MI'),
+                r.status, r.outcome, r.error_code
+         FROM automation_run r
+         JOIN automation_rule u ON u.id = r.rule_id AND u.company_id = r.company_id
+         JOIN company c ON c.id = r.company_id
+         WHERE r.company_id=$1
+           AND ($4='all' OR u.created_by=$3
+                OR ($4='team' AND EXISTS (
+                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                    WHERE a.person_id=$3 AND b.person_id=u.created_by)))
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT $2",
+    )
+    .bind(company)
+    .bind(HISTORY_LIMIT)
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, rule_id, rule_name, _, when, status, outcome, error)| {
+                let steps = outcome
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|s| StepLine {
+                                action_label: action_label(
+                                    s["action"].as_str().unwrap_or_default(),
+                                ),
+                                outcome_label: outcome_label(
+                                    s["outcome"].as_str().unwrap_or("failed"),
+                                ),
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(RunLine {
-            id,
-            rule_id,
-            rule_name,
-            when,
-            status_label: status_label(&status),
-            steps,
-            error_label: error.as_deref().map(outcome_label),
-        });
-    }
-    Ok(out)
+                    .unwrap_or_default();
+                RunLine {
+                    id,
+                    rule_id,
+                    rule_name,
+                    when,
+                    status_label: status_label(&status),
+                    steps,
+                    error_label: error.as_deref().map(outcome_label),
+                }
+            },
+        )
+        .collect())
 }
 
 pub async fn dead_letters(ctx: &Ctx<'_>) -> Result<Vec<DeadLetterLine>, ActionError> {
     let (mut tx, access, company) = begin(ctx).await?;
     let rows: Vec<(Uuid, Uuid, String, Uuid, String, String)> = sqlx::query_as(
         "SELECT d.id, d.rule_id, u.name, u.created_by,
-                to_char(d.created_at AT TIME ZONE (SELECT timezone FROM company WHERE id=$1), 'YYYY-MM-DD HH24:MI'), d.error_code
-         FROM automation_dead_letter d JOIN automation_rule u ON u.id = d.rule_id
+                to_char(d.created_at AT TIME ZONE c.timezone, 'YYYY-MM-DD HH24:MI'),
+                d.error_code
+         FROM automation_dead_letter d
+         JOIN automation_rule u ON u.id = d.rule_id AND u.company_id = d.company_id
+         JOIN automation_run a ON a.id = d.run_id AND a.company_id = d.company_id AND a.rule_id = d.rule_id
+         JOIN company c ON c.id = d.company_id
          WHERE d.company_id=$1 AND d.dismissed_at IS NULL
-         ORDER BY d.created_at DESC, d.id DESC LIMIT $2",
+           AND ($4='all' OR u.created_by=$3
+                OR ($4='team' AND EXISTS (
+                    SELECT 1 FROM active_team_member a JOIN active_team_member b USING (team_id)
+                    WHERE a.person_id=$3 AND b.person_id=u.created_by)))
+         ORDER BY d.created_at DESC, d.id DESC
+         LIMIT $2",
     )
     .bind(company)
     .bind(HISTORY_LIMIT)
+    .bind(access.actor)
+    .bind(scope_name(access.scope))
     .fetch_all(&mut *tx)
     .await?;
-    let mut out = Vec::new();
-    for (id, rule_id, rule_name, runs_as, when, code) in rows {
-        if sees(&access, runs_as, &mut tx).await? {
-            out.push(DeadLetterLine {
-                id,
-                rule_id,
-                rule_name,
-                when,
-                error_label: outcome_label(&code),
-            });
-        }
-    }
-    Ok(out)
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, rule_id, rule_name, _, when, code)| DeadLetterLine {
+            id,
+            rule_id,
+            rule_name,
+            when,
+            error_label: outcome_label(&code),
+        })
+        .collect())
 }
 
 /// For the screen and the tests: rules and dead letters need no session.
 pub async fn open_dead_letter_count(pool: &PgPool, company: Uuid) -> Result<i64, ActionError> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM automation_dead_letter WHERE company_id=$1 AND dismissed_at IS NULL",
+        "SELECT count(*) FROM automation_dead_letter d
+         JOIN automation_rule u ON u.id = d.rule_id AND u.company_id = d.company_id
+         JOIN automation_run a ON a.id = d.run_id AND a.company_id = d.company_id AND a.rule_id = d.rule_id
+         WHERE d.company_id=$1 AND d.dismissed_at IS NULL",
     )
     .bind(company)
     .fetch_one(pool)

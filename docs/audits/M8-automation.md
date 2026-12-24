@@ -13,6 +13,10 @@ Reviewed 8632509 (`milestone/M8`) on 2026-12-23 against the M8 definition in [BU
 | Loops and floods are bounded | Pass | A rule cannot trigger itself (loop guard in `guard.rs`); runs per minute are capped and only one stopped run a minute is recorded (#425); step keys are a hash of run and step (#425). |
 | Finance steps (payment reminder, amount owing) | Pass | Added in #420, tested in `crates/plugins/automation/src/actions/tests.rs` and `crates/app/src/automation_tests.rs`. |
 
+## Local follow-up since the audit
+
+Saving an existing task step keeps the assignee from the stored rule at that slot. New task steps use the editor. See `crates/app/src/automation.rs` and `automation_tests.rs`.
+
 ## Findings
 
 | Severity | State | Evidence and fix |

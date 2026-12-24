@@ -93,27 +93,50 @@ impl Action for Toggle {
     }
 }
 
+type MenuRow = (bool, Vec<String>, Vec<String>, Vec<String>);
+
 pub async fn menu(ctx: &Ctx<'_>) -> Result<Vec<&'static str>, ActionError> {
     let mut tx = ctx.pool.begin().await?;
     lock(false, &mut tx).await?;
-    sqlx::query_scalar!(
-        "SELECT p.id FROM session s JOIN person p ON p.id=s.person_id
-        WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp() AND p.status='active'
-        FOR SHARE OF s",
-        &ctx.session_hash[..]
+    // Resolve the active session, enabled plugins, and capability sets in one query
+    // (preserving the exact semantics of calling `access(id, "<id>.view", ...)` per plugin).
+    let row: Option<MenuRow> = sqlx::query_as(
+        "SELECT
+            EXISTS (
+                SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                WHERE pr.person_id = p.id AND r.superadmin
+            ),
+            COALESCE((SELECT array_agg(ps.plugin) FROM plugin_state ps WHERE ps.enabled), ARRAY[]::text[]),
+            COALESCE((SELECT array_agg(DISTINCT c.capability) FROM person_capability c
+                      WHERE c.person_id = p.id AND c.scope <> 'off'), ARRAY[]::text[]),
+            COALESCE((SELECT array_agg(DISTINCT c.capability) FROM person_capability c
+                      WHERE c.person_id = p.id AND c.scope = 'off'), ARRAY[]::text[])
+         FROM session s JOIN person p ON p.id = s.person_id
+         WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp() AND p.status = 'active'
+         FOR SHARE OF s",
     )
+    .bind(&ctx.session_hash[..])
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ActionError::Denied)?;
-    let mut visible = vec![];
+    .await?;
+    let (superadmin, enabled, allowed, denied) = row.ok_or(ActionError::Denied)?;
+    tx.commit().await?;
+    let mut visible = Vec::new();
     for id in registry().map_err(|_| ActionError::Storage)?.keys() {
-        match access(id, &format!("{id}.view"), ctx, &mut tx).await {
-            Ok(_) => visible.push(id.as_str()),
-            Err(ActionError::PluginDisabled | ActionError::Denied) => {}
-            Err(error) => return Err(error),
+        if !enabled.iter().any(|p| p == id) {
+            continue;
+        }
+        if superadmin {
+            visible.push(id.as_str());
+            continue;
+        }
+        let view_cap = format!("{id}.view");
+        if denied.iter().any(|c| c == &view_cap) {
+            continue;
+        }
+        if allowed.iter().any(|c| c == &view_cap) {
+            visible.push(id.as_str());
         }
     }
-    tx.commit().await?;
     Ok(visible)
 }
 

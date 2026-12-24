@@ -280,22 +280,26 @@ pub async fn project_detail(ctx: &Ctx<'_>, id: Uuid) -> Result<ProjectDetail, Ac
     })
 }
 
-/// Active people in the caller's company, by name, for member and assignee pickers. Needs
-/// `projects.edit`.
-pub async fn company_people(ctx: &Ctx<'_>) -> Result<Vec<(Uuid, String)>, ActionError> {
+/// Active teammates, plus existing members of a project the caller belongs to.
+pub async fn company_people(
+    ctx: &Ctx<'_>,
+    project: Option<Uuid>,
+) -> Result<Vec<(Uuid, String)>, ActionError> {
     let mut tx = ctx.pool.begin().await?;
     let access = authorize_read(ctx, "projects", "projects.edit", &mut tx).await?;
     let rows = sqlx::query!(
         "SELECT p.id, p.name FROM person p
          JOIN person me ON me.id = $1 AND me.company_id = p.company_id
          WHERE p.status = 'active' AND p.anonymized_at IS NULL
-         ORDER BY p.name, p.id LIMIT 500",
-        access.actor
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+         AND (EXISTS (SELECT FROM active_team_member a JOIN active_team_member b USING(team_id)
+             WHERE a.person_id=$1 AND b.person_id=p.id)
+          OR EXISTS (SELECT FROM projects_member a JOIN projects_member b USING(project_id)
+             JOIN projects_project pr ON pr.id=a.project_id
+             WHERE a.person_id=$1 AND b.person_id=p.id AND pr.id=$2 AND pr.company_id=me.company_id))
+         ORDER BY p.name,p.id LIMIT 500", access.actor, project
+    ).fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+    Ok(rows.into_iter().map(|row| (row.id, row.name)).collect())
 }
 
 /// The people on a project, owner included, for choosing a task's assignee. The caller must be

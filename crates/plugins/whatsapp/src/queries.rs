@@ -42,7 +42,7 @@ pub async fn conversations(ctx: &Ctx<'_>) -> Result<Vec<Conversation>, ActionErr
            FROM whatsapp_contact c
            JOIN company co ON co.id = c.company_id
            LEFT JOIN LATERAL (SELECT created_at, body FROM whatsapp_message
-                              WHERE contact_id = c.id ORDER BY created_at DESC, id DESC LIMIT 1) m ON true
+                              WHERE contact_id = c.id AND company_id = c.company_id ORDER BY created_at DESC, id DESC LIMIT 1) m ON true
            WHERE c.company_id = $1
            ORDER BY m.created_at DESC NULLS LAST, c.id
            LIMIT 200"#,
@@ -85,7 +85,7 @@ pub async fn thread(ctx: &Ctx<'_>, contact: Uuid) -> Result<Vec<Line>, ActionErr
                   m.direction, m.body, m.status
            FROM whatsapp_message m JOIN company co ON co.id = m.company_id
            WHERE m.contact_id = $1 AND m.company_id = $2
-           ORDER BY m.created_at, m.id LIMIT 500"#,
+           ORDER BY m.created_at DESC, m.id DESC LIMIT 500"#,
         contact,
         company
     )
@@ -94,6 +94,7 @@ pub async fn thread(ctx: &Ctx<'_>, contact: Uuid) -> Result<Vec<Line>, ActionErr
     tx.commit().await?;
     Ok(rows
         .into_iter()
+        .rev() // Display the newest 500 in chronological order.
         .map(|r| Line {
             at: r.at,
             inbound: r.direction == "in",

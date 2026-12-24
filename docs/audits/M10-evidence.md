@@ -4,6 +4,99 @@ Measured on `milestone/M8` plus PR 408, from a cloud container with 4 shared cor
 restricted `app` database role. Nothing here replaces the independent assessment (#214), which
 needs the owner.
 
+## Offline reconciliation against BUILD.md (#215)
+
+The original measurements below predate the follow-up. The local comparison starts
+at `662897b` and includes #431, #432 with core migration 0030 and the payroll
+export from `53101b0`. No live service or release was tested.
+
+| Milestone | Verdict and remaining evidence |
+| --- | --- |
+| M0 | Local workspace builds. Hosted CI remains unverified. |
+| M1 | Built. Owner sign-off withheld. Keep #90 open for the export design. |
+| M2 | Invitation delivery through a test transport, activation and first login covered locally. Live SMTP delivery still needs verification. |
+| M3 | Built. Picker and duty grant changes covered locally. |
+| M4 | Built with stand-in Graph coverage. Live lead delivery unverified. |
+| M5 | Built. Payroll removal tested locally. Periods await owner approval. |
+| M6 | Built. Manual finance removal tested locally. Keep #373 and the batch event decision open. |
+| M7 | Built. Digest uses the outgoing queue. Confirm STOP languages, templates, Meta and relay delivery. |
+| M8 | Built. Assignee preservation covered locally. Await review of the combined changes. |
+| M9 | Unproven. Run installer, release, upgrade, recovery, scanner, proxy and monitoring drills on an isolated host. |
+| M10 | Partial. Recheck browser performance after favicon and CSS cache changes. The earlier 496 ms p95 misses the 300 ms target. Repeat with 200 clients on a representative server and complete independent assessment. |
+
+### Proxy boundary (#83 and #84)
+
+The HTTP test `sign_in_and_reset_use_the_socket_peer_until_proxy_trust_is_configured`
+varies the forwarded header and socket peer independently. Only the socket peer
+separates the buckets. A shared proxy can therefore throttle unrelated users.
+Process counters are lost on restart. The database account lockout in 0047 survives.
+Keep both issues open until a trusted forwarding boundary is specified and tested
+through Caddy. Do not trust an arbitrary client header.
+
+### Integration review after 42f3d47
+
+The invitation flow uses migration 0031. See `crates/core/src/actions/invitation.rs`
+for expiry, concurrent acceptance, rollback, cancellation and replay tests.
+`crates/web/src/http_tests.rs` exercises an invited employee using the restricted
+database role. The mail worker uses a synthetic transport in tests. No live inbox
+or browser was exercised.
+
+The three security findings from `6317dd6` were reproduced locally against
+`1f97521` and resolved in `071d68b`. The four database regression tests failed
+before the fix. A separate probe of both original download write sequences
+returned success and wrote nine synthetic bytes after unlink failed. The seven
+new regression tests in `b32dba3` and `cb43a7d` passed together after integration.
+
+| Severity | Finding and disposition | Verification |
+| --- | --- | --- |
+| High | Fixed. `crates/plugins/finance/src/queries.rs:543–607` checks the customer and every document owner in the same statement. If any are outside scope the entire export returns NotFound, including invoice recipients. | `crates/plugins/finance/src/actions/erase/tests.rs:301–401` checks Own, Team, archived teams, All and 10,000 versus 10,001 rows. |
+| Medium | Fixed. `crates/core/src/screens.rs:256–283` refuses to write if unlink fails or another link remains on Unix. Finance and payroll call it at `crates/plugins/finance/src/screens.rs:1146` and `crates/plugins/payroll/src/screens.rs:1010`. | `crates/plugins/finance/src/screens/tests.rs:509` and `crates/plugins/payroll/src/screens/tests.rs:1098` check zero bytes on refusal, successful unlink and readable content after rewind. |
+| Medium | Fixed. `crates/plugins/automation/src/queries.rs:148,205–206,238–240` and `crates/plugins/automation/src/actions/rules.rs:280–282` require matching companies and consistent run and rule references. | `crates/plugins/automation/src/actions/tests.rs:898–925` checks history, open counts, valid controls and refused dismissal with no changes to records, audit or events. |
+| Low | Fixed. `app_css` in `crates/web/src/lib.rs` reads CSS from disk on every request in debug builds. Release builds still cache it. | Not covered by a test. |
+
+A second pass after `32babf8` found and fixed the following. The deployment changes
+were not run: no Docker host or Caddy build was available.
+
+| Severity | Finding and disposition | Verification |
+| --- | --- | --- |
+| High | Fixed. A queued digest was still sent after its reader lost `reports.view`, their scope narrowed or the schedule stopped. `still_allowed` in `crates/plugins/reports/src/actions.rs` recounts under the current scope at handoff. An email already handed to the outgoing queue is not rechecked. | `stale_digest_is_refused_after_scope_narrows_or_schedule_stops` and `revoked_reports_view_blocks_queued_whatsapp_before_dispatch` failed before the fix. |
+| Medium | Fixed. Login outcomes raced with lockout and erasure. `crates/core/src/actions/sessions.rs` now takes the person row lock before recording a failure or creating a session. | Regression tests added in `2e2cc45`. |
+| Medium | Fixed. Queued WhatsApp messages skipped the 24-hour window and template approval at send time, and joins did not compare companies. The inbox showed the oldest 500 messages instead of the newest. | `queued_replies_and_templates_need_current_window_or_approval` and `inbox_shows_latest_local_messages_and_refuses_mismatched_contacts`. |
+| Medium | Fixed. Invoice mail took a second pool connection while holding its claim, which could exhaust the pool. The row lock is still held while the relay accepts the message. | `invoice_mail_uses_the_claim_connection_for_company_lookup`. |
+| Low | Fixed. The My Work team screen read names without rechecking which staff the reader manages. | `team_screen_names_recheck_managed_staff_before_reading`. |
+| Medium | Changed, unverified. The proxy replaced the app's own content policy, and its limits missed the invitation, breach and DPIA paths. Production did not pass mail settings to the app, and the installer did not start the scanner. | Run `scripts/check-proxy.py` and `scripts/check-vps.sh` on a disposable host. |
+
+Antigravity reported a single local release run per load level from 42f3d47 to
+b3fd496. At 200 clients the p95 changed from 124 to 107 ms. At 50 clients it
+changed from 37 to 49 ms. These runs used one synthetic session on a Mac.
+`scripts/load-test.cjs:15–33` follows redirects, checks the final HTTP status and
+does not enforce the latency threshold. Repeat on representative infrastructure
+with a separate generator, authenticated page assertions and repeated samples.
+The earlier production target remains unproven.
+
+### Candidate issue reconciliation
+
+Check current titles and acceptance evidence before closing anything. Candidates from
+the saved inventory are M3 #136, #142–143, #145–146, #259, #329, #335–336,
+#360–361, M4 #147–158, #160–163 and #370–372, M5 #164–177, M6 #178–186,
+M7 #187–197, M8 #198–205 and M10 #208–213. Check #160–163 individually.
+Review #118 and draft #384 for supersession. Leave #278 for the owner.
+
+Keep #43, #80–88, #90, #206–207, #214–215 and #373 open. For #287 the
+lease fixtures now expire selected rows explicitly. For #306 the step-up fixtures
+avoid the end of the authenticator interval. For #332 test PDF font subsets and
+standalone action keys separately. Validate issue closure against the live tracker later.
+
+### Proposed follow-up for review against main
+
+**Add staff onboarding, manual retention controls and queued digest delivery**
+
+Review the local changes since `662897b` against the current base before publication.
+Check the two core migration numbers, app-role grants, refusal paths, confirmation
+counts and audit entries. Include the local test results with the review. Decision
+0049 is proposed. No periods are activated by this change. Confirm owner policy,
+branding and sign-off separately. No deployment or release approval is implied.
+
 ## 1. SECURITY.md controls and what checks them (#208)
 
 Status: **Tested** (an executable check runs in the local gate), **CI only** (needs Docker or a

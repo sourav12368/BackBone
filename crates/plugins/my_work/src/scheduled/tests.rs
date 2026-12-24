@@ -198,9 +198,16 @@ async fn a_changed_duty_or_a_withdrawn_go_ahead_creates_nothing(pool: PgPool) {
 async fn only_due_dates_that_have_arrived_may_run(pool: PgPool) {
     setup(&pool).await;
     let start = days_ago(&pool, 10).await;
+    // The day after the start, so the start itself is never one of the duty's dates.
+    let weekday = sqlx::query_scalar::<_, i32>("SELECT extract(isodow FROM now()::date - 9)::int")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
     let duty = run::<DutySave>(
         &ctx(&pool, &OWNER_HASH),
-        input(start.clone(), Cadence::Weekly { weekday: 1 }, true),
+        input(start.clone(), Cadence::Weekly { weekday }, true),
     )
     .await
     .unwrap();

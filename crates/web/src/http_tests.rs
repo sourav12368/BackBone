@@ -52,6 +52,10 @@ impl Call<'_> {
         self.accept = Some("application/json");
         self
     }
+    fn wants_html(mut self) -> Self {
+        self.accept = Some("text/html");
+        self
+    }
 }
 
 fn get<'a>(path: &'a str, cookie: Option<&'a str>) -> Call<'a> {
@@ -478,10 +482,19 @@ async fn every_state_changing_route_refuses_a_missing_foreign_null_or_duplicate_
             "/password-reset/confirm",
             "email=a%40b.invalid&code=00&totp=000000&password=x",
         ),
+        ("/accept-invite", "email=a%40b.invalid&code=00"),
+        (
+            "/accept-invite/complete",
+            "email=a%40b.invalid&challenge=00&totp=000000&password=x",
+        ),
         ("/gdpr/consent", "purpose=a&notice_version=v1"),
         ("/gdpr/consent/withdraw", "purpose=a"),
         ("/admin/brand", ""),
         ("/admin/people/invite", "name=A&email=a%40example.invalid"),
+        (
+            "/admin/people/00000000-0000-0000-0000-000000000009/resend",
+            "",
+        ),
         (
             "/admin/people/00000000-0000-0000-0000-000000000009/deactivate",
             "confirm=1",
@@ -563,6 +576,48 @@ async fn a_reset_request_looks_the_same_for_known_and_unknown_addresses(pool: Pg
     .await
     .unwrap();
     assert_eq!((requests, events), (1, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn sign_in_and_reset_use_the_socket_peer_until_proxy_trust_is_configured(pool: PgPool) {
+    let router = app(&pool);
+    testing::install_owner(&pool, KEY).await;
+    for route in ["/sign-in", "/password-reset"] {
+        for i in 0..62 {
+            let peer = SocketAddr::from(([192, 0, 2, if i == 61 { 2 } else { 1 }], 4000));
+            let email = if i >= 60 {
+                "owner".to_string()
+            } else {
+                format!("synthetic{i}")
+            };
+            let mut body = format!("email={email}%40example.invalid");
+            if route == "/sign-in" {
+                body.push_str("&password=invalid&code=000000");
+            }
+            let request = Request::post(route)
+                .extension(axum::extract::ConnectInfo(peer))
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", format!("198.51.100.{}", i + 1))
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            if route == "/sign-in" {
+                assert_eq!(response.status() == StatusCode::TOO_MANY_REQUESTS, i == 60);
+            } else {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                if i >= 60 {
+                    let issued: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM event WHERE kind='password.requested'",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    assert_eq!(issued, if i == 60 { 0 } else { 1 });
+                }
+            }
+        }
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -920,6 +975,9 @@ async fn brand_settings_update_reflects_in_shell_theme_and_logo_without_partial_
     assert!(body.contains(r#"value="Workspace""#));
     assert!(body.contains(r##"value="#005b50""##));
     assert_eq!(body.matches("<h1").count(), 1);
+    let (icon_status, icon_headers, _) = get_bytes(&app, "/favicon.ico", Some(&cookie)).await;
+    assert!(icon_status.is_success());
+    assert_eq!(icon_headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     let (logo_status, _, _) = get_bytes(&app, "/assets/logo.png", Some(&cookie)).await;
     assert_eq!(logo_status, StatusCode::NOT_FOUND);
     let (css_status, css_headers, css_bytes) =
@@ -1210,6 +1268,19 @@ async fn post_text(
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
+/// Wait out the end of a 30 second step so a fresh code stays valid for the request.
+async fn settle_step() {
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 30
+        > 24
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 async fn clear_step_up(pool: &PgPool, email: &str) {
     sqlx::query(
         "UPDATE totp SET last_totp_step = 0
@@ -1219,6 +1290,7 @@ async fn clear_step_up(pool: &PgPool, email: &str) {
     .execute(pool)
     .await
     .unwrap();
+    settle_step().await;
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -1227,6 +1299,7 @@ async fn people_management_lifecycle_safeguards_and_history_preservation(pool: P
 
     let app = app(&pool);
     let owner = testing::install_owner(&pool, KEY).await;
+    settle_step().await;
     let cookie = sign_in(&app, &owner, None).await;
     let owner_id: uuid::Uuid =
         sqlx::query_scalar("SELECT id FROM person WHERE email = 'owner@example.invalid'")
@@ -1889,6 +1962,67 @@ async fn theme_switch_and_dark_mode_css_persist_safely(pool: PgPool) {
     .await;
     assert_eq!(light_status, StatusCode::SEE_OTHER);
     assert_eq!(light_headers[header::LOCATION], "/settings/region");
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn simple_view_rewords_settings_for_the_owner_only(pool: PgPool) {
+    let router = app(&pool);
+    let owner = testing::install_owner(&pool, KEY).await;
+    let cookie = sign_in(&router, &owner, None).await;
+    let simple = format!("{cookie}; __Host-simple=on");
+
+    // Off: the full menu in normal words, with the switch.
+    let (_, full) = body_text(&router, "/menu", Some(&cookie)).await;
+    assert!(full.contains(r#"aria-checked="false""#) && full.contains("Roles and permissions"));
+    assert!(!full.contains("Your people"));
+
+    // The switch sets and clears its cookie; another value or another site changes nothing.
+    let form = |body: &'static str| post("/simple", Some(&cookie), vec![ORIGIN], body);
+    let (status, headers) = send(&router, form("simple=on")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::LOCATION], "/menu");
+    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.starts_with("__Host-simple=on; Secure; HttpOnly; SameSite=Strict;"));
+    let (_, headers) = send(&router, form("simple=off")).await;
+    assert!(
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let (status, headers) = send(&router, form("simple=maybe")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    let foreign = post(
+        "/simple",
+        Some(&cookie),
+        vec!["https://evil.invalid"],
+        "simple=on",
+    );
+    assert_eq!(send(&router, foreign).await.0, StatusCode::FORBIDDEN);
+
+    // On: icon cards without the switched-off tools, and settings pages in short words. The
+    // warning that erasure is final stays.
+    let (_, home) = body_text(&router, "/menu", Some(&simple)).await;
+    assert!(home.contains(r#"aria-checked="true""#) && home.contains("Your people"));
+    assert!(home.contains(r#"href="/admin/gdpr/retention""#));
+    assert!(!home.contains("/app/payroll/pay"));
+    let (_, roles) = body_text(&router, "/admin/roles", Some(&simple)).await;
+    assert!(roles.contains("Make a job type") && !roles.contains("Permission grid"));
+    let (_, privacy) = body_text(&router, "/admin/gdpr", Some(&simple)).await;
+    assert!(privacy.contains("You cannot undo this."));
+
+    // Someone who is not the owner cannot switch it on, and the cookie alone does nothing.
+    sqlx::query("DELETE FROM person_role")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, headers) = send(&router, form("simple=on")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    let (status, menu) = body_text(&router, "/menu", Some(&simple)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!menu.contains("Your people") && !menu.contains("/simple"));
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -4118,7 +4252,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         "No impact assessments recorded yet.",
         "8 processing activities recorded.",
         "No breaches recorded yet.",
-        "9 data types configured (0 in force).",
+        "15 data types configured (0 in force).",
         "No non-owner staff accounts are available to erase yet.",
         "You haven’t given consent for anything yet.",
     ] {
@@ -4144,7 +4278,8 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     ] {
         assert!(ret_html.contains(needle), "retention missing {needle}");
     }
-    assert!(!ret_html.contains("<form method=\"post\" action=\"/admin/gdpr"));
+    assert!(ret_html.contains("<form method=\"post\" action=\"/admin/gdpr/retention\""));
+    assert!(!ret_html.contains("value=\"2192\""));
     assert_eq!(snapshot(&pool).await, before_reads);
 
     // Owner CSV register downloads still work under deployed app role.
@@ -4181,6 +4316,20 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         send(&router, get("/gdpr/dpia-register.csv", Some(&owner_cookie))).await;
     assert_eq!(dpia_csv_status, StatusCode::OK);
 
+    let rule =
+        "data_type=sessions&retention_days=90&in_force=true&justification=Annual+privacy+review";
+    let save_rule = |cookie| post("/admin/gdpr/retention", Some(cookie), vec![ORIGIN], rule);
+    assert_eq!(
+        send(&router, save_rule(&owner_cookie)).await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        retention::history(&owner_ctx, retention::DataType::Sessions)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     // Populate a retention change, a breach, a held non-owner person and owner consent.
     retention::save(
         &owner_ctx,
@@ -4365,7 +4514,7 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
     assert_eq!(updated_status, StatusCode::OK);
     for needle in [
         "1 breaches recorded.",
-        "9 data types configured (1 in force).",
+        "15 data types configured (1 in force).",
         "4 non-owner staff accounts in the staff directory.",
         "1 currently under legal hold.",
         "1 active consent records (1 total).",
@@ -4382,6 +4531,10 @@ async fn gdpr_tools_and_retention_enforce_permissions_scopes_and_app_role_grants
         ("team/own scopes", &team_settings_cookie),
         ("roles only", &no_gdpr_cookie),
     ] {
+        assert_eq!(
+            send(&router, save_rule(cookie)).await.0,
+            StatusCode::FORBIDDEN
+        );
         for path in ["/admin/gdpr", "/admin/gdpr/retention"] {
             let (status, html) = body_text(&router, path, Some(cookie)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{label} {path}");
@@ -5169,5 +5322,233 @@ async fn every_response_carries_the_baseline_headers(pool: PgPool) {
         );
         assert!(policy.contains("default-src 'none'"), "{what}: {policy}");
         assert!(!policy.contains("unsafe"), "{what}: {policy}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn employee_invitation_accept_login_menu_and_resend_under_app_role(pool: PgPool) {
+    let owner = testing::install_owner(&pool, KEY).await;
+    let app_pool = deployed_app_pool(&pool).await;
+    let router = app(&app_pool);
+    let owner_cookie = sign_in(&router, &owner, None).await;
+
+    // Owner HTML login still lands on /settings/region.
+    sqlx::query("UPDATE totp SET last_totp_step = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let owner_login_body = format!(
+        "email={}&password={}&code={}",
+        owner.email.replace('@', "%40"),
+        owner.password,
+        owner.code()
+    );
+    let owner_login_req = post("/sign-in", None, vec![ORIGIN], &owner_login_body).wants_html();
+    let (owner_login_status, owner_login_headers) = send(&router, owner_login_req).await;
+    assert_eq!(owner_login_status, StatusCode::SEE_OTHER);
+    assert_eq!(owner_login_headers[header::LOCATION], "/settings/region");
+
+    // Owner invites an employee through the web form.
+    let email = "hire@example.invalid";
+    let (invite_status, invite_headers, invite_html) = send_bytes(
+        &router,
+        post(
+            "/admin/people/invite",
+            Some(&owner_cookie),
+            vec![ORIGIN],
+            "name=New+Hire&email=hire%40example.invalid",
+        ),
+    )
+    .await;
+    assert_eq!(invite_status, StatusCode::OK);
+    let invite_body = std::str::from_utf8(&invite_html).unwrap();
+    assert!(invite_body.contains("Resend invitation"));
+    assert_eq!(invite_headers[header::CACHE_CONTROL], "no-store");
+    let employee_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM person WHERE email = $1")
+        .bind(email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // First invitation code is claimed and invalidated when admin clicks resend.
+    let first_delivery = backbone_core::actions::outbox::claim(&app_pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_code = match &first_delivery.template {
+        backbone_core::actions::outbox::Template::Invitation { code } => code.to_string(),
+        _ => panic!("expected invitation"),
+    };
+    backbone_core::actions::outbox::finish_sent(&app_pool, first_delivery)
+        .await
+        .unwrap();
+    let (resend_status, _) = send(
+        &router,
+        post(
+            &format!("/admin/people/{employee_id}/resend"),
+            Some(&owner_cookie),
+            vec![ORIGIN],
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(resend_status, StatusCode::OK);
+    let (stale_status, _, _) = send_bytes(
+        &router,
+        post(
+            "/accept-invite",
+            None,
+            vec![ORIGIN],
+            &format!("email=hire%40example.invalid&code={first_code}"),
+        ),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::BAD_REQUEST);
+
+    // Worker claims the replacement invitation.
+    let second_delivery = backbone_core::actions::outbox::claim(&app_pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_code = match &second_delivery.template {
+        backbone_core::actions::outbox::Template::Invitation { code } => code.to_string(),
+        _ => panic!("expected replacement invitation"),
+    };
+    backbone_core::actions::outbox::finish_sent(&app_pool, second_delivery)
+        .await
+        .unwrap();
+
+    // GET /accept-invite renders step 1 with no-store.
+    let (page_status, page_headers, page_bytes) =
+        send_bytes(&router, get("/accept-invite", None)).await;
+    assert_eq!(page_status, StatusCode::OK);
+    assert_eq!(page_headers[header::CACHE_CONTROL], "no-store");
+    assert!(
+        std::str::from_utf8(&page_bytes)
+            .unwrap()
+            .contains("/accept-invite")
+    );
+
+    // Exchange code for setup challenge and one-time TOTP key.
+    let (start_status, start_headers, start_bytes) = send_bytes(
+        &router,
+        post(
+            "/accept-invite",
+            None,
+            vec![ORIGIN],
+            &format!("email=hire%40example.invalid&code={second_code}"),
+        ),
+    )
+    .await;
+    assert_eq!(start_status, StatusCode::OK);
+    assert_eq!(start_headers[header::CACHE_CONTROL], "no-store");
+    let start_html = std::str::from_utf8(&start_bytes).unwrap();
+    let between = |haystack: &str, left: &str, right: &str| {
+        let rest = haystack.split_once(left).unwrap().1;
+        rest.split_once(right).unwrap().0.to_owned()
+    };
+    let challenge = between(start_html, r#"name="challenge" value=""#, r#"""#);
+    let secret = between(start_html, "select-all\">", "</code>");
+
+    // Wrong TOTP refuses generically without echoing secret or challenge.
+    settle_step().await;
+    let wrong = if testing::totp_code(&secret) == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    let (bad_complete_status, _, bad_complete_bytes) = send_bytes(
+        &router,
+        post(
+            "/accept-invite/complete",
+            None,
+            vec![ORIGIN],
+            &format!(
+                "email=hire%40example.invalid&challenge={challenge}&totp={wrong}&password=employee-password-15"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(bad_complete_status, StatusCode::BAD_REQUEST);
+    let bad_html = std::str::from_utf8(&bad_complete_bytes).unwrap();
+    assert!(!bad_html.contains(&secret));
+    assert!(!bad_html.contains(&challenge));
+    assert!(bad_html.contains("Enter a new invitation code"));
+
+    // Complete setup with a valid TOTP and 15+ char password; no session cookie is issued yet.
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 30
+        > 24
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let otp = testing::totp_code(&secret);
+    let (done_status, done_headers) = send(
+        &router,
+        post(
+            "/accept-invite/complete",
+            None,
+            vec![ORIGIN],
+            &format!(
+                "email=hire%40example.invalid&challenge={challenge}&totp={otp}&password=employee-password-15"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(done_status, StatusCode::SEE_OTHER);
+    assert_eq!(done_headers[header::LOCATION], "/sign-in");
+    assert!(done_headers.get(header::SET_COOKIE).is_none());
+
+    // Immediate replay with the consumed TOTP step is refused.
+    let (replay_status, _) = send(
+        &router,
+        post(
+            "/sign-in",
+            None,
+            vec![ORIGIN],
+            &format!("email=hire%40example.invalid&password=employee-password-15&code={otp}"),
+        ),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+
+    // Next TOTP step signs the employee in and routes HTML login to /menu (no admin.settings needed).
+    // Let the authenticator advance naturally. Do not modify replay state.
+    let fresh = tokio::time::timeout(std::time::Duration::from_secs(65), async {
+        loop {
+            let next = testing::totp_code(&secret);
+            if next != otp {
+                break next;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("authenticator must advance");
+    let emp_login_body =
+        format!("email=hire%40example.invalid&password=employee-password-15&code={fresh}");
+    let emp_login = post("/sign-in", None, vec![ORIGIN], &emp_login_body).wants_html();
+    let (emp_status, emp_headers) = send(&router, emp_login).await;
+    assert_eq!(emp_status, StatusCode::SEE_OTHER);
+    assert_eq!(emp_headers[header::LOCATION], "/menu");
+    let emp_cookie = emp_headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (menu_status, menu_html) = body_text(&router, "/menu", Some(&emp_cookie)).await;
+    assert_eq!(menu_status, StatusCode::OK);
+    assert!(!menu_html.is_empty());
+    // No links to screens that would refuse this person.
+    for refused in ["/admin/", "/settings/region"] {
+        assert!(
+            !menu_html.contains(&format!("href=\"{refused}")),
+            "{refused}"
+        );
     }
 }

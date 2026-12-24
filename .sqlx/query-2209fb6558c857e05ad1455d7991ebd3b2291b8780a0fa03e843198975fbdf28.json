@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE reports_digest\n             SET status=CASE WHEN $2 THEN 'sent' ELSE 'failed' END,\n                 sent_at=CASE WHEN $2 THEN now() END, updated_at=now()\n             WHERE id=$1 AND status IN ('queued','handed_over')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2209fb6558c857e05ad1455d7991ebd3b2291b8780a0fa03e843198975fbdf28"
+}

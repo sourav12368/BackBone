@@ -17,6 +17,10 @@ Reviewed 8632509 (`milestone/M8`, which contains M6) on 2026-12-23 against the M
 
 Customer erasure on request keeps issued invoices and credit records (tax law) and clears the customer's own details, recipients and waiting emails (#424, migration 0007); customer data export exists. The grant added there (`UPDATE` on `finance_invoice_email.to_address`) is covered by `scripts/check-role-grants.sh`.
 
+## Local follow-up since the audit
+
+The send screen describes a queued message. Manual retention is implemented locally in `finance/src/actions/retention.rs` and migration 0008. #373 stays open for the owner's policy and review. The batch invoice event awaits a decision.
+
 ## Findings
 
 | Severity | State | Evidence and fix |

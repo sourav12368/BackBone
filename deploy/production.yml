@@ -25,6 +25,8 @@ services:
     environment:
       LISTEN_ADDR: 0.0.0.0:8080
       PUBLIC_ORIGIN: https://${DOMAIN:?}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_RELAY: ${SMTP_RELAY:-}
       BRAND_KIT: ${BRAND_KIT:?}
       # UNTESTED on a real Docker host: attachments (decisions 0034 and 0038). Without a scanner
       # the app refuses every upload, so a failing clamd fails closed.
@@ -75,6 +77,8 @@ services:
   recovery:
     image: install-recovery:local
     profiles: [ops]
+    # Only the backup job uses this, to read attachments that are private to the app user.
+    cap_add: [DAC_READ_SEARCH]
     environment:
       RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:?}
       RESTIC_PASSWORD_FILE: /run/repository

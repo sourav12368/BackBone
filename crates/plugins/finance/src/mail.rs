@@ -112,7 +112,7 @@ where
         };
         let message_id = format!("<{}@{}>", Uuid::now_v7(), from.email.domain());
         let outcome: Result<(), &'static str> = async {
-            let company = invoice_company(pool, invoice)
+            let company = invoice_company(&mut tx, invoice)
                 .await
                 .map_err(|_| "finance.mail_invoice")?;
             let (_, doc) = load_doc(&mut tx, company, invoice)

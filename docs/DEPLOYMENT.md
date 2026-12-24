@@ -168,7 +168,9 @@ Nightly encrypted database and file backups copied off the server; 30 daily and 
    mount. Escrow the password separately. Run `restic init` once on an empty
    repository. Never initialise a replacement after an access failure.
 3. Mount only the install's `brand/` and `files/` under `INSTALL_DATA`
-   (absolute path). Keep all keys outside both. Freeze file writes while
+   (absolute path). Attachments are readable only by the app user, so
+   `deploy/install.sh` gives its backup job `CAP_DAC_READ_SEARCH` and no other
+   added right. Keep all keys outside both. Freeze file writes while
    capturing the database and files. Set private `PGHOST`, `PGUSER` and
    `PGPASSFILE` for a complete dump of the postgres database. Schedule
    `deploy/backup.sh backup` nightly and before every update. Schedule
@@ -253,10 +255,10 @@ refused and nothing else changes.
   database without its objects leaves attachments that cannot be opened.
 - `SCAN_SOCKET`: the path of a clamd unix socket the app can reach. Every file is scanned
   before anyone can open it; with no scanner, a refusing one or one that takes over 30 seconds,
-  the upload is refused and the attachment is dropped (fails closed). No scanner ships in
-  `deploy/compose.yml`; running one (for example a clamd container sharing a socket volume)
-  and keeping its signatures current is the operator's job and a precondition for turning
-  uploads on.
+  the upload is refused and the attachment is dropped (fails closed). `deploy/compose.yml` and
+  `deploy/production.yml` run a clamd container sharing a socket volume, and the installer
+  starts it. This is untested on a real Docker host. Check the socket, signature updates and
+  an EICAR refusal before relying on uploads.
 
 The app releases reservations that never received bytes after an hour, and every ten minutes
 removes objects older than an hour that no attachment row points to (an upload that was

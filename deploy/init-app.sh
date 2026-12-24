@@ -40,6 +40,12 @@ GRANT UPDATE (password_hash, updated_at) ON credential TO app;
 GRANT DELETE ON session TO app;
 GRANT INSERT, UPDATE (updated_at) ON session TO app;
 GRANT SELECT (person_id, password_hash, created_at, updated_at) ON credential TO app;
+GRANT INSERT (id, created_by, person_id, password_hash) ON credential TO app;
+GRANT INSERT (id, created_by, person_id, seed_enc, last_totp_step) ON totp TO app;
+REVOKE ALL ON staff_invitation FROM app;
+GRANT SELECT, DELETE ON staff_invitation TO app;
+GRANT INSERT (person_id, message_id, created_by) ON staff_invitation TO app;
+GRANT UPDATE (proof, seed_enc, expires_at) ON staff_invitation TO app;
 GRANT SELECT (person_id, seed_enc, last_totp_step, created_at, updated_at), UPDATE (last_totp_step, updated_at) ON totp TO app;
 
 GRANT SELECT (id, created_at, created_by, kind, subject, processed_at, attempts) ON event TO app;
@@ -316,6 +322,11 @@ BEGIN
         EXECUTE 'GRANT SELECT (invoice_id, noted_at, created_by) ON finance_invoice_overdue TO app';
         EXECUTE 'GRANT INSERT (invoice_id, created_by) ON finance_invoice_overdue TO app';
     END IF;
+    IF to_regclass('public.finance_retention_run') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON finance_retention_run FROM app';
+        EXECUTE 'GRANT INSERT ON finance_retention_run TO app';
+        EXECUTE 'GRANT DELETE ON finance_customer, finance_estimate, finance_invoice, finance_payment, finance_reminder, finance_invoice_email, finance_invoice_overdue TO app';
+    END IF;
 END
 $$;
 
@@ -398,22 +409,30 @@ BEGIN
         EXECUTE 'GRANT SELECT (id, created_by, company_id, period, status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, created_at, updated_at) ON payroll_run TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, period, preparers) ON payroll_run TO app';
         EXECUTE 'GRANT UPDATE (status, revision, stale, preparers, calculated_at, submitted_at, approved_by, approved_at, locked_by, locked_at, line_count, gross_total, deduction_total, net_total, updated_at) ON payroll_run TO app';
+        EXECUTE 'GRANT DELETE ON payroll_run TO app';
     END IF;
     IF to_regclass('public.payroll_run_input') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON payroll_run_input FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, name, value, created_at, updated_at) ON payroll_run_input TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, name, value) ON payroll_run_input TO app';
         EXECUTE 'GRANT UPDATE (value, updated_at) ON payroll_run_input TO app';
+        EXECUTE 'GRANT DELETE ON payroll_run_input TO app';
     END IF;
     IF to_regclass('public.payroll_run_line') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON payroll_run_line FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, person_id, revision, workings_enc, created_at) ON payroll_run_line TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, person_id, revision, workings_enc) ON payroll_run_line TO app';
+        EXECUTE 'GRANT DELETE ON payroll_run_line TO app';
     END IF;
     IF to_regclass('public.payroll_export') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON payroll_export FROM app';
         EXECUTE 'GRANT SELECT (id, created_by, company_id, run_id, format, row_count, created_at) ON payroll_export TO app';
         EXECUTE 'GRANT INSERT (id, created_by, company_id, run_id, format, row_count) ON payroll_export TO app';
+        EXECUTE 'GRANT DELETE ON payroll_export TO app';
+    END IF;
+    IF to_regclass('public.payroll_retention_erasure') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON payroll_retention_erasure FROM app';
+        EXECUTE 'GRANT SELECT, INSERT ON payroll_retention_erasure TO app';
     END IF;
 END
 $$;
@@ -468,7 +487,8 @@ END
 $$;
 
 -- Reports digests: the schedule is edited in place and a digest is built once per period, then
--- only its status changes, and only through reports.digest_mark and the WhatsApp digest send.
+-- only its status changes, and only through reports.digest_mark, reports.digest_email_queue and
+-- the WhatsApp digest send.
 -- The app never deletes either, so DELETE is not granted.
 DO $$
 BEGIN
@@ -480,9 +500,9 @@ BEGIN
     END IF;
     IF to_regclass('public.reports_digest') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON reports_digest FROM app';
-        EXECUTE 'GRANT SELECT (id, created_by, schedule_id, period_start, period_end, counts, body, status, sent_at, created_at, updated_at) ON reports_digest TO app';
+        EXECUTE 'GRANT SELECT (id, created_by, schedule_id, period_start, period_end, counts, body, status, sent_at, outbox_message_id, created_at, updated_at) ON reports_digest TO app';
         EXECUTE 'GRANT INSERT (id, created_by, schedule_id, period_start, period_end, counts, body, status) ON reports_digest TO app';
-        EXECUTE 'GRANT UPDATE (status, sent_at, updated_at) ON reports_digest TO app';
+        EXECUTE 'GRANT UPDATE (status, sent_at, outbox_message_id, updated_at) ON reports_digest TO app';
     END IF;
 END
 $$;

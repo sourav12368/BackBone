@@ -12,6 +12,10 @@ Reviewed 8632509 (`milestone/M8`) on 2026-12-23 against the M9 definition in [BU
 | A restore test passes | Not verified | `deploy/backup.sh` (restic, `pg_restore --single-transaction`); `scripts/check-backup.sh`. Not run. |
 | Files added in this build | Info | `files-init` and `clamd` services in `deploy/compose.yml` and `deploy/production.yml` for attachments (#410). Marked untested in the files themselves; I only checked that the YAML parses and the shell script passes `bash -n`. |
 
+## Local follow-up since the audit
+
+BUILD.md now names the backup and restore scripts. This resolves the command-name finding only. Deployment drills remain open.
+
 ## Findings
 
 | Severity | State | Evidence and fix |

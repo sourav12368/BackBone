@@ -709,7 +709,12 @@ async fn connect_meta(ctx: &Ctx<'_>) -> Result<Screen, ActionError> {
                 "leads-connect-submit",
                 vec![
                     text("name", "leads-connect-name", ""),
-                    text("app_secret", "leads-meta-app-secret", ""),
+                    FormField {
+                        name: "app_secret",
+                        label: "leads-meta-app-secret",
+                        help: None,
+                        kind: FieldKind::Secret,
+                    },
                     choice(
                         "pipeline",
                         "leads-col-pipeline",

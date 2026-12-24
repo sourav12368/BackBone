@@ -1014,3 +1014,86 @@ async fn a_stopped_number_shows_no_send_forms_and_a_refusal_with_its_own_reason(
         Err(ActionError::Refused("whatsapp-refuse-opted-out"))
     );
 }
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn inbox_shows_latest_local_messages_and_refuses_mismatched_contacts(pool: PgPool) {
+    let s = setup(&pool).await;
+    foreign_company(&pool).await;
+    let body = inbound("447700900123", "wamid.301", "First");
+    receive(&pool, &key(), s.source, &body, &sign(&body))
+        .await
+        .unwrap();
+    let contact: Uuid = sqlx::query_scalar("SELECT id FROM whatsapp_contact")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO whatsapp_message(id,created_at,created_by,company_id,contact_id,direction,kind,body,status)
+        SELECT gen_random_uuid(),now()+n*interval '1 second',$1,$2,$3,'in','text',n::text,'received'
+        FROM generate_series(1,500) n")
+        .bind(AGENT).bind(COMPANY).bind(contact).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO whatsapp_message(id,created_at,created_by,company_id,contact_id,direction,kind,body,status,next_attempt)
+        VALUES (gen_random_uuid(),now()+interval '1 day',$1,$2,$3,'out','text','Other company','queued',now())")
+        .bind(AGENT).bind(Uuid::from_u128(0xa2)).bind(contact).execute(&pool).await.unwrap();
+    let app = as_app(&pool).await;
+    let agent = ctx(&app, &AGENT_HASH);
+    let list = crate::queries::conversations(&agent).await.unwrap();
+    assert_eq!(list[0].last_text.as_deref(), Some("500"));
+    let thread = crate::queries::thread(&agent, contact).await.unwrap();
+    assert_eq!(thread.len(), 500);
+    assert_eq!(thread[0].text, "1");
+    assert_eq!(thread[499].text, "500");
+    assert!(crate::outbound::claim_next(&app).await.unwrap().is_none());
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn queued_replies_and_templates_need_current_window_or_approval(pool: PgPool) {
+    let s = setup(&pool).await;
+    let body = inbound("447700900123", "wamid.302", "First");
+    receive(&pool, &key(), s.source, &body, &sign(&body))
+        .await
+        .unwrap();
+    let agent = ctx(&pool, &AGENT_HASH);
+    let contact = run::<OptIn>(
+        &agent,
+        opt_in_input(Number::new(&key(), "+44 7700 900123").unwrap()),
+    )
+    .await
+    .unwrap();
+    run::<Reply>(
+        &agent,
+        ReplyInput {
+            contact,
+            text: "Thank you".into(),
+        },
+    )
+    .await
+    .unwrap();
+    run::<SendTemplate>(
+        &agent,
+        TemplateInput {
+            contact,
+            template: s.template,
+            params: vec!["Ann".into()],
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE whatsapp_contact SET last_inbound_at=now()-interval '25 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE whatsapp_template SET status='rejected'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sender = StandIn::new();
+    assert!(!deliver_once(&pool, &key(), &sender).await.unwrap());
+    assert!(sender.sent().is_empty());
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM whatsapp_message WHERE status='failed' AND direction='out'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed, 2);
+}

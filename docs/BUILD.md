@@ -115,7 +115,7 @@ Sizes are rough guides for splitting work, not deadlines.
 
 ### M9. Deploy, backup, rollback
 
-- Multi-stage `deploy/Dockerfile`, `deploy/compose.yml` (app, db, Caddy), `deploy/install.sh` (idempotent), update with backup first, blue-green switch with health check, `backbone backup` and `backbone restore`, nightly encrypted backup, weekly restore test.
+- Multi-stage `deploy/Dockerfile`, `deploy/compose.yml` (app, db, Caddy), `deploy/install.sh` (idempotent), update with backup first, blue-green switch with health check, nightly encrypted `deploy/backup.sh backup`, weekly `deploy/backup.sh drill` and [disaster recovery](DEPLOYMENT.md#backups).
 
 **Done when**: on a fresh VM, install finishes with HTTPS; an update to a version with a new migration keeps the previous version working against it; rolling back takes one command; a restore test passes.
 

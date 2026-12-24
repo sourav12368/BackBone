@@ -18,11 +18,17 @@ pub enum DataType {
     ErasureRecords,
     ProcessingRegister,
     IntakeDeliveries,
+    FinanceInvoices,
+    FinanceEmailAddresses,
+    FinanceUnusedCustomers,
+    FinanceDrafts,
+    PayrollRuns,
+    PayrollExports,
 }
 
 impl DataType {
     /// Every data type, in the order the screens list them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 15] = [
         Self::StaffAccounts,
         Self::Sessions,
         Self::PasswordResetCodes,
@@ -32,6 +38,12 @@ impl DataType {
         Self::ErasureRecords,
         Self::ProcessingRegister,
         Self::IntakeDeliveries,
+        Self::FinanceInvoices,
+        Self::FinanceEmailAddresses,
+        Self::FinanceUnusedCustomers,
+        Self::FinanceDrafts,
+        Self::PayrollRuns,
+        Self::PayrollExports,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -45,6 +57,26 @@ impl DataType {
             Self::ErasureRecords => "erasure_records",
             Self::ProcessingRegister => "processing_register",
             Self::IntakeDeliveries => "intake_deliveries",
+            Self::FinanceInvoices => "finance_invoices",
+            Self::FinanceEmailAddresses => "finance_email_addresses",
+            Self::FinanceUnusedCustomers => "finance_unused_customers",
+            Self::FinanceDrafts => "finance_drafts",
+            Self::PayrollRuns => "payroll_runs",
+            Self::PayrollExports => "payroll_exports",
+        }
+    }
+
+    /// A period to show next to the rule as a suggestion, in days. It is never saved or
+    /// applied by itself: a rule stays out of force until someone saves a period.
+    pub const fn suggested_days(self) -> Option<i32> {
+        match self {
+            // Six years: the usual record-keeping period for tax records. The owner or their
+            // accountant must confirm it; it is a suggestion only.
+            Self::FinanceInvoices | Self::PayrollRuns => Some(2192),
+            Self::FinanceEmailAddresses => Some(2192),
+            Self::FinanceUnusedCustomers | Self::FinanceDrafts => Some(730),
+            Self::PayrollExports => Some(365),
+            _ => None,
         }
     }
 
@@ -208,6 +240,19 @@ pub async fn save(ctx: &Ctx<'_>, input: RetentionInput) -> Result<(), ActionErro
     run::<Save>(ctx, input).await
 }
 
+/// The period of a rule that is in force, in days. A rule that is not in force, or does not
+/// exist, is a `Conflict`: nothing may be erased under a period nobody has saved. Plugins
+/// call this inside their own erase action before they remove anything.
+pub async fn in_force_days(tx: &mut Tx<'_>, data_type: DataType) -> Result<i32, ActionError> {
+    sqlx::query_scalar::<_, i32>(
+        "SELECT retention_days FROM retention_rule WHERE data_type = $1 AND in_force FOR SHARE",
+    )
+    .bind(data_type.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ActionError::Conflict)
+}
+
 pub async fn list(ctx: &Ctx<'_>) -> Result<Vec<RetentionRule>, ActionError> {
     let mut tx = ctx.pool.begin().await?;
     let access = authorize_read(ctx, "core", "admin.settings", &mut tx).await?;
@@ -267,6 +312,18 @@ mod tests {
             DataType::try_from("Staff Accounts"),
             Err(ActionError::Invalid)
         );
+    }
+
+    #[test]
+    fn suggestions_are_only_for_records_a_period_could_apply_to() {
+        assert_eq!(DataType::FinanceInvoices.suggested_days(), Some(2192));
+        assert_eq!(DataType::PayrollRuns.suggested_days(), Some(2192));
+        assert_eq!(DataType::Sessions.suggested_days(), None);
+        for kind in DataType::ALL {
+            if let Some(days) = kind.suggested_days() {
+                assert!((1..=36500).contains(&days), "{kind}");
+            }
+        }
     }
 
     #[test]

@@ -16,6 +16,10 @@ Reviewed 8632509 (`milestone/M8`, which contains M3) on 2026-12-23 against the M
 
 Every table action binds to the actor's company and the least-privilege app grants are verified by `scripts/check-role-grants.sh` (My Work and Projects sections). Cross-plugin reads go through the closed `core::calls` list (decision 0041).
 
+## Local follow-up since the audit
+
+The member picker now uses active teammates or existing project members (`projects/src/queries.rs`, `company_people`). The new-duty screen checks the grant before showing the form (`app/src/my_work/duties.rs`).
+
 ## Findings
 
 | Severity | State | Evidence and fix |

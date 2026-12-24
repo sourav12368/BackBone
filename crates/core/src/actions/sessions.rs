@@ -5,12 +5,22 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore},
 };
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use totp_rs::{Algorithm, TOTP};
 use zeroize::Zeroizing;
 
-pub(super) static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+/// Password hashing is slow and memory-hungry on purpose, so only a few run at once.
+static HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+const HASH_WAIT: Duration = Duration::from_secs(5);
+
+/// Wait briefly for a turn to hash. A busy moment is a `Storage` retry, never a wrong password.
+pub(super) async fn hash_slot() -> Result<SemaphorePermit<'static>, ActionError> {
+    tokio::time::timeout(HASH_WAIT, HASH_SLOTS.acquire())
+        .await
+        .map_err(|_| ActionError::Storage)?
+        .map_err(|_| ActionError::Storage)
+}
 
 struct Proof {
     hash: Zeroizing<String>,
@@ -25,25 +35,81 @@ pub fn digest(token: &str) -> Result<[u8; 32], ActionError> {
     Ok(Sha256::digest(bytes.as_slice()).into())
 }
 
+/// The admin areas a person can open. Used only to choose what to show; every screen and
+/// action checks permission itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdminRights {
+    pub owner: bool,
+    /// `admin.people`, `admin.roles` and `admin.settings` for the whole company.
+    pub people: bool,
+    pub roles: bool,
+    pub settings: bool,
+}
+
+/// The admin rights of the live session identified by `token_hash`; none if it has ended.
+pub async fn admin_rights(pool: &PgPool, token_hash: &[u8; 32]) -> AdminRights {
+    let row: Option<(bool, Vec<String>)> = sqlx::query_as(
+        "SELECT
+             EXISTS (
+                 SELECT 1 FROM person_role pr JOIN role r ON r.id = pr.role_id
+                 WHERE pr.person_id = p.id AND r.superadmin
+             ),
+             ARRAY(
+                 SELECT c.capability FROM person_capability c
+                 WHERE c.person_id = p.id AND c.capability LIKE 'admin.%'
+                 GROUP BY c.capability
+                 HAVING bool_or(c.scope = 'all') AND NOT bool_or(c.scope = 'off')
+             )
+         FROM session s JOIN person p ON p.id = s.person_id
+         WHERE s.token_hash = $1 AND s.expires_at > clock_timestamp()
+           AND p.status = 'active' AND p.anonymized_at IS NULL",
+    )
+    .bind(token_hash.as_slice())
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_default();
+    let Some((owner, held)) = row else {
+        return AdminRights::default();
+    };
+    let has = |capability: &str| owner || held.iter().any(|c| c == capability);
+    AdminRights {
+        owner,
+        people: has("admin.people"),
+        roles: has("admin.roles"),
+        settings: has("admin.settings"),
+    }
+}
+
 /// Failures in one window that lock an account, the window, and how long the lock lasts
 /// (decision 0047). The in-memory limiter of decision 0017 still slows guessing within a
 /// minute; this part survives a restart.
 const LOCK_AFTER_FAILURES: i32 = 10;
 const LOCK_WINDOW_MINUTES: i32 = 15;
 
-async fn locked(pool: &PgPool, person: Uuid) -> Result<bool, ActionError> {
+async fn locked(tx: &mut Tx<'_>, person: Uuid) -> Result<bool, ActionError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT COALESCE(locked_until > clock_timestamp(), false) AS "locked!"
            FROM sign_in_lock WHERE person_id=$1"#,
         person
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await?
     .unwrap_or(false))
 }
 
 /// Count one failed sign-in for a known person; the tenth in a window locks the account.
 async fn record_failure(pool: &PgPool, person: Uuid) -> Result<(), ActionError> {
+    // The password check runs outside a transaction. Serialize both outcomes on
+    // the same person row as activation, sign-in and erasure, then recheck the
+    // account in a fresh statement before writing a failure.
+    let mut tx = pool.begin().await?;
+    let active = sqlx::query_scalar::<_,Uuid>(
+        "SELECT id FROM person WHERE id=$1 AND status='active' AND anonymized_at IS NULL FOR UPDATE"
+    ).bind(person).fetch_optional(&mut *tx).await?.is_some();
+    if !active || locked(&mut tx, person).await? {
+        tx.commit().await?;
+        return Ok(());
+    }
     sqlx::query!(
         "INSERT INTO sign_in_lock (id, created_by, person_id, failures)
          VALUES ($1, $2, $2, 1)
@@ -62,18 +128,19 @@ async fn record_failure(pool: &PgPool, person: Uuid) -> Result<(), ActionError> 
         LOCK_AFTER_FAILURES,
         LOCK_WINDOW_MINUTES
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-async fn clear_failures(pool: &PgPool, person: Uuid) -> Result<(), ActionError> {
+async fn clear_failures(tx: &mut Tx<'_>, person: Uuid) -> Result<(), ActionError> {
     sqlx::query!(
         "UPDATE sign_in_lock SET failures=0, locked_until=NULL, window_started_at=clock_timestamp(), updated_at=clock_timestamp()
          WHERE person_id=$1 AND (failures<>0 OR locked_until IS NOT NULL)",
         person
     )
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -88,7 +155,7 @@ pub async fn sign_in(
     if email.len() > 254 || password.len() > 1024 || code.len() != 6 {
         return Err(ActionError::Denied);
     }
-    let permit = HASH_SLOTS.try_acquire().map_err(|_| ActionError::Denied)?;
+    let permit = hash_slot().await?;
     let row = sqlx::query!(
         "SELECT p.id,c.password_hash,t.seed_enc FROM person p
         JOIN credential c ON c.person_id=p.id JOIN totp t ON t.person_id=p.id
@@ -115,9 +182,6 @@ pub async fn sign_in(
     })
     .await
     .map_err(|_| ActionError::Storage)??;
-    if locked(pool, actor).await? {
-        return Err(ActionError::Denied);
-    }
     if !password_ok {
         record_failure(pool, actor).await?;
         return Err(ActionError::Denied);
@@ -139,7 +203,6 @@ pub async fn sign_in(
         digest: digest(&token)?,
     };
     dispatch::<SignIn>(pool, Authority::Credentials(actor), input).await?;
-    clear_failures(pool, actor).await?;
     Ok(token)
 }
 
@@ -177,6 +240,11 @@ impl Action for SignIn {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(ActionError::Denied)?;
+        // A concurrent failure may have committed while verification was running.
+        // Check after taking the row lock, in the session transaction itself.
+        if locked(tx, access.actor).await? {
+            return Err(ActionError::Denied);
+        }
         Ok(Scope::Own)
     }
 
@@ -187,6 +255,7 @@ impl Action for SignIn {
     ) -> Result<((), Vec<Event>), ActionError> {
         let actor = access.actor;
         consume_step(tx, actor, input.step).await?;
+        clear_failures(tx, actor).await?;
         let id = Uuid::now_v7();
         sqlx::query!(
             "INSERT INTO session (id,created_by,person_id,token_hash,expires_at)
@@ -291,4 +360,103 @@ pub(super) async fn consume_step(
         return Err(ActionError::Denied);
     }
     Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn delayed_sign_in_obeys_a_new_lock_and_erased_accounts_stay_clear(pool: PgPool) {
+    let person = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+        VALUES ($1,$1,'Sample','UTC','GBP',1,'GB')",
+    )
+    .bind(person)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO person (id,created_by,company_id,name,email,status)
+        VALUES ($1,$1,$1,'Sample','sample@example.invalid','active')",
+    )
+    .bind(person)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO credential (id,created_by,person_id,password_hash)
+        VALUES (gen_random_uuid(),$1,$1,'fixture')",
+    )
+    .bind(person)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO totp (id,created_by,person_id,seed_enc,last_totp_step)
+        VALUES (gen_random_uuid(),$1,$1,$2,0)",
+    )
+    .bind(person)
+    .bind(vec![1u8; 60])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Model a credential proof prepared before a concurrent tenth failure commits.
+    for _ in 0..LOCK_AFTER_FAILURES {
+        record_failure(&pool, person).await.unwrap();
+    }
+    let step = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())/30)::bigint")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let proof = Proof {
+        hash: Zeroizing::new("fixture".to_owned()),
+        seed: vec![1; 60],
+        step,
+        digest: [42; 32],
+    };
+    assert_eq!(
+        dispatch::<SignIn>(&pool, Authority::Credentials(person), proof).await,
+        Err(ActionError::Denied)
+    );
+    record_failure(&pool, person).await.unwrap();
+    let state: (i32, i64, i64, i64) = sqlx::query_as(
+        "SELECT failures,(SELECT count(*) FROM session),
+         (SELECT last_totp_step FROM totp),(SELECT count(*) FROM audit_entry) FROM sign_in_lock",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (LOCK_AFTER_FAILURES, 0, 0, 0));
+
+    sqlx::raw_sql(
+        "UPDATE person SET status='inactive', anonymized_at=now(); DELETE FROM sign_in_lock",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    record_failure(&pool, person).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sign_in_lock")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[cfg(test)]
+mod hash_slot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_busy_moment_waits_for_a_turn_instead_of_refusing() {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(hash_slot().await.unwrap());
+        }
+        let waiting = tokio::spawn(async { hash_slot().await.is_ok() });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert!(waiting.await.unwrap());
+    }
 }

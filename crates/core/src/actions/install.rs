@@ -40,7 +40,7 @@ impl Enrolment {
         Self::new(key)
     }
 
-    fn new(key: Zeroizing<[u8; 32]>) -> Result<Self, ActionError> {
+    pub(super) fn new(key: Zeroizing<[u8; 32]>) -> Result<Self, ActionError> {
         let mut seed = vec![0; 20];
         OsRng.fill_bytes(&mut seed);
         let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, seed).map_err(|_| ActionError::Storage)?;
@@ -83,6 +83,19 @@ impl Enrolment {
             .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
             .map_err(|_| ActionError::Storage)?
             .to_string();
+        let seed = self.sealed_seed(actor)?;
+        Ok((
+            actor,
+            Input {
+                profile,
+                hash: Zeroizing::new(hash),
+                seed,
+                step: (now / 30) as i64,
+            },
+        ))
+    }
+
+    pub(super) fn sealed_seed(&self, actor: Uuid) -> Result<Vec<u8>, ActionError> {
         let cipher = XChaCha20Poly1305::new((&*self.key).into());
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
         let mut seed = nonce.to_vec();
@@ -97,15 +110,7 @@ impl Enrolment {
                 )
                 .map_err(|_| ActionError::Storage)?,
         );
-        Ok((
-            actor,
-            Input {
-                profile,
-                hash: Zeroizing::new(hash),
-                seed,
-                step: (now / 30) as i64,
-            },
-        ))
+        Ok(seed)
     }
 }
 
@@ -324,15 +329,27 @@ async fn seed_processing_register(
 
     // Intake delivery records have a rule but no register entry of their own: they hold only
     // an opaque delivery id and a time. The rule stays out of force until the owner sets it.
-    sqlx::query(
-        "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
-         VALUES ($1,$2,'intake_deliveries',36500,false)
-         ON CONFLICT (data_type) DO NOTHING",
-    )
-    .bind(Uuid::now_v7())
-    .bind(actor)
-    .execute(&mut **tx)
-    .await?;
+    // The finance and payroll record types (decision 0049) are seeded the same way.
+    for data_type in [
+        "intake_deliveries",
+        "finance_invoices",
+        "finance_email_addresses",
+        "finance_unused_customers",
+        "finance_drafts",
+        "payroll_runs",
+        "payroll_exports",
+    ] {
+        sqlx::query(
+            "INSERT INTO retention_rule (id,created_by,data_type,retention_days,enabled)
+             VALUES ($1,$2,$3,36500,false)
+             ON CONFLICT (data_type) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(actor)
+        .bind(data_type)
+        .execute(&mut **tx)
+        .await?;
+    }
 
     for seed in seeds {
         sqlx::query(
@@ -545,6 +562,17 @@ pub mod testing {
         }
     }
 
+    /// Generate the current 6-digit TOTP code for a Base32 setup secret in HTTP tests.
+    pub fn totp_code(secret_base32: &str) -> String {
+        let raw = totp_rs::Secret::Encoded(secret_base32.to_owned())
+            .to_bytes()
+            .expect("base32 secret");
+        TOTP::new(Algorithm::SHA1, 6, 0, 30, raw)
+            .expect("totp")
+            .generate_current()
+            .expect("clock")
+    }
+
     /// Install the owner directly, bypassing the terminal-only enrolment.
     pub async fn install_owner(pool: &PgPool, key: [u8; 32]) -> Owner {
         let setup = Enrolment::new(Zeroizing::new(key)).expect("enrolment");
@@ -574,7 +602,7 @@ pub mod testing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use argon2::{PasswordHash, PasswordVerifier};
     use chacha20poly1305::XNonce;
@@ -586,7 +614,7 @@ mod tests {
     // Each test reserves the slots it needs up front, before timing or setup,
     // so tests do not compete for the process-wide limiter while holding a
     // generated code.
-    static TEST_HASH_SLOTS: Semaphore = Semaphore::const_new(4);
+    pub(in crate::actions) static TEST_HASH_SLOTS: Semaphore = Semaphore::const_new(4);
 
     fn profile() -> Profile {
         Profile {
@@ -666,7 +694,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(seeded, (8, 8, 9));
+        assert_eq!(seeded, (8, 8, 15));
     }
 
     #[sqlx::test(migrations = "../../migrations/core")]

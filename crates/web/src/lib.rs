@@ -1,5 +1,6 @@
 use axum::{
     Router,
+    body::Bytes,
     http::{HeaderValue, StatusCode},
     response::Response,
     routing::get,
@@ -7,12 +8,60 @@ use axum::{
 #[cfg(test)]
 mod http_tests;
 mod sessions;
-#[cfg(test)]
-use axum::body::Bytes;
 use axum::http::header;
 use backbone_core::brand::Kit;
 pub use sessions::shell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn stylesheet(bytes: Bytes) -> Response {
+    use axum::response::IntoResponse;
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn app_css() -> Result<Response, StatusCode> {
+    if cfg!(debug_assertions) {
+        return tokio::fs::read("crates/web/assets/dist/app.css")
+            .await
+            .map(|bytes| {
+                let mut response = stylesheet(Bytes::from(bytes));
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                response
+            })
+            .map_err(|_| StatusCode::NOT_FOUND);
+    }
+    static CACHED: OnceLock<Bytes> = OnceLock::new();
+    if let Some(bytes) = CACHED.get() {
+        return Ok(stylesheet(bytes.clone()));
+    }
+    let loaded = tokio::fs::read("assets/app.css")
+        .await
+        .map(Bytes::from)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = CACHED.get_or_init(|| loaded).clone();
+    Ok(stylesheet(bytes))
+}
+
+#[test]
+fn compiled_stylesheet_has_a_finite_cache_lifetime() {
+    let response = stylesheet(Bytes::from_static(b"body {}"));
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "public, max-age=3600"
+    );
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/css; charset=utf-8"
+    );
+}
 
 pub fn load_kit() -> Result<Kit, &'static str> {
     let id = std::env::var("BRAND_KIT").unwrap_or_else(|_| "default".to_owned());
@@ -94,23 +143,7 @@ pub fn router(pool: backbone_core::db::PgPool) -> std::io::Result<Router> {
     Ok(harden(
         liveness()
             .merge(sessions::routes(pool.clone(), Arc::new(kit))?)
-            .route(
-                "/assets/app.css",
-                get(async || {
-                    let path = if cfg!(debug_assertions) {
-                        "crates/web/assets/dist/app.css"
-                    } else {
-                        "assets/app.css"
-                    };
-                    let bytes = tokio::fs::read(path)
-                        .await
-                        .map_err(|_| StatusCode::NOT_FOUND)?;
-                    Ok::<_, StatusCode>((
-                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                        bytes,
-                    ))
-                }),
-            )
+            .route("/assets/app.css", get(app_css))
             .route(
                 "/readyz",
                 get(move || async move {

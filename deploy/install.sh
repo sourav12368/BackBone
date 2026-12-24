@@ -19,7 +19,8 @@ case $job in
         python3 credentials.py check "$cfg/keys"
         args=(recovery bash /ops/backup.sh drill)
         if [[ $job == backup ]]; then
-            args=(-v "$cfg/mounts/db:/run/db-pass:ro" -v "$PWD/start.sh:/start:ro"
+            # start.sh drops root before the backup itself runs.
+            args=(--user 0:0 -v "$cfg/mounts/db:/run/db-pass:ro" -v "$PWD/start.sh:/start:ro"
                   -v "$data/brand:/client/brand:ro" -v "$data/files:/client/files:ro"
                   recovery sh /start backup)
         fi
@@ -109,7 +110,7 @@ owner=$(dc exec -T db psql -XAt -U postgres -v ON_ERROR_STOP=1 -c "
 test "$owner" = t
 dc run --rm --no-deps -T --entrypoint backbone blue brand check
 echo "Installer step https"
-dc up -d blue edge
+dc up -d blue clamd edge
 for path in healthz readyz; do
     code=$(curl --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 -fsS \
         -w '%{http_code}' -o /dev/null "https://$DOMAIN/$path")

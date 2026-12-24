@@ -62,8 +62,22 @@ fn current_code(secret: &[u8]) -> String {
         .unwrap()
 }
 
+/// Wait out the end of a 30 second step so a code stays valid for the whole check.
+async fn settle_step() {
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 30
+        > 24
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// Erase as the fixture admin with a fresh, unused authenticator code.
 async fn erase_stepped_up(ctx: &Ctx<'_>, input: erase::EraseInput) -> Result<(), ActionError> {
+    settle_step().await;
     seal_seed(ctx.pool, ACTOR, STEP_UP_SECRET).await;
     erase::erase(ctx, &STEP_UP_KEY, input, &current_code(STEP_UP_SECRET)).await
 }
@@ -836,6 +850,56 @@ async fn person_erasure_refuses_a_target_in_another_company(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!((events, audits, erasures, notifications), (0, 0, 0, 0));
+}
+
+#[sqlx::test(migrations = "../../migrations/core")]
+async fn finance_and_payroll_retention_rules_start_out_of_force_until_saved(pool: PgPool) {
+    let ctx = fixture(&pool).await;
+    sqlx::query(
+        "INSERT INTO role_grant (id,created_by,role_id,capability,scope)
+         SELECT gen_random_uuid(),created_by,id,'admin.settings','all'
+         FROM role WHERE name='Manager'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Nothing is in force and nothing is deletable until a period is saved.
+    let mut tx = pool.begin().await.unwrap();
+    for kind in [
+        retention::DataType::FinanceInvoices,
+        retention::DataType::PayrollRuns,
+        retention::DataType::PayrollExports,
+    ] {
+        assert_eq!(
+            retention::in_force_days(&mut tx, kind).await,
+            Err(ActionError::Conflict),
+            "{kind}"
+        );
+    }
+    tx.rollback().await.unwrap();
+
+    retention::save(
+        &ctx,
+        retention::RetentionInput {
+            data_type: retention::DataType::FinanceInvoices,
+            retention_days: 2192,
+            in_force: true,
+            justification: "Confirmed with the accountant".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        retention::in_force_days(&mut tx, retention::DataType::FinanceInvoices).await,
+        Ok(2192)
+    );
+    assert_eq!(
+        retention::in_force_days(&mut tx, retention::DataType::PayrollRuns).await,
+        Err(ActionError::Conflict)
+    );
+    tx.rollback().await.unwrap();
 }
 
 #[sqlx::test(migrations = "../../migrations/core")]
@@ -2561,6 +2625,7 @@ async fn erasure_needs_a_fresh_authenticator_code_from_the_caller(pool: PgPool) 
     let ctx = fixture(&pool).await;
     grant(&pool).await;
     seal_seed(&pool, ACTOR, STEP_UP_SECRET).await;
+    settle_step().await;
     let input = || erase_input(TARGET, "2@example.invalid", "Employee left");
     let code = current_code(STEP_UP_SECRET);
     let wrong = if code == "000000" { "000001" } else { "000000" };
@@ -2916,6 +2981,12 @@ const EXPORT_LEDGER: &[(&str, Disposition)] = &[
         "outbox_message",
         Disposition::Excluded(
             "outgoing email queue, not a record about the person; it holds no address, the sealed payload is blanked once sent or failed, and rows are removed after 30 or 90 days",
+        ),
+    ),
+    (
+        "staff_invitation",
+        Disposition::Excluded(
+            "single-use invitation proof digest and pending authenticator seed are security material, deleted on activation, cancellation or expiry",
         ),
     ),
 ];

@@ -233,7 +233,13 @@ pub fn screen<'a>(ctx: &'a Ctx<'a>, rest: &'a str) -> ScreenFuture<'a> {
     Box::pin(async move {
         match rest {
             "" => list(ctx).await,
-            "new" => form(ctx, None).await,
+            "new" => {
+                let mut tx = ctx.pool.begin().await?;
+                backbone_core::actions::authorize_read(ctx, "my_work", "my_work.duties", &mut tx)
+                    .await?;
+                tx.commit().await?;
+                form(ctx, None).await
+            }
             id => {
                 let id: Uuid = id.parse().map_err(|_| ActionError::Invalid)?;
                 let all = duties(ctx).await?;

@@ -10,6 +10,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `Company` | Company | The client organisation running an install |
 | `SuperAdmin` | Owner | Full control of an install: plugins, brand, all permissions |
 | `Admin` | Admin | Manages people, roles and settings for the company |
+| `simple` | Simple view | Owner-only way to see the settings: icon cards and very short words. In it, a role is a "job type" and staff are "workers" |
 | `Person` | Staff member | Anyone who signs in. Has one or more roles |
 | `Role` | Role | A named bundle of permissions, shown as a card in plain words |
 | `Group` | Group | An exception on top of roles, for a few people |
@@ -23,6 +24,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `AuditEntry` | Activity | A permanent record of who did what, when |
 | `BrandKit` | Branding | The `brand/` folder: name, logos, tokens, wording |
 | `OutgoingMessage` | Outgoing message | One email waiting in the shared queue for the worker to send. Its address is read from the person at send time, and its text is kept only until it is sent |
+| `StaffInvitation` | Invitation | A single-use expiring onboarding record linked to an outgoing invitation message. Stores only a proof digest and, after mailbox proof, a pending encrypted authenticator seed; deleted on activation, resend, cancellation or expiry |
 
 ## Work
 
@@ -55,6 +57,7 @@ One meaning per word, in code, on screen and in docs. Code uses the **Code name*
 | `SoleTrader` | Sole trader | One person trading under a name; treated as an individual for marketing |
 | `NoticeVersion` | Notice version | The published version of the privacy notice a person was shown, such as `2026-01-v1`; `unrecorded` marks a record created before it was captured |
 | `RetentionRule` | Retention rule | One data type's retention period and switch; saving it never deletes anything |
+| `RetentionPurge` | Review old records | A manual removal of eligible records after someone checks the cut-off, types the count and gives a reason |
 | `InForce` | In force | The retention switch: the rule applies, but enforcement is a separate step |
 | `RetentionRevision` | Retention change | An append-only record of one saved change to a rule, with its justification |
 | `ProcessingActivity` | Processing activity | A company-level record of a purpose, lawful basis, data categories, recipients, transfers, retention criteria and safeguards |

@@ -8,6 +8,7 @@ use backbone_core::{
         breach, consent, dpia,
         erase::EraseInput,
         groups::{self, GroupInput, GroupPerson, GroupRow, GroupsBoard, MemberInput},
+        invitation,
         people::{self, InviteInput, PersonRow},
         processing,
         retention::{self, DataType as RetentionDataType},
@@ -173,6 +174,13 @@ impl From<retention::RetentionRule> for RetentionRuleView {
 enum Page {
     Login(Option<&'static str>),
     Reset(bool, bool),
+    InviteStart(bool),
+    InviteComplete {
+        email: String,
+        challenge: String,
+        secret: String,
+    },
+    InviteCompleteError,
     Region(Regional, bool),
     Brand(BrandForm, Option<(&'static str, bool)>),
     People {
@@ -401,6 +409,10 @@ fn activity_action_key(action: ActivityAction) -> &'static str {
         ActivityAction::ConsentWithdrawn => "activity-action-consent-withdrawn",
         ActivityAction::RegionalSaved => "activity-action-regional-saved",
         ActivityAction::PersonInvited => "activity-action-person-invited",
+        ActivityAction::InvitationResent => "activity-action-invitation-resent",
+        ActivityAction::InvitationSetupStarted => "activity-action-invitation-started",
+        ActivityAction::InvitationAccepted => "activity-action-invitation-accepted",
+        ActivityAction::InvitationCleaned => "activity-action-invitation-cleaned",
         ActivityAction::PersonDeactivated => "activity-action-person-deactivated",
         ActivityAction::PersonErased => "activity-action-person-erased",
         ActivityAction::PersonHoldChanged => "activity-action-person-hold-changed",
@@ -463,7 +475,7 @@ fn activity_time(value: &str) -> String {
 fn document(
     kit: &Kit,
     overrides: &BrandOverride,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
 ) -> impl IntoView + use<> {
     // A missing label renders blank in production, so it fails loudly in debug and test
@@ -498,6 +510,9 @@ fn document(
         Page::Menu => t("nav-menu"),
         Page::Signed(..) => String::new(),
         Page::Reset(..) => t("reset-title"),
+        Page::InviteStart(..) | Page::InviteComplete { .. } | Page::InviteCompleteError => {
+            t("invite-title")
+        }
         Page::Region(..) => t("regional"),
         Page::Brand(..) => t("admin-brand"),
         Page::People { .. } => t("admin-people"),
@@ -560,6 +575,46 @@ fn document(
                 })}
                 <button class="btn btn-primary" type="submit">{t(if confirm {"reset-title"} else {"reset-send"})}</button>
             </form>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
+        }.into_any(),
+        Page::InviteStart(failed) => view! {
+            <p class="text-base-content/80">{t("invite-start-info")}</p>
+            {failed.then(|| view! { <p role="alert" class="alert alert-error">{t("invite-start-error")}</p> })}
+            <form method="post" class="grid gap-5" action="/accept-invite">
+                <label class="grid gap-2 text-sm font-semibold">{t("email")}
+                    <input class="input w-full" type="email" autocomplete="username" name="email" maxlength="254" required/>
+                </label>
+                <label class="grid gap-2 text-sm font-semibold">{t("invite-code")}
+                    <input class="input w-full font-mono" name="code" autocomplete="off" maxlength="64" required/>
+                </label>
+                <button class="btn btn-primary w-full" type="submit">{t("invite-continue")}</button>
+            </form>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
+        }.into_any(),
+        Page::InviteComplete { email, challenge, secret } => view! {
+            <p class="text-base-content/80">{t("invite-complete-info")}</p>
+            <div class="rounded-box border border-base-300 bg-base-100 p-4 grid gap-2">
+                <p class="text-sm font-semibold">{t("invite-secret-label")}</p>
+                <code class="font-mono text-sm break-all select-all">{secret}</code>
+                <p class="text-sm text-base-content/80">{t("invite-secret-hint")}</p>
+            </div>
+            <form method="post" class="grid gap-5" action="/accept-invite/complete">
+                <input type="hidden" name="email" value=email/>
+                <input type="hidden" name="challenge" value=challenge/>
+                <label class="grid gap-2 text-sm font-semibold">{t("authenticator-code")}
+                    <input class="input w-full tracking-widest" name="totp" inputmode="numeric" autocomplete="one-time-code" minlength="6" maxlength="6" pattern="[0-9]{6}" required/>
+                    <span class="font-normal text-base-content/80">{t("code-hint")}</span>
+                </label>
+                <label class="grid gap-2 text-sm font-semibold">{t("new-password")}
+                    <input class="input w-full" name="password" type="password" autocomplete="new-password" minlength="15" maxlength="256" required/>
+                </label>
+                <button class="btn btn-primary w-full" type="submit">{t("invite-activate")}</button>
+            </form>
+            <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
+        }.into_any(),
+        Page::InviteCompleteError => view! {
+            <p role="alert" class="alert alert-error">{t("invite-complete-error")}</p>
+            <a class="btn btn-primary w-full" href="/accept-invite">{t("invite-start-again")}</a>
             <a class="link link-primary" href="/sign-in">{t("sign-in")}</a>
         }.into_any(),
         Page::Region(current,saved)=>{
@@ -648,6 +703,7 @@ fn document(
                     } else {
                         person.roles.join(", ")
                     };
+                    let resend_action = format!("/admin/people/{}/resend", person.id);
                     let deactivate_action = format!("/admin/people/{}/deactivate", person.id);
                     let erase_action = format!("/admin/people/{}/erase", person.id);
                     view! {
@@ -668,6 +724,11 @@ fn document(
                             </div>
                             {(!is_self).then(|| view! {
                                 <div class="grid min-w-0 gap-2">
+                                    {(person.status == "invited").then(|| view! {
+                                        <form action=resend_action method="post" class="grid min-w-0">
+                                            <button class="btn btn-outline btn-sm w-full sm:w-auto" type="submit">{t("people-resend")}</button>
+                                        </form>
+                                    })}
                                     {(person.status != "inactive").then(|| view! {
                                         <details class="min-w-0">
                                             <summary class="btn btn-outline btn-sm">{t("people-deactivate")}</summary>
@@ -1864,6 +1925,10 @@ fn document(
                         let days_str = rule.retention_days.to_string();
                         let days_text = t_with("gdpr-retention-days-value", &[("days", &days_str)]);
                         let updated_text = date(&rule.updated_at).to_owned();
+                        let suggested = rule.data_type.suggested_days().map(|days| {
+                            let days = days.to_string();
+                            t_with("gdpr-retention-suggested", &[("days", &days)])
+                        });
                         view! {
                             <li class="rounded-box border border-base-300 bg-base-100 p-4 grid min-w-0 gap-3">
                                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1880,6 +1945,20 @@ fn document(
                                         <dd>{updated_text}</dd>
                                     </div>
                                 </dl>
+                                {suggested.map(|text| view! {
+                                    <p class="text-sm text-base-content/70">{text}</p>
+                                })}
+                                <form method="post" action="/admin/gdpr/retention" class="grid gap-3">
+                                    <input type="hidden" name="data_type" value=rule.data_type.as_str()/>
+                                    <label>{t("retention-enter-days")}<input class="input w-full" type="number" name="retention_days" min="1" max="36500" required/></label>
+                                    <label>{t("retention-state")}<select class="select w-full" name="in_force" required>
+                                        <option value="">{t("retention-choose")}</option>
+                                        <option value="true">{t("gdpr-retention-in-force")}</option>
+                                        <option value="false">{t("gdpr-retention-not-in-force")}</option>
+                                    </select></label>
+                                    <label>{t("retention-reason")}<input class="input w-full" name="justification" minlength="3" maxlength="500" required/></label>
+                                    <button class="btn btn-primary" type="submit">{t("retention-save")}</button>
+                                </form>
                             </li>
                         }
                     })
@@ -1966,7 +2045,7 @@ fn document(
                 backbone_core::screens::Block::Link{label,to}=>{
                     let safe=to.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'/'|'_'));
                     if safe&&!to.contains("//"){
-                        view!{<a class="link link-primary" href=format!("/app/{plugin_id}/{to}")>{t(label)}</a>}.into_any()
+                        view!{<a class="btn btn-sm border-base-300 bg-base-100" href=format!("/app/{plugin_id}/{to}")>{t(label)}</a>}.into_any()
                     }else{
                         ().into_any()
                     }
@@ -1976,15 +2055,16 @@ fn document(
                         shell::empty_state(t(empty),String::new()).into_any()
                     }else{
                         let items=rows.iter().map(|row|{
+                            // The first column names the record, so it leads the card.
                             let fields=head.iter().zip(row).filter(|(_,value)|!matches!(value,backbone_core::screens::Cell::Text(text) if text.is_empty())).map(|(label,value)|view!{
-                                <div class="flex flex-wrap items-baseline gap-x-2">
-                                    <dt class="font-semibold">{t(label)}</dt>
-                                    <dd class="min-w-0 wrap-anywhere">{cell_view(value)}</dd>
+                                <div class="group/field flex flex-wrap items-baseline gap-x-2 first:mb-1 first:grid">
+                                    <dt class="text-sm text-base-content/80">{t(label)}</dt>
+                                    <dd class="min-w-0 wrap-anywhere group-first/field:text-lg group-first/field:font-semibold">{cell_view(value)}</dd>
                                 </div>
                             }).collect_view();
-                            view!{<li class="rounded-box border border-base-300 bg-base-100 p-4"><dl class="grid min-w-0 gap-1">{fields}</dl></li>}
+                            view!{<li class="card-motion rounded-box border border-base-300 bg-base-100 p-4"><dl class="grid min-w-0 gap-1">{fields}</dl></li>}
                         }).collect_view();
-                        view!{<ul class="grid gap-3">{items}</ul>}.into_any()
+                        view!{<ul class="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))]" data-wide="">{items}</ul>}.into_any()
                     }
                 },
                 backbone_core::screens::Block::Value{label,value}=>view!{
@@ -2043,7 +2123,7 @@ fn document(
                         }
                     }).collect_view();
                     view!{
-                        <form method="post" action=post class="grid gap-3">
+                        <form method="post" action=post class="grid max-w-3xl gap-3">
                             <input type="hidden" name="back" value=back.clone()/>
                             {controls}
                             <button class="btn btn-primary w-fit" type="submit">{t(submit)}</button>
@@ -2083,10 +2163,10 @@ fn document(
                     let lanes=columns.iter().map(|column|{
                         let cards=column.cards.iter().map(|card|{
                             let buttons=targets.iter().filter(|(key,_)|*key!=column.key).map(|(key,label)|view!{
-                                <button class="btn btn-xs" type="submit" name=*column_field value=*key>{t(label)}</button>
+                                <button class="btn btn-sm" type="submit" name=*column_field value=*key>{t(label)}</button>
                             }).collect_view();
                             view!{
-                                <li class="rounded-box border border-base-300 bg-base-100 p-3 grid gap-2" draggable="true" data-card=card.id.clone()>
+                                <li class="card-motion rounded-box border border-base-300 bg-base-100 p-3 grid gap-2" draggable="true" data-card=card.id.clone()>
                                     <span class="min-w-0 wrap-anywhere">{card.title.clone()}</span>
                                     <form method="post" action=post.clone() class="flex flex-wrap items-center gap-1">
                                         <input type="hidden" name=*id_field value=card.id.clone()/>
@@ -2105,7 +2185,7 @@ fn document(
                         }
                     }).collect_view();
                     view!{
-                        <div class="grid gap-3 md:grid-cols-3" data-board="" data-post=post.clone() data-id-field=*id_field data-column-field=*column_field data-error=t("projects-board-move-failed")>
+                        <div class="grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))]" data-wide="" data-board="" data-post=post.clone() data-id-field=*id_field data-column-field=*column_field data-error=t("projects-board-move-failed")>
                             {lanes}
                         </div>
                         <p role="status" class="text-error" data-board-status=""></p>
@@ -2113,11 +2193,15 @@ fn document(
                     }.into_any()
                 },
             }).collect_view();
-            view!{<div class="grid gap-5">{blocks}</div>}.into_any()
+            // Links sit side by side; every other block takes a full row.
+            view!{<div class="flex flex-wrap items-center gap-x-2 gap-y-4 [&>:not(a)]:w-full [&>:not(a)]:min-w-0">{blocks}</div>}.into_any()
         },
         Page::Menu=>{
-            let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default());
-            shell::menu_list(&menu,&active,kit).into_any()
+            let menu=shell::menu(kit,enabled.as_deref().unwrap_or_default(),&theme.rights);
+            view!{
+                {theme.rights.owner.then(||view!{<div class="md:hidden">{shell::simple_switch(kit,theme.simple)}</div>})}
+                {if theme.simple{shell::simple_home(enabled.as_deref().unwrap_or_default(),kit).into_any()}else{shell::menu_list(&menu,&active,kit).into_any()}}
+            }.into_any()
         },
         Page::Error(key) => {
             let (back_href, back_label) = if enabled.is_some() {
@@ -2132,7 +2216,9 @@ fn document(
             .into_any()
         }
     };
-    let menu = enabled.as_deref().map(|ids| shell::menu(kit, ids));
+    let menu = enabled
+        .as_deref()
+        .map(|ids| shell::menu(kit, ids, &theme.rights));
     let body = match menu {
         Some(menu) => shell::frame(
             kit,
@@ -2173,10 +2259,10 @@ fn document(
     };
     view! {
         <!DOCTYPE html>
-        <html lang="en-GB" data-theme=theme.map(shell::Theme::as_str)>
+        <html lang="en-GB" data-theme=theme.theme.map(shell::Theme::as_str)>
             <head>
                 <meta charset="utf-8"/>
-                <meta name="viewport" content="width=device-width,initial-scale=1"/>
+                <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
                 <title>{format!("{title} · {brand}")}</title>
                 <link rel="stylesheet" href="/assets/app.css"/>
                 <link rel="stylesheet" href="/assets/theme.css"/>
@@ -2189,7 +2275,7 @@ fn document(
 async fn render_document(
     kit: Arc<Kit>,
     overrides: BrandOverride,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
 ) -> Response {
     // Direct handlers bypass the executor setup in Leptos route registration.
@@ -2228,11 +2314,21 @@ async fn without_inline_scripts(response: Response) -> Response {
 async fn render_themed(
     auth: Arc<Auth>,
     session_hash: Option<&[u8; 32]>,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
     status: StatusCode,
 ) -> Response {
     let is_error_page = matches!(&page, Page::Error(_));
+    let mut theme = theme;
+    if let (Page::Signed(..), Some(hash)) = (&page, session_hash) {
+        theme.rights = sessions::admin_rights(&auth.pool, hash).await;
+    }
+    theme.simple &= theme.rights.owner;
+    let kit = if theme.simple {
+        auth.simple_kit.clone()
+    } else {
+        auth.kit.clone()
+    };
     // Only a page with a board loads the one script (served from this origin) that adds drag
     // and drop; every other page keeps the strict policy.
     let has_board = matches!(&page, Page::Signed(_, inner) if matches!(&**inner,
@@ -2248,7 +2344,7 @@ async fn render_themed(
             BrandOverride::default(),
         ),
     };
-    let mut response = render_document(auth.kit.clone(), overrides, theme, page).await;
+    let mut response = render_document(kit, overrides, theme, page).await;
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2266,7 +2362,7 @@ async fn render_with_session(
     page: Page,
     status: StatusCode,
 ) -> Response {
-    render_themed(auth, session_hash, None, page, status).await
+    render_themed(auth, session_hash, shell::Look::default(), page, status).await
 }
 
 async fn render(auth: Arc<Auth>, page: Page, status: StatusCode) -> Response {
@@ -2294,7 +2390,7 @@ pub(super) async fn authenticate(
     form: Result<Form<Credentials>, FormRejection>,
 ) -> Response {
     match sign_in(state.clone(), peer, headers.clone(), form).await {
-        Ok(response) => redirect_if_html(&headers, response, "/settings/region"),
+        Ok((response, destination)) => redirect_if_html(&headers, response, destination),
         Err(status) if html(&headers) => {
             let key = if status == StatusCode::TOO_MANY_REQUESTS {
                 "sign-in-limited"
@@ -2336,7 +2432,7 @@ async fn session_menu(auth: &Arc<Auth>, hash: &[u8; 32]) -> Result<Vec<&'static 
 async fn signed_render(
     auth: Arc<Auth>,
     hash: &[u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     page: Page,
     status: StatusCode,
 ) -> Response {
@@ -2368,7 +2464,7 @@ pub(super) async fn menu(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> R
     signed_render(
         auth,
         &hash,
-        theme_cookie(&headers),
+        look_cookies(&headers),
         Page::Menu,
         StatusCode::OK,
     )
@@ -2403,7 +2499,7 @@ async fn plugin_screen(auth: Arc<Auth>, headers: HeaderMap, id: String, page: &s
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     // Check the session first, so an ended one never learns which plugins exist.
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
@@ -2869,7 +2965,7 @@ async fn plugin_refusal_with(
     });
     match session {
         Some(hash) if status != StatusCode::UNAUTHORIZED => {
-            signed_render(auth, hash, None, Page::Error(key), status).await
+            signed_render(auth, hash, shell::Look::default(), Page::Error(key), status).await
         }
         _ => render(auth, Page::Error(key), status).await,
     }
@@ -2888,7 +2984,7 @@ async fn settings_response(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &hash,
@@ -2944,7 +3040,7 @@ pub(super) async fn brand(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> 
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -3144,7 +3240,7 @@ pub(super) async fn save_brand(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -3325,7 +3421,7 @@ pub(super) struct EraseForm {
 
 struct PeopleContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     actor: Uuid,
     rows: Vec<PersonRow>,
@@ -3340,7 +3436,7 @@ async fn people_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<PeopleC
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -3493,6 +3589,65 @@ pub(super) async fn invite_person(
                 state,
                 preserved,
                 Some(("people-invite-conflict", true)),
+                StatusCode::CONFLICT,
+            )
+            .await
+        }
+        Err(ActionError::Denied) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("access-denied"),
+                StatusCode::FORBIDDEN,
+            )
+            .await
+        }
+        Err(_) => {
+            render_with_session(
+                auth,
+                Some(&state.hash),
+                Page::Error("people-retry"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn resend_invitation(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let state = match people_context(&auth, &headers).await {
+        Ok(ok) => ok,
+        Err(refusal) => return refusal,
+    };
+    let Ok(target) = id.parse::<Uuid>() else {
+        return render_people(
+            auth,
+            state,
+            InviteForm::default(),
+            Some(("people-resend-conflict", true)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &state.hash,
+    };
+    match invitation::resend(&ctx, target).await {
+        Ok(()) => refresh_people(auth, state, ("people-resent-ok", false), StatusCode::OK).await,
+        Err(ActionError::Conflict | ActionError::NotFound | ActionError::Invalid) => {
+            render_people(
+                auth,
+                state,
+                InviteForm::default(),
+                Some(("people-resend-conflict", true)),
                 StatusCode::CONFLICT,
             )
             .await
@@ -3781,7 +3936,7 @@ pub(super) async fn activity(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -3899,7 +4054,7 @@ pub(super) async fn gdpr_tools(State(auth): State<Arc<Auth>>, headers: HeaderMap
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -4073,6 +4228,58 @@ pub(super) async fn gdpr_tools(State(auth): State<Arc<Auth>>, headers: HeaderMap
     .await
 }
 
+pub(super) async fn save_retention(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    form: Result<Form<retention::RetentionInput>, FormRejection>,
+) -> Response {
+    if same_origin(&headers, &auth.origin).is_err() {
+        return render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await;
+    }
+    let Ok(hash) = session_hash(&headers) else {
+        return render(
+            auth,
+            Page::Login(Some("session-expired")),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    };
+    let Ok(Form(input)) = form else {
+        return render(
+            auth,
+            Page::Error("retention-invalid"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let ctx = Ctx {
+        pool: &auth.pool,
+        session_hash: &hash,
+    };
+    match retention::save(&ctx, input).await {
+        Ok(()) => axum::response::Redirect::to("/admin/gdpr/retention").into_response(),
+        Err(ActionError::Denied) => {
+            render(auth, Page::Error("access-denied"), StatusCode::FORBIDDEN).await
+        }
+        Err(ActionError::Invalid) => {
+            render(
+                auth,
+                Page::Error("retention-invalid"),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+        Err(_) => {
+            render(
+                auth,
+                Page::Error("retention-retry"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .await
+        }
+    }
+}
+
 pub(super) async fn gdpr_retention(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
     let Ok(hash) = session_hash(&headers) else {
         return render(
@@ -4082,7 +4289,7 @@ pub(super) async fn gdpr_retention(State(auth): State<Arc<Auth>>, headers: Heade
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let enabled = match session_menu(&auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return refusal,
@@ -4163,7 +4370,7 @@ fn parse_plugins_query(query: Option<&str>) -> Result<Option<Uuid>, ()> {
 
 struct PluginsContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     roles: Vec<RoleChoice>,
 }
@@ -4212,7 +4419,7 @@ async fn plugins_context(
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -4649,7 +4856,7 @@ pub(super) async fn switch_role_plugin(
 
 struct RolesContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     board: RolesBoard,
 }
@@ -4667,7 +4874,7 @@ async fn roles_board_context(
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -5203,7 +5410,7 @@ pub(super) async fn assign_role(
 
 struct GroupsContext {
     hash: [u8; 32],
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
     enabled: Vec<&'static str>,
     board: GroupsBoard,
 }
@@ -5217,7 +5424,7 @@ async fn groups_context(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<GroupsC
         )
         .await);
     };
-    let theme = theme_cookie(headers);
+    let theme = look_cookies(headers);
     let enabled = match session_menu(auth, &hash).await {
         Ok(enabled) => enabled,
         Err(refusal) => return Err(refusal),
@@ -5831,7 +6038,7 @@ async fn consent_response(
         )
         .await;
     };
-    let theme = theme_cookie(&headers);
+    let theme = look_cookies(&headers);
     let ctx = Ctx {
         pool: &auth.pool,
         session_hash: &hash,
@@ -5996,6 +6203,110 @@ pub(super) async fn change(
     }
     Ok(render(auth, Page::Reset(true, true), StatusCode::BAD_REQUEST).await)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InviteStartForm {
+    email: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InviteCompleteForm {
+    email: String,
+    challenge: String,
+    totp: String,
+    password: String,
+}
+
+pub(super) async fn invite_start_page(State(auth): State<Arc<Auth>>) -> Response {
+    render(auth, Page::InviteStart(false), StatusCode::OK).await
+}
+
+pub(super) async fn invite_start(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    form: Result<Form<InviteStartForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let result = match form {
+        Ok(Form(input)) => {
+            let allowed = auth
+                .invite_starts
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .allow(Instant::now(), peer.ip(), &input.email);
+            if allowed && input.email.len() <= 254 {
+                let key = Zeroizing::new(*auth.key);
+                actions::invitation::start_setup(
+                    &auth.pool,
+                    key,
+                    &input.email,
+                    Zeroizing::new(input.code),
+                )
+                .await
+                .ok()
+                .map(|setup| (input.email, setup))
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+    tokio::time::sleep_until(deadline).await;
+    if let Some((email, setup)) = result {
+        return Ok(render(
+            auth,
+            Page::InviteComplete {
+                email,
+                challenge: setup.challenge.to_string(),
+                secret: setup.secret.to_string(),
+            },
+            StatusCode::OK,
+        )
+        .await);
+    }
+    Ok(render(auth, Page::InviteStart(true), StatusCode::BAD_REQUEST).await)
+}
+
+pub(super) async fn invite_complete(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    form: Result<Form<InviteCompleteForm>, FormRejection>,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers, &auth.origin)?;
+    let Ok(Form(input)) = form else {
+        return Ok(render(auth, Page::InviteCompleteError, StatusCode::BAD_REQUEST).await);
+    };
+    let allowed = auth
+        .invite_completions
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .allow(Instant::now(), peer.ip(), &input.email);
+    if allowed
+        && actions::invitation::complete_setup(
+            &auth.pool,
+            &auth.key,
+            &input.email,
+            Zeroizing::new(input.challenge),
+            Zeroizing::new(input.totp),
+            Zeroizing::new(input.password),
+        )
+        .await
+        .is_ok()
+    {
+        let mut response = axum::response::Redirect::to("/sign-in").into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(response);
+    }
+    Ok(render(auth, Page::InviteCompleteError, StatusCode::BAD_REQUEST).await)
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn consent_document_lists_records_and_offers_both_forms() {
@@ -6012,7 +6323,7 @@ async fn consent_document_lists_records_and_offers_both_forms() {
     let response = render_document(
         Arc::new(kit),
         BrandOverride::default(),
-        None,
+        shell::Look::default(),
         Page::Consent(vec![record], None),
     )
     .await;
@@ -6040,7 +6351,7 @@ async fn login_document_renders() {
     let response = render_document(
         Arc::new(kit),
         BrandOverride::default(),
-        None,
+        shell::Look::default(),
         Page::Login(None),
     )
     .await;
@@ -6054,7 +6365,7 @@ async fn login_document_renders() {
 async fn body_of_with_override_and_theme(
     page: Page,
     overrides: BrandOverride,
-    theme: Option<shell::Theme>,
+    theme: shell::Look,
 ) -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brand");
     let kit = Kit::load(&root, "default", include_str!("../../locales/en-GB.ftl")).unwrap();
@@ -6067,7 +6378,7 @@ async fn body_of_with_override_and_theme(
 
 #[cfg(test)]
 async fn body_of_with_override(page: Page, overrides: BrandOverride) -> String {
-    body_of_with_override_and_theme(page, overrides, None).await
+    body_of_with_override_and_theme(page, overrides, shell::Look::default()).await
 }
 
 #[cfg(test)]
@@ -6101,6 +6412,14 @@ async fn every_screen_renders_with_every_label_present() {
     for (confirm, failed) in [(false, false), (true, false), (true, true)] {
         pages.push(Page::Reset(confirm, failed));
     }
+    pages.push(Page::InviteStart(false));
+    pages.push(Page::InviteStart(true));
+    pages.push(Page::InviteComplete {
+        email: "new@example.invalid".to_owned(),
+        challenge: "00".repeat(32),
+        secret: "JBSWY3DPEHPK3PXP".to_owned(),
+    });
+    pages.push(Page::InviteCompleteError);
     pages.push(Page::Region(regional.clone(), false));
     pages.push(Page::Region(regional, true));
     let brand_form = BrandForm {
@@ -6776,12 +7095,18 @@ async fn every_screen_renders_with_every_label_present() {
     }
     for (theme, attr, next_label) in [
         (
-            Some(shell::Theme::Light),
+            shell::Look {
+                theme: Some(shell::Theme::Light),
+                ..Default::default()
+            },
             r#"data-theme="light""#,
             "Dark theme",
         ),
         (
-            Some(shell::Theme::Dark),
+            shell::Look {
+                theme: Some(shell::Theme::Dark),
+                ..Default::default()
+            },
             r#"data-theme="dark""#,
             "Light theme",
         ),
@@ -6802,7 +7127,21 @@ async fn every_screen_renders_with_every_label_present() {
 #[cfg(test)]
 #[tokio::test]
 async fn the_frame_lists_enabled_plugins_and_marks_the_current_page() {
-    let body = body_of(Page::Signed(vec!["leads"], Box::new(Page::Plugin("leads")))).await;
+    let owner = shell::Look {
+        rights: sessions::AdminRights {
+            owner: true,
+            people: true,
+            roles: true,
+            settings: true,
+        },
+        ..Default::default()
+    };
+    let body = body_of_with_override_and_theme(
+        Page::Signed(vec!["leads"], Box::new(Page::Plugin("leads"))),
+        BrandOverride::default(),
+        owner,
+    )
+    .await;
     assert!(body.contains(r#"href="/app/leads""#));
     assert!(!body.contains(r#"href="/app/payroll""#));
     assert!(body.contains(r#"aria-current="page""#));
@@ -7664,7 +8003,14 @@ async fn gdpr_tools_and_retention_screens_render_scoped_links_empty_states_and_l
             "retention screen missing {needle}"
         );
     }
-    assert!(!populated_retention.contains("action=\"/admin/gdpr"));
+    assert_eq!(
+        populated_retention
+            .matches("action=\"/admin/gdpr/retention\"")
+            .count(),
+        RetentionDataType::ALL.len()
+    );
+    assert!(!populated_retention.contains("value=\"2192\""));
+    assert!(!populated_retention.contains("value=\"true\" selected"));
     assert_eq!(populated_retention.matches("<h1").count(), 1);
 }
 

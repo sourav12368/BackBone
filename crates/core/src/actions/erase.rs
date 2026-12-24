@@ -216,6 +216,7 @@ impl Action for Erase {
             return Err(ActionError::Denied);
         }
 
+        invitation::cancel(tx, target).await?;
         sqlx::query("DELETE FROM password_reset WHERE person_id=$1")
             .bind(target)
             .execute(&mut **tx)

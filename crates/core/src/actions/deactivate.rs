@@ -99,6 +99,7 @@ impl Action for Deactivate {
         if changed.rows_affected() != 1 {
             return Err(ActionError::Denied);
         }
+        invitation::cancel(tx, target).await?;
         sqlx::query!("DELETE FROM password_reset WHERE person_id=$1", target)
             .execute(&mut **tx)
             .await?;

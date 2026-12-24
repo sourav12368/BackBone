@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id, p.name FROM person p\n         JOIN person me ON me.id = $1 AND me.company_id = p.company_id\n         WHERE p.status = 'active' AND p.anonymized_at IS NULL\n         AND (EXISTS (SELECT FROM active_team_member a JOIN active_team_member b USING(team_id)\n             WHERE a.person_id=$1 AND b.person_id=p.id)\n          OR EXISTS (SELECT FROM projects_member a JOIN projects_member b USING(project_id)\n             JOIN projects_project pr ON pr.id=a.project_id\n             WHERE a.person_id=$1 AND b.person_id=p.id AND pr.id=$2 AND pr.company_id=me.company_id))\n         ORDER BY p.name,p.id LIMIT 500",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "person",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "99098cd1bc9ecc64de52660bcab71289c4f4840b1b26dc170e703adc9da124a4"
+}

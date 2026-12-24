@@ -463,6 +463,53 @@ async fn people_see_only_the_rules_and_runs_their_scope_covers(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn scope_filtering_runs_before_history_limit(pool: PgPool) {
+    let app = fixture(&pool).await;
+    let owner_rule = save(&app, draft(on("task.overdue"), &["Owner"]), true)
+        .await
+        .unwrap();
+    let mate_rule = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO automation_rule (id,created_by,company_id,name,enabled,trigger_event,conditions,steps)
+         VALUES ($1,$2,$3,'Mate rule',true,'task.overdue','[]'::jsonb,$4)",
+    )
+    .bind(mate_rule)
+    .bind(MATE)
+    .bind(COMPANY)
+    .bind(serde_json::json!([{"action":"create_task","project":PROJECT,"assignee":MATE,"title":"Mate","due_in_days":1}]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mate_run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO automation_run (id,created_by,company_id,rule_id,trigger_key,status,created_at)
+         VALUES ($1,$2,$3,$4,'mate-old','succeeded',now()-interval '2 hours')",
+    )
+    .bind(mate_run)
+    .bind(MATE)
+    .bind(COMPANY)
+    .bind(mate_rule)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO automation_run (id,created_by,company_id,rule_id,trigger_key,status,created_at)
+         SELECT gen_random_uuid(),$1,$2,$3,'owner-' || g,'succeeded',now()-make_interval(secs => g)
+         FROM generate_series(1, 105) g",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(owner_rule)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Even with >100 newer owner runs, MATE still sees their own run.
+    let mate_history = queries::run_history(&ctx(&app, &MATE_HASH)).await.unwrap();
+    assert_eq!(mate_history.len(), 1);
+    assert_eq!(mate_history[0].id, mate_run);
+}
+
 fn lead_rule(days: i64) -> Draft {
     Draft {
         name: "Follow up".into(),
@@ -804,4 +851,76 @@ async fn a_flood_past_the_cap_writes_one_stopped_run_a_minute_not_one_per_event(
         1
     );
     assert_eq!(count(&pool, "SELECT count(*) FROM stub_task").await, 0);
+}
+
+/// Keep one valid result and simulate a corrupted reference from a local run to a foreign rule.
+async fn mismatched_rule_fixture(pool: &PgPool) -> (PgPool, Uuid, Uuid) {
+    let app = fixture(pool).await;
+    let local = save(&app, draft(on("task.overdue"), &["fail"]), true)
+        .await
+        .unwrap();
+    let foreign = save(&app, draft(on("task.overdue"), &["fail"]), true)
+        .await
+        .unwrap();
+    let done = deliver(pool, &app, "task.overdue", Uuid::now_v7()).await;
+    assert_eq!(done[0].failed, 2);
+    // The isolated fixture normally allows just one company per install.
+    sqlx::query("DROP INDEX company_single_install")
+        .execute(pool)
+        .await
+        .unwrap();
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO company (id,created_by,name,timezone,currency,week_start,country)
+         VALUES ($1,$2,'Other','UTC','GBP',1,'GB')",
+    )
+    .bind(other)
+    .bind(OWNER)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE automation_rule SET company_id=$1 WHERE id=$2")
+        .bind(other)
+        .bind(foreign)
+        .execute(pool)
+        .await
+        .unwrap();
+    let letter =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM automation_dead_letter WHERE rule_id=$1")
+            .bind(foreign)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    (app, local, letter)
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn security_automation_excludes_foreign_rules_from_history_and_letters(pool: PgPool) {
+    let (app, local, _) = mismatched_rule_fixture(&pool).await;
+    let owner = ctx(&app, &OWNER_HASH);
+    let history = queries::run_history(&owner).await.unwrap();
+    let letters = queries::dead_letters(&owner).await.unwrap();
+    let open = queries::open_dead_letter_count(&app, COMPANY)
+        .await
+        .unwrap();
+    assert_eq!((history.len(), letters.len(), open), (1, 1, 1));
+    assert_eq!(history[0].rule_id, local);
+    assert_eq!(letters[0].rule_id, local);
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn security_automation_refuses_foreign_rule_dismissal_without_writes(pool: PgPool) {
+    let (app, _, id) = mismatched_rule_fixture(&pool).await;
+    let audits = count(&pool, "SELECT count(*) FROM audit_entry").await;
+    let events = count(&pool, "SELECT count(*) FROM event").await;
+    assert_eq!(
+        run::<DismissDeadLetter>(&ctx(&app, &OWNER_HASH), DismissInput { id }).await,
+        Err(ActionError::NotFound)
+    );
+    assert_eq!(count(&pool,"SELECT count(*) FROM automation_dead_letter WHERE dismissed_at IS NULL AND dismissed_by IS NULL").await,2);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM audit_entry").await,
+        audits
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM event").await, events);
 }

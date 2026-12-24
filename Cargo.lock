@@ -390,11 +390,9 @@ name = "backbone-plugin-reports"
 version = "0.1.0"
 dependencies = [
  "backbone-core",
- "lettre",
  "serde",
  "serde_json",
  "sqlx",
- "tokio",
  "uuid",
 ]
 

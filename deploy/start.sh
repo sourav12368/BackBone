@@ -17,8 +17,11 @@ case "$1" in
         APP_DB_PASSWORD="$(cat /run/grant)"
         exec bash /grants ;;
     backup)
-        export PGHOST=db PGUSER=postgres
+        export PGHOST=db PGUSER=postgres HOME=/var/lib/postgresql
         PGPASSWORD="$(cat /run/db-pass)"
-        exec bash /ops/backup.sh backup ;;
+        # Run as the database user, plus the right to read the app's private attachments.
+        exec setpriv --reuid=999 --regid=999 --clear-groups \
+            --inh-caps=+dac_read_search --ambient-caps=+dac_read_search \
+            bash /ops/backup.sh backup ;;
     *) exit 2 ;;
 esac

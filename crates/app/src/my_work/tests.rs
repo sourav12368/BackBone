@@ -6349,3 +6349,24 @@ fn leased_task_snapshot_resolves_live_and_legacy_decisions_rejects_mismatches_an
 
 #[path = "reconcile_visibility_tests.rs"]
 mod reconcile_visibility_tests;
+
+#[sqlx::test(migrations = false)]
+async fn team_screen_names_recheck_managed_staff_before_reading(pool: PgPool) {
+    fixture(&pool).await;
+    grant(&pool, ALICE, "my_work.team", "all").await;
+    let alice = ctx(&pool, &ALICE_HASH);
+    let names = screen::names(&alice, vec![BOB, OUTSIDER, ALICE])
+        .await
+        .unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names.get(&BOB).map(String::as_str), Some("Bob"));
+    sqlx::query("UPDATE team SET archived=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(screen::names(&alice, vec![BOB]).await.unwrap().is_empty());
+    assert!(matches!(
+        screen::names(&ctx(&pool, &BOB_HASH), vec![ALICE]).await,
+        Err(ActionError::Denied)
+    ));
+}

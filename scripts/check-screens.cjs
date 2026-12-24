@@ -34,7 +34,7 @@ async function check() {
   const browser = await chromium.launch({channel: 'chrome', headless: true});
   try {
     const origin = 'http://localhost:8080';
-    const context = await browser.newContext();
+    const context = await browser.newContext({reducedMotion: 'reduce'});
     const page = await context.newPage();
     for (const route of ['/sign-in', '/password-reset', '/password-reset/confirm', '/settings/region', '/admin/brand', '/admin/people', '/admin/roles', '/admin/groups', '/admin/plugins', '/admin/view-as', '/admin/activity', '/admin/gdpr', '/admin/gdpr/retention']) {
       if (route.includes('settings')) {
@@ -219,6 +219,11 @@ async function check() {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 
     // Enabled plugin metadata drives navigation across desktop and mobile shell frames.
+    const switchOffResp = await page.request.post(origin + '/api/plugins', {
+      headers: {Origin: origin},
+      form: {plugin: 'my_work', enabled: 'false'},
+    });
+    assert.equal(switchOffResp.status(), 204);
     const disabledResp = await page.goto(origin + '/app/my_work');
     assert.equal(disabledResp.status(), 404);
     await page.goto(origin + '/menu');
@@ -237,7 +242,7 @@ async function check() {
       await checkAxeAndOverflow(page, '/menu', width);
       assert.equal(await page.locator('h1').count(), 1);
       assert((await page.locator('nav:visible a[href="/app/my_work"]').count()) >= 1);
-      if (width < 1024) {
+      if (width < 768) {
         assert.equal(await page.locator('nav[aria-label="Quick links"]:visible').count(), 1);
         assert.equal(await page.locator('nav[aria-label="Main menu"]:visible').count(), 0);
       } else {
@@ -246,7 +251,7 @@ async function check() {
       }
       const pluginResp = await page.goto(origin + '/app/my_work');
       assert.equal(pluginResp.status(), 200);
-      assert((await page.locator('main').innerText()).includes('Nothing here yet'));
+      assert.equal(await page.locator('h1').innerText(), 'My Work');
       assert((await page.locator('nav:visible a[href="/app/my_work"][aria-current="page"]').count()) >= 1);
       await checkAxeAndOverflow(page, '/app/my_work', width);
       console.log('/menu and /app/my_work', width, 'plugin nav, layout and axe passed');
@@ -434,7 +439,7 @@ async function check() {
     assert(gdprText.includes('No breaches recorded yet.'));
     assert(gdprText.includes('Impact assessments'));
     assert(gdprText.includes('No impact assessments recorded yet.'));
-    assert(gdprText.includes('8 data types configured (0 in force).'));
+    assert(gdprText.includes('15 data types configured (0 in force).'));
     assert(!gdprText.toLowerCase().includes('dpia'));
     assert.equal(await page.locator('main a[href="/gdpr/processing-register.csv"]').count(), 1);
     assert.equal(await page.locator('main a[href="/gdpr/breach-register.csv"]').count(), 1);
@@ -496,7 +501,7 @@ async function check() {
     assert(retentionText.includes('Staff accounts'));
     assert(retentionText.includes('Not in force'));
     assert(retentionText.includes('36500 days'));
-    assert.equal(await page.locator('main form').count(), 0);
+    assert((await page.locator('main form[action="/admin/gdpr/retention"]').count()) >= 1);
     await checkAxeAndOverflow(page, '/admin/gdpr/retention#keyboard', 360);
 
     await page.locator('main a[href="/admin/gdpr"]').focus();

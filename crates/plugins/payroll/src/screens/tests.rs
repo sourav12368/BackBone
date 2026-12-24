@@ -1093,3 +1093,29 @@ async fn the_payslip_pdf_and_the_provider_csv_download_under_the_same_rules_as_t
     .await;
     assert_eq!(upload, Err(ActionError::Denied));
 }
+
+#[test]
+fn security_private_download_unlinks_before_writing() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("bb-payroll-test-{}", uuid::Uuid::now_v7()));
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .mode(0o600)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let bytes = b"synthetic private download";
+    // Simulate unlink failure while the actual file is still reachable by name.
+    let missing = path.with_extension("missing");
+    let result = super::write_private(file.try_clone().unwrap(), &missing, bytes);
+    let size_after_failure = std::fs::metadata(&path).unwrap().len();
+    // The successful path must unlink the name and rewind the open handle for streaming.
+    let mut download = super::write_private(file, &path, bytes).unwrap();
+    assert!(matches!(result, Err(ActionError::Storage)));
+    assert_eq!(size_after_failure, 0);
+    assert!(!path.try_exists().unwrap());
+    let mut actual = Vec::new();
+    std::io::Read::read_to_end(&mut download, &mut actual).unwrap();
+    assert_eq!(actual, bytes);
+}

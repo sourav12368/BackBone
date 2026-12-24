@@ -150,4 +150,11 @@ async fn a_meta_lead_reaches_its_owners_my_work_and_follows_a_reassignment(pool:
     .unwrap();
     assert!(leads_shown(&pool, first).await.is_empty());
     assert_eq!(leads_shown(&pool, second).await, ["Ann Example"]);
+
+    // With Projects switched off there are no tasks, but the page and its leads stay.
+    sqlx::query("UPDATE plugin_state SET enabled=false WHERE plugin='projects'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(leads_shown(&pool, second).await, ["Ann Example"]);
 }

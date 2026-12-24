@@ -280,6 +280,36 @@ async fn queue_send_and_pdf_work_with_the_least_privilege_app_role(pool: PgPool)
             .unwrap()
             .starts_with(b"%PDF")
     );
+    // An issued invoice older than 200 newer invoices is still downloadable by id.
+    let customer: Uuid = sqlx::query_scalar("SELECT customer_id FROM finance_invoice WHERE id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO finance_invoice (id,created_by,company_id,owner_id,customer_id,kind,status,currency,
+            reverse_charge,net_minor,vat_minor,gross_minor,created_at)
+         SELECT gen_random_uuid(),$1,$2,$1,$3,'invoice','draft','GBP',false,0,0,0,now()+make_interval(secs => g)
+         FROM generate_series(1, 205) g",
+    )
+    .bind(OWNER)
+    .bind(COMPANY)
+    .bind(customer)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (number, again) =
+        crate::queries::invoice_pdf_with_number(&ctx(&app, &OWNER_HASH), id, &kit())
+            .await
+            .unwrap();
+    assert_eq!(number, "INV-000001");
+    assert!(again.starts_with(b"%PDF"));
+    crate::set_kit(kit());
+    let file = (crate::screens::FILE_HOOKS.download)(&ctx(&app, &OWNER_HASH), &id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(file.name, "INV-000001");
+    assert!(file.size_bytes > 2_000);
     // The address may be cleared (erasure on request, `finance.customer_erase`) but the row
     // cannot be deleted or moved to another invoice.
     for sql in [
@@ -376,4 +406,30 @@ async fn a_reminder_says_what_is_owing_and_is_dropped_once_paid(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(code.as_deref(), Some("finance.mail_settled"));
+}
+
+#[sqlx::test(migrations = "../../../migrations/core")]
+async fn invoice_mail_uses_the_claim_connection_for_company_lookup(pool: PgPool) {
+    fixture(&pool, "own").await;
+    let id = issued(&pool, &OWNER_HASH).await;
+    run::<Send>(
+        &ctx(&pool, &OWNER_HASH),
+        send(id, Some("client@example.invalid")),
+    )
+    .await
+    .unwrap();
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let sink = AsyncStubTransport::new_ok();
+    assert_eq!(
+        deliver_queued(&single, &sink, from(), &kit())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(email_row(&pool).await.0, "sent");
 }
