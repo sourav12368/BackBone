@@ -219,6 +219,11 @@ async function check() {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 
     // Enabled plugin metadata drives navigation across desktop and mobile shell frames.
+    const switchOffResp = await page.request.post(origin + '/api/plugins', {
+      headers: {Origin: origin},
+      form: {plugin: 'my_work', enabled: 'false'},
+    });
+    assert.equal(switchOffResp.status(), 204);
     const disabledResp = await page.goto(origin + '/app/my_work');
     assert.equal(disabledResp.status(), 404);
     await page.goto(origin + '/menu');
@@ -246,7 +251,7 @@ async function check() {
       }
       const pluginResp = await page.goto(origin + '/app/my_work');
       assert.equal(pluginResp.status(), 200);
-      assert((await page.locator('main').innerText()).includes('Nothing here yet'));
+      assert.equal(await page.locator('h1').innerText(), 'My Work');
       assert((await page.locator('nav:visible a[href="/app/my_work"][aria-current="page"]').count()) >= 1);
       await checkAxeAndOverflow(page, '/app/my_work', width);
       console.log('/menu and /app/my_work', width, 'plugin nav, layout and axe passed');
@@ -434,7 +439,7 @@ async function check() {
     assert(gdprText.includes('No breaches recorded yet.'));
     assert(gdprText.includes('Impact assessments'));
     assert(gdprText.includes('No impact assessments recorded yet.'));
-    assert(gdprText.includes('8 data types configured (0 in force).'));
+    assert(gdprText.includes('15 data types configured (0 in force).'));
     assert(!gdprText.toLowerCase().includes('dpia'));
     assert.equal(await page.locator('main a[href="/gdpr/processing-register.csv"]').count(), 1);
     assert.equal(await page.locator('main a[href="/gdpr/breach-register.csv"]').count(), 1);
@@ -496,7 +501,7 @@ async function check() {
     assert(retentionText.includes('Staff accounts'));
     assert(retentionText.includes('Not in force'));
     assert(retentionText.includes('36500 days'));
-    assert.equal(await page.locator('main form').count(), 0);
+    assert((await page.locator('main form[action="/admin/gdpr/retention"]').count()) >= 1);
     await checkAxeAndOverflow(page, '/admin/gdpr/retention#keyboard', 360);
 
     await page.locator('main a[href="/admin/gdpr"]').focus();
