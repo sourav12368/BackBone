@@ -63,7 +63,11 @@ SELECT (SELECT count(*) FROM company) = 1
  AND EXISTS (SELECT FROM credential JOIN totp USING (person_id))
  AND has_column_privilege('app','company','id','SELECT')
  AND NOT has_column_privilege('app','audit_entry','before','INSERT')
- AND NOT has_any_column_privilege('app','event','UPDATE')
+ AND NOT EXISTS (
+   -- Only the delivery bookkeeping on an event may change, never what happened.
+   SELECT FROM pg_attribute WHERE attrelid='event'::regclass AND attnum > 0 AND NOT attisdropped
+      AND attname NOT IN ('fanned_out_at','updated_at')
+      AND has_column_privilege('app',attrelid,attnum,'UPDATE'))
  AND NOT EXISTS (
    SELECT FROM person_erasure e LEFT JOIN person p ON p.id=e.person_id
    WHERE p.anonymized_at IS NULL OR p.status <> 'inactive'
